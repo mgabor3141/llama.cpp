@@ -3729,6 +3729,11 @@ int main() {
     printf("cache-per-role-atomic-eviction: %s\n",
             per_role_eviction_ok ? "OK" : "FAIL");
     ok &= per_role_eviction_ok;
+    const bool static_pages_ok =
+        ggml_moe_cache_test_static_exclusive_pages() != 0;
+    printf("cache-static-exclusive-pages: %s\n",
+            static_pages_ok ? "OK" : "FAIL");
+    ok &= static_pages_ok;
     ok &= run_invalidation_hook_coverage(cpu);
     ok &= run_scenario("cache-hit", nullptr, cuda, cpu, graph, reference, capture);
     ok &= run_scenario(

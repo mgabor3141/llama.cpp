@@ -17,6 +17,7 @@ size_t ggml_moe_cache_trim(int device);
 // Deterministic model-free invariant probe used by test-moe-cache.
 int ggml_moe_cache_test_mixed_route_bundle_pin_guard(void);
 int ggml_moe_cache_test_per_role_atomic_eviction(void);
+int ggml_moe_cache_test_static_exclusive_pages(void);
 
 #ifdef __cplusplus
 }

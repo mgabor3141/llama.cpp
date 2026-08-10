@@ -76,6 +76,21 @@ struct ggml_moe_provider_row {
     int32_t slot;
 };
 
+struct ggml_moe_static_part_desc {
+    const void * data;
+    size_t bytes;
+    int32_t type;
+    int32_t pageable_cpu_buffer;
+};
+
+struct ggml_moe_static_model_desc {
+    const void * model;
+    int32_t inventory_arch;
+    int32_t load_mode;
+    const struct ggml_moe_static_part_desc * parts;
+    size_t part_count;
+};
+
 struct ggml_moe_cache_api {
     const void * owner;
 
@@ -87,6 +102,11 @@ struct ggml_moe_cache_api {
     // READY guarantees canonical host rows remain valid in this shadow slice.
     enum ggml_moe_provider_status (*classify)(
             const struct ggml_moe_cache_tensor_desc * weight);
+
+    // Validates the complete model/allocation contract before static-exclusive
+    // mode may reach inference. Returns 1 when disabled or fully validated.
+    int (*static_model_validate)(
+            const struct ggml_moe_static_model_desc * model);
 
     // Acquire the authoritative operation/source token for a managed node.
     // READY always returns a non-NULL node; any inability to do so is ERROR.

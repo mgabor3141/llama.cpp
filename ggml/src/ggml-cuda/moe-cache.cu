@@ -15,6 +15,10 @@ extern "C" int ggml_moe_cache_test_per_role_atomic_eviction(void) {
     return 0;
 }
 
+extern "C" int ggml_moe_cache_test_static_exclusive_pages(void) {
+    return 0;
+}
+
 void ggml_moe_cache_register(const void * owner) {
     (void) owner;
 }
@@ -39,18 +43,25 @@ void ggml_moe_cache_register(const void * owner) {
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #define MOE_CACHE_LOG(...) GGML_LOG_INFO(__VA_ARGS__)
 
@@ -114,9 +125,24 @@ struct moe_cache_shadow_key_equal {
     }
 };
 
+struct moe_cache_pool;
+
+struct moe_cache_static_part {
+    void * host = nullptr;
+    size_t bytes = 0;
+    void * released_begin = nullptr;
+    size_t released_bytes = 0;
+    uint64_t checksum = 0;
+    moe_cache_pool * pool = nullptr;
+    int slot = -1;
+};
+
 struct moe_cache_shadow_bundle {
     uint8_t resident_parts = 0;
     uint32_t readers = 0;
+    bool host_released = false;
+    bool release_failed = false;
+    moe_cache_static_part parts[3];
 };
 
 struct moe_cache_shadow_tracker {
@@ -131,6 +157,16 @@ struct moe_cache_shadow_tracker {
     uint64_t insert_failure_rollbacks = 0;
     uint64_t bundle_pin_skips = 0;
     uint64_t model_cleanups = 0;
+    bool static_exclusive = false;
+    bool static_failed = false;
+    int logical_device = -1;
+    uint64_t static_bundles_released = 0;
+    uint64_t static_bundles_restored = 0;
+    uint64_t static_restore_failures = 0;
+    size_t static_logical_bytes = 0;
+    size_t static_released_bytes = 0;
+    size_t static_residual_bytes = 0;
+    bool inject_restore_failure = false;
 };
 
 struct moe_cache_slot {
@@ -214,6 +250,7 @@ struct moe_cache_config {
     bool serial_fill_explicit = false;
     bool force_dedicated_mmv = false;
     bool expert_store_shadow = false;
+    bool static_exclusive = false;
     int overlap_cpu_rows = -1;
     bool overlap_cpu_rows_explicit = false;
     std::string fail_stage;
@@ -323,6 +360,7 @@ struct moe_cache_session {
     std::atomic<bool> batch_bypass_announced{false};
     std::atomic<bool> row_bypass_announced{false};
     std::atomic<bool> test_source_hold_done{false};
+    std::atomic<bool> static_capacity_failed{false};
     int active_scopes = 0;
     int active_nodes = 0;
     struct active_source {
@@ -378,6 +416,129 @@ struct moe_cache_scope_frame {
     moe_cache_session * active = nullptr;
 };
 static thread_local std::vector<moe_cache_scope_frame> g_session_stack;
+static std::mutex g_static_models_mu;
+static std::unordered_set<uint64_t> g_static_models;
+
+#if defined(__linux__)
+static bool moe_cache_static_range_is_pageable(
+        const void * data, size_t bytes) {
+    if (!data || bytes == 0 ||
+        (uintptr_t)data > UINTPTR_MAX - bytes) {
+        return false;
+    }
+    const uintptr_t wanted_begin = (uintptr_t)data;
+    const uintptr_t wanted_end = wanted_begin + bytes;
+    std::ifstream smaps("/proc/self/smaps");
+    std::string line;
+    uintptr_t covered = wanted_begin;
+    uintptr_t block_begin = 0;
+    uintptr_t block_end = 0;
+    bool block_relevant = false;
+    bool block_suitable = false;
+    bool failed = false;
+    auto finish_block = [&] {
+        if (!block_relevant) {
+            return;
+        }
+        if (!block_suitable || block_begin > covered) {
+            failed = true;
+            return;
+        }
+        covered = std::max(covered, std::min(block_end, wanted_end));
+    };
+    while (std::getline(smaps, line)) {
+        unsigned long begin = 0;
+        unsigned long end = 0;
+        char perms[5] = {};
+        if (sscanf(line.c_str(), "%lx-%lx %4s", &begin, &end, perms) == 3) {
+            finish_block();
+            block_begin = begin;
+            block_end = end;
+            block_relevant = block_end > wanted_begin && block_begin < wanted_end;
+            block_suitable = false;
+            if (!block_relevant) {
+                continue;
+            }
+            std::istringstream fields(line);
+            std::string range, permissions, offset, device, inode, path;
+            fields >> range >> permissions >> offset >> device >> inode;
+            std::getline(fields, path);
+            const size_t first = path.find_first_not_of(" \t");
+            path = first == std::string::npos ? "" : path.substr(first);
+            block_suitable = permissions == "rw-p" &&
+                (path.empty() || path == "[heap]");
+            continue;
+        }
+        if (block_relevant && line.rfind("VmFlags:", 0) == 0) {
+            std::istringstream flags(line.substr(8));
+            std::string flag;
+            while (flags >> flag) {
+                if (flag == "lo" || flag == "io" || flag == "pf") {
+                    block_suitable = false;
+                }
+            }
+        }
+    }
+    finish_block();
+    return !failed && covered >= wanted_end;
+}
+#endif
+
+static int moe_cache_static_model_validate(
+        const ggml_moe_static_model_desc * model) {
+    if (getenv("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE") == nullptr) {
+        return 1;
+    }
+#if !defined(__linux__)
+    MOE_CACHE_LOG("[moe-cache] static-exclusive rejected: Linux is required\n");
+    return 0;
+#else
+    if (!model || !model->model || !model->parts || model->part_count == 0 ||
+        model->inventory_arch != GGML_MOE_EXPERT_INVENTORY_ARCH_OLMOE ||
+        model->load_mode != 0 || getenv("GGML_CUDA_NO_PINNED") == nullptr ||
+        model->part_count % 3 != 0) {
+        MOE_CACHE_LOG("[moe-cache] static-exclusive rejected: require OLMoE, load-mode none, GGML_CUDA_NO_PINNED=1, and complete parts\n");
+        return 0;
+    }
+    uint64_t serial = 0;
+    for (size_t index = 0; index < model->part_count; index++) {
+        const ggml_moe_static_part_desc & part = model->parts[index];
+        const int role = (int)(index % 3);
+        const bool type_ok = role < 2
+            ? part.type == GGML_TYPE_Q4_K
+            : part.type == GGML_TYPE_Q4_K || part.type == GGML_TYPE_Q6_K;
+        const int expected_type = role < 2 ? GGML_TYPE_Q4_K : part.type;
+        const bool mapping_ok =
+            moe_cache_static_range_is_pageable(part.data, part.bytes);
+        if (!part.pageable_cpu_buffer || !type_ok || !mapping_ok) {
+            MOE_CACHE_LOG("[moe-cache] static-exclusive rejected: part %zu buffer=%d type=%s expected=%s mapping=%d data=%p bytes=%zu\n",
+                    index, part.pageable_cpu_buffer,
+                    ggml_type_name((ggml_type)part.type),
+                    ggml_type_name((ggml_type)expected_type), mapping_ok,
+                    part.data, part.bytes);
+            return 0;
+        }
+        struct ggml_moe_expert_inventory_lookup inventory = {};
+        if (ggml_moe_expert_inventory_lookup(part.data, 0, &inventory) !=
+                GGML_MOE_EXPERT_STORE_OK ||
+            inventory.arch != GGML_MOE_EXPERT_INVENTORY_ARCH_OLMOE ||
+            (serial != 0 && serial != inventory.model_serial)) {
+            return 0;
+        }
+        serial = inventory.model_serial;
+    }
+    if (serial == 0) {
+        return 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_static_models_mu);
+        g_static_models.insert(serial);
+    }
+    MOE_CACHE_LOG("[moe-cache] static-exclusive model validated: model=%llu parts=%zu page=%ld\n",
+            (unsigned long long)serial, model->part_count, sysconf(_SC_PAGESIZE));
+    return 1;
+#endif
+}
 
 static void moe_cache_inventory_unregister(
         uint64_t model_serial,
@@ -689,11 +850,18 @@ static moe_cache_config moe_cache_read_config() {
     if (moe_cache_env_i64("GGML_CUDA_MOE_EXPERT_STORE_SHADOW", 0, 1, value)) {
         config.expert_store_shadow = value != 0;
     }
+    if (moe_cache_env_i64("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE", 0, 1, value)) {
+        config.static_exclusive = value != 0;
+        config.expert_store_shadow |= config.static_exclusive;
+    }
     if (moe_cache_env_i64("GGML_CUDA_MOE_CACHE_OVERLAP_CPU_ROWS", 0, 8, value)) {
         config.overlap_cpu_rows = (int)value;
         config.overlap_cpu_rows_explicit = true;
     }
     moe_cache_apply_mode_defaults(config);
+    if (config.static_exclusive) {
+        config.overlap_cpu_rows = 0;
+    }
     config.min_compute_capability = moe_cache_min_compute_capability(config.automatic);
     if (const char * fail = getenv("GGML_CUDA_MOE_CACHE_FAIL")) {
         config.fail_stage = fail;
@@ -853,6 +1021,10 @@ static void moe_cache_shadow_disable(
     }
     MOE_CACHE_LOG("[moe-cache] atomic expert-store shadow disabled during %s: %s\n",
             operation, ggml_moe_expert_store_status_name(status));
+    if (pool.shadow->static_exclusive) {
+        pool.shadow->static_failed = true;
+        return;
+    }
     (void) ggml_moe_expert_store_destroy(pool.shadow->store);
     pool.shadow->store = nullptr;
     pool.shadow->bundles.clear();
@@ -917,6 +1089,234 @@ static void moe_cache_shadow_bind_slot(
     slot.shadow_bundle = inventory.key;
 }
 
+static uint64_t moe_cache_static_checksum(const void * data, size_t bytes) {
+    const uint8_t * input = (const uint8_t *)data;
+    uint64_t hash = UINT64_C(1469598103934665603);
+    for (size_t index = 0; index < bytes; index++) {
+        hash = (hash ^ input[index]) * UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
+static bool moe_cache_static_try_release(
+        moe_cache_shadow_tracker & shadow,
+        ggml_moe_expert_key key,
+        moe_cache_shadow_bundle & bundle) {
+    if (!shadow.static_exclusive || shadow.static_failed ||
+        bundle.host_released || bundle.release_failed ||
+        bundle.resident_parts != UINT8_C(0x7) || bundle.readers != 0) {
+        return !shadow.static_failed;
+    }
+#if !defined(__linux__)
+    shadow.static_failed = true;
+    return false;
+#else
+    struct ggml_moe_expert_inventory_lookup inventory = {};
+    const int32_t inventory_expert =
+        bundle.parts[0].pool->slots[bundle.parts[0].slot].key.expert;
+    if (ggml_moe_expert_inventory_lookup(
+            bundle.parts[0].pool->slots[bundle.parts[0].slot].key.tensor,
+            inventory_expert, &inventory) != GGML_MOE_EXPERT_STORE_OK ||
+        inventory.arch != GGML_MOE_EXPERT_INVENTORY_ARCH_OLMOE ||
+        inventory.part_types[0] != GGML_TYPE_Q4_K ||
+        inventory.part_types[1] != GGML_TYPE_Q4_K ||
+        (inventory.part_types[2] != GGML_TYPE_Q4_K &&
+         inventory.part_types[2] != GGML_TYPE_Q6_K)) {
+        shadow.static_failed = true;
+        return false;
+    }
+    const long page_value = sysconf(_SC_PAGESIZE);
+    if (page_value <= 0 || (page_value & (page_value - 1)) != 0) {
+        shadow.static_failed = true;
+        return false;
+    }
+    const uintptr_t page = (uintptr_t)page_value;
+    size_t logical = 0;
+    size_t released = 0;
+    for (int role = 0; role < 3; role++) {
+        moe_cache_static_part & part = bundle.parts[role];
+        if (!part.pool || part.slot < 0 || part.slot >= part.pool->n_slots ||
+            !part.pool->covers_all_entries) {
+            return true; // Full static capacity is not available yet.
+        }
+        moe_cache_slot & resident = part.pool->slots[part.slot];
+        if (resident.state != moe_cache_slot_state::valid ||
+            resident.readers != 0 || !resident.shadow_managed ||
+            resident.shadow_bundle.owner != key.owner ||
+            resident.shadow_bundle.expert != key.expert) {
+            return true;
+        }
+        part.host = const_cast<char *>(
+            (const char *)inventory.part_data[role]) +
+            (size_t)inventory.expert * inventory.part_bytes[role];
+        part.bytes = inventory.part_bytes[role];
+        const uintptr_t begin = ((uintptr_t)part.host + page - 1) & ~(page - 1);
+        const uintptr_t end = ((uintptr_t)part.host + part.bytes) & ~(page - 1);
+        part.released_begin = (void *)begin;
+        part.released_bytes = end > begin ? end - begin : 0;
+        if (!moe_cache_static_range_is_pageable(part.host, part.bytes)) {
+            shadow.static_failed = true;
+            return false;
+        }
+        part.checksum = moe_cache_static_checksum(part.host, part.bytes);
+        logical += part.bytes;
+        released += part.released_bytes;
+    }
+
+    ggml_moe_expert_store_info info = {};
+    ggml_moe_expert_store_status status =
+        ggml_moe_expert_store_query(shadow.store, key, &info);
+    if (status != GGML_MOE_EXPERT_STORE_OK ||
+        info.location != GGML_MOE_EXPERT_LOCATION_SHADOW) {
+        shadow.static_failed = true;
+        return false;
+    }
+    ggml_moe_expert_store_ticket ticket = {};
+    status = ggml_moe_expert_store_begin_host_release(
+            shadow.store, key, &ticket);
+    if (status != GGML_MOE_EXPERT_STORE_OK) {
+        shadow.static_failed = true;
+        return false;
+    }
+    bool any_released = false;
+    bool ok = true;
+    for (int role = 0; role < 3; role++) {
+        moe_cache_static_part & part = bundle.parts[role];
+        if (part.released_bytes > 0 &&
+            madvise(part.released_begin, part.released_bytes,
+                    MADV_DONTNEED) != 0) {
+            ok = false;
+            break;
+        }
+        any_released |= part.released_bytes > 0;
+    }
+    if (!ok && !any_released) {
+        (void)ggml_moe_expert_store_fail(shadow.store, &ticket);
+        bundle.release_failed = true;
+        shadow.static_failed = true;
+        return false;
+    }
+    // If a later madvise failed, some host pages are already gone. Device is
+    // the only complete copy, so commit DEVICE authority and preserve slots.
+    status = ggml_moe_expert_store_complete(shadow.store, &ticket);
+    if (status != GGML_MOE_EXPERT_STORE_OK) {
+        shadow.static_failed = true;
+        return false;
+    }
+    bundle.host_released = true;
+    bundle.release_failed = !ok;
+    shadow.static_bundles_released++;
+    shadow.static_logical_bytes += logical;
+    shadow.static_released_bytes += released;
+    shadow.static_residual_bytes += logical - released;
+    if (!ok) {
+        shadow.static_failed = true;
+        return false;
+    }
+    return true;
+#endif
+}
+
+static bool moe_cache_static_restore_bundle(
+        moe_cache_shadow_tracker & shadow,
+        ggml_moe_expert_key key,
+        moe_cache_shadow_bundle & bundle) {
+    if (!bundle.host_released) {
+        return true;
+    }
+    ggml_moe_expert_store_ticket download = {};
+    ggml_moe_expert_store_status status =
+        ggml_moe_expert_store_begin_download(shadow.store, key, &download);
+    if (status != GGML_MOE_EXPERT_STORE_OK) {
+        shadow.static_restore_failures++;
+        return false;
+    }
+    size_t capacity = 0;
+    for (const moe_cache_static_part & part : bundle.parts) {
+        capacity = std::max(capacity, std::min<size_t>(part.bytes, 8u << 20));
+    }
+    void * stage = nullptr;
+    ggml_cuda_set_device(shadow.logical_device);
+    cudaError_t error = shadow.inject_restore_failure
+        ? cudaErrorUnknown : cudaMallocHost(&stage, capacity);
+    for (int role = 0; error == cudaSuccess && role < 3; role++) {
+        moe_cache_static_part & part = bundle.parts[role];
+        if (!part.pool || !part.pool->slab || part.slot < 0 ||
+            part.slot >= part.pool->n_slots) {
+            error = cudaErrorInvalidValue;
+            break;
+        }
+        const char * source = part.pool->slab +
+            (size_t)part.slot * part.pool->expert_size;
+        for (size_t offset = 0; offset < part.bytes; offset += capacity) {
+            const size_t chunk = std::min(capacity, part.bytes - offset);
+            error = cudaMemcpy(stage, source + offset, chunk,
+                    cudaMemcpyDeviceToHost);
+            if (error != cudaSuccess) {
+                break;
+            }
+            memcpy((char *)part.host + offset, stage, chunk);
+        }
+    }
+    if (stage) {
+        cudaFreeHost(stage);
+    }
+    bool checksum_ok = error == cudaSuccess;
+    for (int role = 0; checksum_ok && role < 3; role++) {
+        checksum_ok = moe_cache_static_checksum(
+                bundle.parts[role].host, bundle.parts[role].bytes) ==
+            bundle.parts[role].checksum;
+    }
+    if (!checksum_ok) {
+        (void)ggml_moe_expert_store_fail(shadow.store, &download);
+        shadow.static_restore_failures++;
+        shadow.static_failed = true;
+        return false;
+    }
+    status = ggml_moe_expert_store_complete(shadow.store, &download);
+    ggml_moe_expert_store_ticket release = {};
+    if (status == GGML_MOE_EXPERT_STORE_OK) {
+        status = ggml_moe_expert_store_begin_device_release(
+                shadow.store, key, &release);
+    }
+    if (status == GGML_MOE_EXPERT_STORE_OK) {
+        status = ggml_moe_expert_store_complete(shadow.store, &release);
+    }
+    if (status != GGML_MOE_EXPERT_STORE_OK) {
+        shadow.static_restore_failures++;
+        shadow.static_failed = true;
+        return false;
+    }
+    bundle.host_released = false;
+    shadow.static_bundles_restored++;
+    return true;
+}
+
+static bool moe_cache_static_restore_all(
+        moe_cache_device & device,
+        const void * base = nullptr, size_t bytes = 0) {
+    if (!device.shadow || !device.shadow->static_exclusive) {
+        return true;
+    }
+    moe_cache_shadow_tracker & shadow = *device.shadow;
+    for (auto & entry : shadow.bundles) {
+        moe_cache_shadow_bundle & bundle = entry.second;
+        if (!bundle.host_released) {
+            continue;
+        }
+        bool overlaps = base == nullptr;
+        for (const moe_cache_static_part & part : bundle.parts) {
+            overlaps |= base && moe_cache_ranges_overlap(
+                part.host, part.bytes, base, bytes);
+        }
+        if (overlaps && !moe_cache_static_restore_bundle(
+                shadow, entry.first, bundle)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void moe_cache_shadow_mark_resident(
         moe_cache_pool & pool, const moe_cache_slot & slot) {
     if (!pool.shadow || !pool.shadow->store || !slot.shadow_managed) {
@@ -935,6 +1335,9 @@ static void moe_cache_shadow_mark_resident(
                 pool, "duplicate resident part", GGML_MOE_EXPERT_STORE_STALE);
         return;
     }
+    found->second.parts[slot.shadow_part].pool = &pool;
+    found->second.parts[slot.shadow_part].slot =
+        (int)(&slot - pool.slots.data());
     found->second.resident_parts |= bit;
     if (found->second.resident_parts != UINT8_C(0x7)) {
         return;
@@ -967,7 +1370,10 @@ static void moe_cache_shadow_mark_resident(
     }
     if (status != GGML_MOE_EXPERT_STORE_OK) {
         moe_cache_shadow_disable(pool, "atomic bundle completion", status);
+        return;
     }
+    (void)moe_cache_static_try_release(
+            shadow, slot.shadow_bundle, found->second);
 }
 
 static uint32_t moe_cache_shadow_bundle_readers(
@@ -997,6 +1403,10 @@ static void moe_cache_slot_unpin(moe_cache_pool & pool, moe_cache_slot & slot) {
         auto found = pool.shadow->bundles.find(slot.shadow_bundle);
         if (found != pool.shadow->bundles.end() && found->second.readers > 0) {
             found->second.readers--;
+            if (found->second.readers == 0) {
+                (void)moe_cache_static_try_release(
+                        *pool.shadow, slot.shadow_bundle, found->second);
+            }
         }
     }
 }
@@ -1058,6 +1468,14 @@ static void moe_cache_slot_reset(
         moe_cache_pool & pool, int index, bool add_to_free,
         moe_cache_slot_reset_reason reason = moe_cache_slot_reset_reason::other) {
     moe_cache_slot & slot = pool.slots[index];
+    if (pool.shadow && pool.shadow->static_exclusive && slot.shadow_managed) {
+        auto found = pool.shadow->bundles.find(slot.shadow_bundle);
+        if (found != pool.shadow->bundles.end() && found->second.host_released) {
+            pool.shadow->static_failed = true;
+            MOE_CACHE_LOG("[moe-cache] static-exclusive refused device-authoritative slot reset\n");
+            return;
+        }
+    }
     const moe_cache_slot_state old_state = slot.state;
     const bool mirrored = moe_cache_shadow_reset_slot(pool, slot);
     if (mirrored && reason == moe_cache_slot_reset_reason::replacement &&
@@ -1550,6 +1968,13 @@ static bool moe_cache_allocate_pool(
     shape.finished = true;
 
     size_t slots_by_budget = budget / shape.expert_size;
+    if (session.config.static_exclusive &&
+        slots_by_budget < shape.n_entries) {
+        MOE_CACHE_LOG("[moe-cache] static-exclusive rejected: complete pool requires %llu slots, budget permits %zu\n",
+                (unsigned long long)shape.n_entries, slots_by_budget);
+        session.static_capacity_failed.store(true);
+        return false;
+    }
     size_t slot_count = std::min<size_t>(
             slots_by_budget,
             (size_t)std::min<uint64_t>(shape.n_entries, INT_MAX));
@@ -1619,8 +2044,13 @@ static bool moe_cache_allocate_pool(
                     // heterogeneous pool. Two first-pool parts bound the
                     // maximum number of simultaneously complete bundles.
                     const size_t bundle_slots = std::max<size_t>(1, slot_count / 2);
+                    shadow->static_exclusive = session.config.static_exclusive;
+                    shadow->logical_device = device.logical;
+                    shadow->inject_restore_failure =
+                        moe_cache_fail(session, "static-restore");
                     const ggml_moe_expert_store_config store_config = {
-                        bundle_slots, std::max(device.budget_limit, shape.expert_size), 0,
+                        bundle_slots, std::max(device.budget_limit, shape.expert_size),
+                        session.config.static_exclusive ? 1 : 0,
                     };
                     shadow->store = ggml_moe_expert_store_create(&store_config);
                     if (shadow->store) {
@@ -1864,6 +2294,17 @@ static void moe_cache_log_shadow_stats(const moe_cache_device & device) {
             (unsigned long long)device.shadow->bundle_pin_skips,
             (unsigned long long)device.shadow->model_cleanups,
             state.bundle_count, state.occupied_slots, bundle_slots);
+    if (device.shadow->static_exclusive) {
+        MOE_CACHE_LOG("[moe-cache] CUDA%d static-exclusive released-bundles=%llu restored-bundles=%llu restore-failures=%llu logical-bytes=%zu released-bytes=%zu residual-bytes=%zu failed=%d\n",
+                device.physical,
+                (unsigned long long)device.shadow->static_bundles_released,
+                (unsigned long long)device.shadow->static_bundles_restored,
+                (unsigned long long)device.shadow->static_restore_failures,
+                device.shadow->static_logical_bytes,
+                device.shadow->static_released_bytes,
+                device.shadow->static_residual_bytes,
+                device.shadow->static_failed ? 1 : 0);
+    }
 }
 
 static void moe_cache_log_configuration(moe_cache_session & session) {
@@ -1928,6 +2369,9 @@ static void * moe_cache_session_create(
             config.min_compute_capability = supplied_config->min_compute_capability;
             config.overlap_cpu_rows = supplied_config->overlap_cpu_rows;
         }
+        if (config.static_exclusive) {
+            config.overlap_cpu_rows = 0;
+        }
         if (!config.enabled) {
             return nullptr;
         }
@@ -1985,6 +2429,12 @@ static void * moe_cache_session_create(
 
         if (session->devices.empty() ||
             (session->config.automatic && session->devices.size() < 2)) {
+            return nullptr;
+        }
+        if (session->config.static_exclusive &&
+            (session->config.automatic || session->config.budget_mb == 0 ||
+             session->devices.size() != 1)) {
+            MOE_CACHE_LOG("[moe-cache] static-exclusive rejected: require one device and a fixed cache budget\n");
             return nullptr;
         }
         if (!session->config.min_expert_explicit) {
@@ -2098,15 +2548,6 @@ static void moe_cache_session_destroy(void * opaque) {
         return;
     }
 
-    // Registry-first ordering matches synchronous model cleanup: once removed,
-    // no unregister callback can acquire this session while it is destroyed.
-    {
-        std::lock_guard<std::mutex> registry_lock(g_registry_mu);
-        if (g_sessions.erase(session) > 0) {
-            g_session_count.fetch_sub(1, std::memory_order_acq_rel);
-        }
-    }
-    moe_cache_update_inventory_callback();
     {
         std::unique_lock<std::mutex> lock(session->mu);
         session->stopping = true;
@@ -2124,6 +2565,24 @@ static void moe_cache_session_destroy(void * opaque) {
             device_ptr->worker.join();
         }
     }
+
+    for (auto & device_ptr : session->devices) {
+        std::unique_lock<std::mutex> dispatch_lock(device_ptr->dispatch_mu);
+        if (!moe_cache_static_restore_all(*device_ptr)) {
+            MOE_CACHE_LOG("[moe-cache] static-exclusive teardown restore failed; preserving session and device authority\n");
+            return;
+        }
+    }
+
+    // Remove callback visibility only after every device-authoritative bundle
+    // has safely returned to HOST.
+    {
+        std::lock_guard<std::mutex> registry_lock(g_registry_mu);
+        if (g_sessions.erase(session) > 0) {
+            g_session_count.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
+    moe_cache_update_inventory_callback();
 
     for (auto & device_ptr : session->devices) {
         if (device_ptr->nodes > 0 || device_ptr->dispatch_failures > 0 ||
@@ -2248,6 +2707,13 @@ static ggml_moe_provider_status moe_cache_classify(
     if (session->stopping || session->dormant ||
         moe_cache_fail(*session, "prepare")) {
         return GGML_MOE_PROVIDER_ERROR;
+    }
+    if (session->config.static_exclusive) {
+        std::lock_guard<std::mutex> lock(g_static_models_mu);
+        if (g_static_models.find(inventory.model_serial) ==
+                g_static_models.end()) {
+            return GGML_MOE_PROVIDER_ERROR;
+        }
     }
     return GGML_MOE_PROVIDER_READY;
 }
@@ -2606,12 +3072,23 @@ static int moe_cache_overlap_rows(const moe_cache_node & node, int n_ids) {
 }
 
 static int moe_cache_select_replacement(moe_cache_pool & pool) {
+    if (pool.shadow && pool.shadow->static_exclusive) {
+        return -1;
+    }
     int candidate = pool.lru_head;
     while (candidate >= 0) {
         moe_cache_slot & victim = pool.slots[candidate];
         const uint32_t bundle_readers =
             moe_cache_shadow_bundle_readers(pool, victim);
-        if (victim.readers == 0 && bundle_readers == 0) {
+        bool device_authoritative = false;
+        if (pool.shadow && pool.shadow->static_exclusive &&
+            victim.shadow_managed) {
+            auto found = pool.shadow->bundles.find(victim.shadow_bundle);
+            device_authoritative = found != pool.shadow->bundles.end() &&
+                found->second.host_released;
+        }
+        if (victim.readers == 0 && bundle_readers == 0 &&
+            !device_authoritative) {
             break;
         }
         if (victim.readers == 0 && bundle_readers > 0 && pool.shadow) {
@@ -2737,6 +3214,11 @@ static ggml_moe_provider_status moe_cache_managed_begin(
             n_tokens, n_rows);
     if (*result) {
         return GGML_MOE_PROVIDER_READY;
+    }
+    if (g_session_suppressed == 0 && !g_session_stack.empty() &&
+        g_session_stack.back().active &&
+        g_session_stack.back().active->static_capacity_failed.load()) {
+        return GGML_MOE_PROVIDER_ERROR;
     }
 
     // Pool census/allocation may intentionally need more visits. Managed
@@ -2900,6 +3382,36 @@ static ggml_moe_provider_status moe_cache_managed_plan(
         rows[index].location = slots[index] >= 0
             ? GGML_MOE_PROVIDER_ROW_GPU : GGML_MOE_PROVIDER_ROW_RAM;
         rows[index].slot = slots[index];
+        if (node->device && node->device->shadow &&
+            node->device->shadow->static_exclusive) {
+            moe_cache_shadow_tracker & shadow = *node->device->shadow;
+            if (shadow.static_failed) {
+                MOE_CACHE_LOG("[moe-cache] static plan error: tracker failed\n");
+                return GGML_MOE_PROVIDER_ERROR;
+            }
+            struct ggml_moe_expert_inventory_lookup inventory = {};
+            if (ggml_moe_expert_inventory_lookup(
+                    node->host_base, ids[index], &inventory) !=
+                    GGML_MOE_EXPERT_STORE_OK) {
+                return GGML_MOE_PROVIDER_ERROR;
+            }
+            auto found = shadow.bundles.find(inventory.key);
+            if (found != shadow.bundles.end() &&
+                found->second.host_released && slots[index] < 0) {
+                const int role = moe_cache_shadow_part_index(inventory.role);
+                const moe_cache_static_part * part = role >= 0
+                    ? &found->second.parts[role] : nullptr;
+                MOE_CACHE_LOG("[moe-cache] static plan error: device-authoritative expert unavailable expert=%d role=%d pins=%d part-slot=%d same-pool=%d same-tensor=%d state=%d\n",
+                        ids[index], role, node->n_pins,
+                        part ? part->slot : -1,
+                        part && part->pool == node->pool,
+                        part && part->pool && part->slot >= 0 &&
+                            part->pool->slots[part->slot].key.tensor == node->host_base,
+                        part && part->pool && part->slot >= 0
+                            ? (int)part->pool->slots[part->slot].state : -1);
+                return GGML_MOE_PROVIDER_ERROR;
+            }
+        }
         ram_rows += rows[index].location == GGML_MOE_PROVIDER_ROW_RAM;
         gpu_rows += rows[index].location == GGML_MOE_PROVIDER_ROW_GPU;
     }
@@ -3670,6 +4182,9 @@ static void moe_cache_invalidate_session(
     });
 
     for (auto & device_ptr : session.devices) {
+        if (!moe_cache_static_restore_all(*device_ptr, base, size)) {
+            GGML_ABORT("static-exclusive invalidation restore failed; device authority preserved");
+        }
         moe_cache_cancel_queue_locked(*device_ptr, base, size, false);
         moe_cache_device & device = *device_ptr;
         for (auto & pool_ptr : device.pools) {
@@ -3796,8 +4311,14 @@ static void moe_cache_inventory_unregister(
         const ggml_moe_expert_inventory_range * ranges,
         size_t range_count,
         void *) {
-    if (model_serial == 0 ||
-        g_session_count.load(std::memory_order_acquire) == 0) {
+    if (model_serial == 0) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_static_models_mu);
+        g_static_models.erase(model_serial);
+    }
+    if (g_session_count.load(std::memory_order_acquire) == 0) {
         return;
     }
     std::lock_guard<std::mutex> registry_lock(g_registry_mu);
@@ -3820,6 +4341,10 @@ static void moe_cache_invalidate(const void * base, size_t size) {
 
 static size_t moe_cache_trim_session(
         moe_cache_session & session, int physical_device) {
+    if (session.config.static_exclusive) {
+        MOE_CACHE_LOG("[moe-cache] static-exclusive trim rejected\n");
+        return 0;
+    }
     moe_cache_device * selected = nullptr;
     for (auto & device_ptr : session.devices) {
         if (device_ptr->physical == physical_device) {
@@ -3859,6 +4384,181 @@ static size_t moe_cache_trim_session(
     return freed;
 }
 
+extern "C" int ggml_moe_cache_test_static_exclusive_pages(void) {
+#if !defined(__linux__)
+    return 0;
+#else
+    const long page_value = sysconf(_SC_PAGESIZE);
+    if (page_value <= 0) {
+        return 0;
+    }
+    const size_t page = (size_t)page_value;
+    const int64_t n_in = 256;
+    const int64_t n_out = 256;
+    const size_t role_bytes[3] = {
+        ggml_row_size(GGML_TYPE_Q4_K, n_in) * (size_t)n_out,
+        ggml_row_size(GGML_TYPE_Q4_K, n_in) * (size_t)n_out,
+        ggml_row_size(GGML_TYPE_Q6_K, n_out) * (size_t)n_in,
+    };
+    void * mappings[3] = {};
+    void * hosts[3] = {};
+    std::vector<uint8_t> originals[3];
+    moe_cache_pool pools[3];
+    moe_cache_shadow_tracker shadow;
+    shadow.static_exclusive = true;
+    shadow.logical_device = 0;
+    const ggml_moe_expert_store_config store_config = {
+        1, role_bytes[0] + role_bytes[1] + role_bytes[2], 1,
+    };
+    shadow.store = ggml_moe_expert_store_create(&store_config);
+    if (!shadow.store) {
+        return 0;
+    }
+    bool ok = true;
+    for (int role = 0; role < 3; role++) {
+        const size_t map_bytes = role_bytes[role] + 2 * page;
+        mappings[role] = mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mappings[role] == MAP_FAILED) {
+            mappings[role] = nullptr;
+            ok = false;
+            break;
+        }
+        hosts[role] = (char *)mappings[role] + 64;
+        originals[role].resize(role_bytes[role]);
+        for (size_t index = 0; index < role_bytes[role]; index++) {
+            originals[role][index] = (uint8_t)(index * 17 + role * 53 + 1);
+        }
+        memcpy(hosts[role], originals[role].data(), role_bytes[role]);
+        pools[role].expert_size = role_bytes[role];
+        pools[role].wtype = role == 2 ? GGML_TYPE_Q6_K : GGML_TYPE_Q4_K;
+        pools[role].n_slots = 1;
+        pools[role].covers_all_entries = true;
+        pools[role].shadow = &shadow;
+        pools[role].slots.resize(1);
+        pools[role].slots[0].state = moe_cache_slot_state::valid;
+        if (cudaMalloc((void **)&pools[role].slab, role_bytes[role]) !=
+                cudaSuccess ||
+            cudaMemcpy(pools[role].slab, hosts[role], role_bytes[role],
+                    cudaMemcpyHostToDevice) != cudaSuccess) {
+            ok = false;
+            break;
+        }
+    }
+    int owner = 0;
+    int tensor_handles[3] = {};
+    const ggml_moe_expert_inventory_part inventory_parts[3] = {
+        {GGML_MOE_EXPERT_PART_GATE, &tensor_handles[0], hosts[0], role_bytes[0],
+         role_bytes[0], n_in, n_out, 1, GGML_TYPE_Q4_K},
+        {GGML_MOE_EXPERT_PART_UP, &tensor_handles[1], hosts[1], role_bytes[1],
+         role_bytes[1], n_in, n_out, 1, GGML_TYPE_Q4_K},
+        {GGML_MOE_EXPERT_PART_DOWN, &tensor_handles[2], hosts[2], role_bytes[2],
+         role_bytes[2], n_out, n_in, 1, GGML_TYPE_Q6_K},
+    };
+    const ggml_moe_expert_inventory_group group = {
+        &owner, GGML_MOE_EXPERT_INVENTORY_ARCH_OLMOE,
+        0, inventory_parts, 3,
+    };
+    ggml_moe_expert_store_status test_status =
+        ggml_moe_expert_inventory_register(&group);
+    ok &= test_status == GGML_MOE_EXPERT_STORE_OK;
+    if (test_status != GGML_MOE_EXPERT_STORE_OK) {
+        fprintf(stderr, "[moe-cache] static page inventory register=%s\n",
+                ggml_moe_expert_store_status_name(test_status));
+    }
+    struct ggml_moe_expert_inventory_lookup inventory = {};
+    test_status = ggml_moe_expert_inventory_lookup(hosts[0], 0, &inventory);
+    ok &= test_status == GGML_MOE_EXPERT_STORE_OK;
+    const ggml_moe_expert_key key = inventory.key;
+    if (ok) {
+        const ggml_moe_expert_part parts[3] = {
+            {GGML_MOE_EXPERT_PART_GATE, role_bytes[0]},
+            {GGML_MOE_EXPERT_PART_UP, role_bytes[1]},
+            {GGML_MOE_EXPERT_PART_DOWN, role_bytes[2]},
+        };
+        test_status = ggml_moe_expert_store_register(
+                shadow.store, key, parts, 3);
+        ok &= test_status == GGML_MOE_EXPERT_STORE_OK;
+        ggml_moe_expert_store_selection selection = {};
+        test_status = ggml_moe_expert_store_select_slot(
+                shadow.store, inventory.bundle_bytes, &selection);
+        ok &= test_status == GGML_MOE_EXPERT_STORE_OK;
+        ggml_moe_expert_store_ticket upload = {};
+        test_status = ggml_moe_expert_store_begin_upload(
+                shadow.store, key, selection.slot, &upload);
+        ok &= test_status == GGML_MOE_EXPERT_STORE_OK;
+        test_status = ggml_moe_expert_store_complete(shadow.store, &upload);
+        ok &= test_status == GGML_MOE_EXPERT_STORE_OK;
+    }
+    moe_cache_shadow_bundle bundle = {};
+    bundle.resident_parts = UINT8_C(0x7);
+    for (int role = 0; role < 3; role++) {
+        pools[role].slots[0].key = {hosts[role], 0};
+        pools[role].slots[0].shadow_managed = true;
+        pools[role].slots[0].shadow_part = (uint8_t)role;
+        pools[role].slots[0].shadow_bundle = key;
+        bundle.parts[role].pool = &pools[role];
+        bundle.parts[role].slot = 0;
+    }
+    shadow.bundles.emplace(key, std::move(bundle));
+    auto found = shadow.bundles.find(key);
+    ok &= found != shadow.bundles.end();
+    if (!ok) {
+        fprintf(stderr, "[moe-cache] static page test failed during setup status=%s lookup-owner=%llu\n",
+                ggml_moe_expert_store_status_name(test_status),
+                (unsigned long long)inventory.model_serial);
+    }
+    if (ok) {
+        ok &= moe_cache_static_try_release(shadow, key, found->second);
+        ok &= found->second.host_released;
+        if (!ok) {
+            MOE_CACHE_LOG("[moe-cache] static page test failed at release\n");
+        }
+        for (int role = 0; role < 3; role++) {
+            const moe_cache_static_part & part = found->second.parts[role];
+            if (part.released_bytes > 0) {
+                std::vector<unsigned char> resident(
+                    (part.released_bytes + page - 1) / page);
+                ok &= mincore(part.released_begin, part.released_bytes,
+                        resident.data()) == 0;
+                ok &= std::none_of(resident.begin(), resident.end(),
+                        [](unsigned char value) { return (value & 1) != 0; });
+            }
+        }
+        ok &= moe_cache_select_replacement(pools[0]) == -1;
+        if (!ok) {
+            MOE_CACHE_LOG("[moe-cache] static page test failed at residency oracle\n");
+        }
+        shadow.inject_restore_failure = true;
+        ok &= !moe_cache_static_restore_bundle(shadow, key, found->second);
+        ok &= found->second.host_released;
+        if (!ok) {
+            MOE_CACHE_LOG("[moe-cache] static page test failed at injected restore\n");
+        }
+        shadow.inject_restore_failure = false;
+        ok &= moe_cache_static_restore_bundle(shadow, key, found->second);
+        if (!ok) {
+            MOE_CACHE_LOG("[moe-cache] static page test failed at successful restore\n");
+        }
+        for (int role = 0; role < 3; role++) {
+            ok &= memcmp(hosts[role], originals[role].data(),
+                    role_bytes[role]) == 0;
+        }
+    }
+    (void)ggml_moe_expert_inventory_unregister_model(&owner);
+    for (int role = 0; role < 3; role++) {
+        if (pools[role].slab) {
+            cudaFree(pools[role].slab);
+            pools[role].slab = nullptr;
+        }
+        if (mappings[role]) {
+            munmap(mappings[role], role_bytes[role] + 2 * page);
+        }
+    }
+    return ok ? 1 : 0;
+#endif
+}
+
 extern "C" int ggml_moe_cache_test_mixed_route_bundle_pin_guard(void) {
     moe_cache_shadow_tracker shadow;
     moe_cache_pool pool;
@@ -3869,10 +4569,13 @@ extern "C" int ggml_moe_cache_test_mixed_route_bundle_pin_guard(void) {
 
     const ggml_moe_expert_key pinned_bundle = {71, 1};
     const ggml_moe_expert_key free_bundle = {71, 2};
-    shadow.bundles.emplace(
-        pinned_bundle, moe_cache_shadow_bundle{UINT8_C(0x7), 1});
-    shadow.bundles.emplace(
-        free_bundle, moe_cache_shadow_bundle{UINT8_C(0x7), 0});
+    moe_cache_shadow_bundle pinned_state = {};
+    pinned_state.resident_parts = UINT8_C(0x7);
+    pinned_state.readers = 1;
+    shadow.bundles.emplace(pinned_bundle, std::move(pinned_state));
+    moe_cache_shadow_bundle free_state = {};
+    free_state.resident_parts = UINT8_C(0x7);
+    shadow.bundles.emplace(free_bundle, std::move(free_state));
     pool.slots[0].state = moe_cache_slot_state::valid;
     pool.slots[0].next = 1;
     pool.slots[0].shadow_managed = true;
@@ -3919,8 +4622,9 @@ extern "C" int ggml_moe_cache_test_per_role_atomic_eviction(void) {
                 GGML_MOE_EXPERT_STORE_OK) {
             return 0;
         }
-        shadow.bundles.emplace(
-            bundle, moe_cache_shadow_bundle{UINT8_C(0x7), 0});
+        moe_cache_shadow_bundle bundle_state = {};
+        bundle_state.resident_parts = UINT8_C(0x7);
+        shadow.bundles.emplace(bundle, std::move(bundle_state));
         moe_cache_slot & slot = pool.slots[role];
         slot.key = {(const void *)(uintptr_t)(100 + role), role};
         slot.state = moe_cache_slot_state::valid;
@@ -3969,6 +4673,7 @@ void ggml_moe_cache_register(const void * owner) {
     ggml_moe_cache.query_device = moe_cache_query_device;
     ggml_moe_cache.query_shape = moe_cache_query_shape;
     ggml_moe_cache.classify = moe_cache_classify;
+    ggml_moe_cache.static_model_validate = moe_cache_static_model_validate;
     ggml_moe_cache.managed_begin = moe_cache_managed_begin;
     ggml_moe_cache.managed_plan = moe_cache_managed_plan;
     ggml_moe_cache.managed_dispatch = moe_cache_managed_dispatch;

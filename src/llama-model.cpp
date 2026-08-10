@@ -23,6 +23,7 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "../ggml/src/ggml-moe-expert-store.h"
+#include "../ggml/src/ggml-backend-moe-cache.h"
 
 #include <algorithm>
 #include <array>
@@ -1677,6 +1678,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         inventory_arch = GGML_MOE_EXPERT_INVENTORY_ARCH_DEEPSEEK4;
     }
 
+    std::vector<ggml_moe_static_part_desc> static_parts;
     if (inventory_supported) {
         auto inventory_part = [](ggml_tensor * tensor,
                                  ggml_moe_expert_inventory_field field) {
@@ -1723,6 +1725,21 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 ggml_moe_expert_inventory_register(&group);
             if (status == GGML_MOE_EXPERT_STORE_OK) {
                 accepted++;
+                for (ggml_tensor * tensor : {
+                        layer.ffn_gate_exps,
+                        layer.ffn_up_exps,
+                        layer.ffn_down_exps}) {
+                    ggml_backend_buffer_t buffer = tensor && tensor->view_src
+                        ? tensor->view_src->buffer
+                        : tensor ? tensor->buffer : nullptr;
+                    static_parts.push_back({
+                        tensor ? tensor->data : nullptr,
+                        tensor ? ggml_nbytes(tensor) : 0,
+                        tensor ? (int32_t)tensor->type : -1,
+                        buffer && ggml_backend_buffer_get_type(buffer) ==
+                            ggml_backend_cpu_buffer_type(),
+                    });
+                }
             } else {
                 rejected++;
                 LLAMA_LOG_WARN("%s: routed expert bundle layer %d is unmanaged: %s\n",
@@ -1743,6 +1760,23 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         } else if (accepted > 0 || rejected > 0) {
             LLAMA_LOG_WARN("%s: expert inventory snapshot failed: %s\n",
                     __func__, ggml_moe_expert_store_status_name(snapshot_status));
+        }
+    }
+
+    const bool static_requested =
+        getenv("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE") != nullptr;
+    if (static_requested) {
+        if (!ggml_moe_cache.static_model_validate) {
+            throw std::runtime_error(
+                "static-exclusive MoE requested without a supporting provider");
+        }
+        const ggml_moe_static_model_desc static_model = {
+            this, (int32_t)inventory_arch, (int32_t)params.load_mode,
+            static_parts.data(), static_parts.size(),
+        };
+        if (!ggml_moe_cache.static_model_validate(&static_model)) {
+            throw std::runtime_error(
+                "static-exclusive MoE model/allocation validation failed");
         }
     }
 
