@@ -261,6 +261,16 @@ The source token remains held until every RAM worker has crossed a barrier and G
 
 Trace teardown includes `prefill-probes`, `prefill-admit`, `prefill-hits`, `prefill-chunks`, `managed-ram`, and `managed-gpu`. The OLMoE validation harness runs cache-off, 256 MiB pressure, and 4096 MiB coverage arms. It requires the final pressure counters to show causal prefill probing/admission with zero prefill hits, the full arm to show positive prefill GPU hits, and generated UTF-8 bytes and token IDs to match cache-off exactly. Bounded RSS, zero swap, and unchanged post-readiness reads/faults are gates for every arm.
 
+## Experimental static-exclusive OLMoE prototype
+
+Linux users may explicitly set `GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE=1` together with `GGML_CUDA_NO_PINNED=1`, `--load-mode none`, `--parallel 1`, and a fixed cache budget large enough for complete non-replacing pools. The mode is off by default and currently accepts only inventory-managed OLMoE with Q4_K gate/up and Q4_K or Q6_K down projections. Model startup verifies that every routed tensor is in an unlocked private pageable anonymous CPU allocation; any unsupported architecture, load mode, buffer, mapping, parallel count, automatic budget, or partial pool fails closed.
+
+Once all three synchronized device slots for a bundle are valid and unpinned, the store transitions to device authority and `madvise(MADV_DONTNEED)` decommits only page-aligned interior pages. Tensor addresses remain stable. Unaligned edge pages are retained and reported as `residual-bytes`; this is intentionally not zero duplication. Device-authoritative slots cannot be replaced or trimmed. Managed planning must route every released expert row to GPU or fail the graph.
+
+Normal context teardown and mutation/invalidation synchronously restore complete parts through an at-most-8 MiB pinned staging buffer, verify their pre-release checksums, transition authority back to HOST, and only then release device slots. A restore error preserves device authority and the slots; invalidation aborts rather than permitting mutation of an unrestored range. Static teardown reports released/restored bundles, logical/released/residual bytes, restore failures, and failure state.
+
+This is a static demand-fill prototype, not LRU exchange. Large prefill nodes that route more than the fixed 64 GPU rows after release fail closed rather than touching released RAM. Use short prefill plus decode for this V1. DeepSeek and model-destruction fast discard are not enabled.
+
 ## Current limitations
 
 - CUDA only. HIP, MUSA, Metal, Vulkan, and other backends do not register an implementation.
