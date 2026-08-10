@@ -181,6 +181,10 @@ grep -q 'requires --parallel 1' "$OUT/rejections/parallel.log"
     echo "source_revision=$REV"
     echo "binary_sha256=$(sha256sum "$BIN" | awk '{print $1}')"
     printf 'binary_version=%q\n' "$VERSION"
+    for library in libggml-base.so libggml-cpu.so libggml-cuda.so libllama.so libllama-common.so libllama-server-impl.so; do
+        path=$(readlink -f "$(dirname "$BIN")/$library")
+        echo "runtime_library=$path sha256=$(sha256sum "$path" | awk '{print $1}')"
+    done
     echo "model_sha256=$MODEL_SHA256"
     echo "memory_max=$MEMORY_MAX memory_swap_max=0"
     echo "static_logical_bytes=$logical"
