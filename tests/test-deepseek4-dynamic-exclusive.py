@@ -32,9 +32,20 @@ def status(pid):
             result[key[:-1]] = int(value) * 1024
     fields = pathlib.Path(f"/proc/{pid}/stat").read_text().split()
     result["majflt"] = int(fields[11])
-    for line in pathlib.Path(f"/proc/{pid}/io").read_text().splitlines():
+    try:
+        io_lines = pathlib.Path(f"/proc/{pid}/io").read_text().splitlines()
+    except (FileNotFoundError, PermissionError, ProcessLookupError):
+        io_lines = []
+    for line in io_lines:
         if line.startswith("read_bytes:"):
             result["read_bytes"] = int(line.split()[1])
+    try:
+        rollup = pathlib.Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines()
+        result["AnonHugePages"] = next(
+            int(line.split()[1]) * 1024 for line in rollup
+            if line.startswith("AnonHugePages:"))
+    except (FileNotFoundError, PermissionError, ProcessLookupError, StopIteration):
+        pass
     return result
 
 
@@ -156,11 +167,12 @@ def run(args, label, dynamic, port):
         raise RuntimeError(f"{label}: server exit {process.returncode}")
     result = {"label": label, "dynamic": dynamic, "prompt_tokens": prompt_tokens,
         "completion_tokens": completion.get("tokens", []), "completion": completion,
-        "probes": probes, "read_bytes_delta": finished["read_bytes"] - readiness["read_bytes"],
+        "probes": probes, "read_bytes_delta": (finished.get("read_bytes", 0) - readiness.get("read_bytes", 0)) if "read_bytes" in finished and "read_bytes" in readiness else None,
         "major_fault_delta": finished["majflt"] - readiness["majflt"],
         "peak_rss": max((x.get("VmRSS", 0) for x in samples), default=0),
         "steady_rss": finished.get("VmRSS", 0),
         "peak_swap": max((x.get("VmSwap", 0) for x in samples), default=0),
+        "peak_anon_huge_pages": max((x.get("AnonHugePages", 0) for x in samples), default=0),
         "devices": parse_devices(text), "teardown": parse_teardown(text),
         "worker_peak": max([int(v) for v in re.findall(r"worker-peak=(\d+)", text)] or [0])}
     (out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
