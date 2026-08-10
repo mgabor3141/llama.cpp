@@ -1233,7 +1233,9 @@ struct common_init_result::impl {
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
-    if (getenv("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE")) {
+    const char * static_exclusive =
+        getenv("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE");
+    if (static_exclusive && strcmp(static_exclusive, "1") == 0) {
         if (params.n_parallel != 1) {
             throw std::runtime_error(
                 "static-exclusive MoE requires --parallel 1");

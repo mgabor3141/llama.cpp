@@ -1763,8 +1763,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    const char * static_mode =
+        getenv("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE");
     const bool static_requested =
-        getenv("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE") != nullptr;
+        static_mode && strcmp(static_mode, "1") == 0;
     if (static_requested) {
         if (!ggml_moe_cache.static_model_validate) {
             throw std::runtime_error(

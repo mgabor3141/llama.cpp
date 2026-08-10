@@ -490,16 +490,19 @@ static bool moe_cache_static_range_is_pageable(
 
 static int moe_cache_static_model_validate(
         const ggml_moe_static_model_desc * model) {
-    if (getenv("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE") == nullptr) {
+    const char * static_mode =
+        getenv("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE");
+    if (!static_mode || strcmp(static_mode, "1") != 0) {
         return 1;
     }
 #if !defined(__linux__)
     MOE_CACHE_LOG("[moe-cache] static-exclusive rejected: Linux is required\n");
     return 0;
 #else
+    const char * no_pinned = getenv("GGML_CUDA_NO_PINNED");
     if (!model || !model->model || !model->parts || model->part_count == 0 ||
         model->inventory_arch != GGML_MOE_EXPERT_INVENTORY_ARCH_OLMOE ||
-        model->load_mode != 0 || getenv("GGML_CUDA_NO_PINNED") == nullptr ||
+        model->load_mode != 0 || !no_pinned || strcmp(no_pinned, "1") != 0 ||
         model->part_count % 3 != 0) {
         MOE_CACHE_LOG("[moe-cache] static-exclusive rejected: require OLMoE, load-mode none, GGML_CUDA_NO_PINNED=1, and complete parts\n");
         return 0;
