@@ -13,6 +13,7 @@
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
 #include "ggml-backend-moe-cache.h"
+#include "ggml-moe-expert-store.h"
 
 // Optional MoE expert cache function table, populated by a supporting backend.
 struct ggml_moe_cache_api ggml_moe_cache = {};
@@ -971,6 +972,23 @@ static char causes[GGML_DEFAULT_GRAPH_SIZE*16 + GGML_SCHED_MAX_SPLITS_DEBUG*GGML
 #define GET_CAUSE(node) ""
 #endif
 
+static bool ggml_backend_sched_is_managed_moe_weight(
+        const struct ggml_tensor * tensor) {
+    if (!tensor || !tensor->data) {
+        return false;
+    }
+    ggml_backend_buffer_t buffer = tensor->view_src
+        ? tensor->view_src->buffer : tensor->buffer;
+    if (!buffer || !ggml_backend_buffer_is_host(buffer) ||
+        ggml_backend_buffer_get_usage(buffer) !=
+            GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return false;
+    }
+    struct ggml_moe_expert_inventory_lookup lookup = {};
+    return ggml_moe_expert_inventory_lookup(tensor->data, 0, &lookup) ==
+        GGML_MOE_EXPERT_STORE_OK;
+}
+
 // returns the backend that should be used for the node based on the current locations
 static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, struct ggml_tensor * tensor) {
     // assign pre-allocated nodes to their backend
@@ -1138,6 +1156,25 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     graph->uid = ggml_graph_next_uid();
 
+    // Inventory-managed expert tensors are model-owned provider inputs. They
+    // may only be consumed as MUL_MAT_ID weights and must remain on the CPU
+    // backend; generic scheduler copies/offload would create an untracked
+    // authority path, especially for large prefill nodes.
+    for (int i = 0; i < graph->n_nodes; i++) {
+        struct ggml_tensor * node = graph->nodes[i];
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            struct ggml_tensor * src = node->src[j];
+            if (!ggml_backend_sched_is_managed_moe_weight(src)) {
+                continue;
+            }
+            GGML_ASSERT(node->op == GGML_OP_MUL_MAT_ID && j == 0);
+            tensor_backend_id(node) = sched->n_backends - 1;
+            tensor_backend_id(src) = sched->n_backends - 1;
+            SET_CAUSE(node, "managed-moe");
+            SET_CAUSE(src, "managed-moe-weight");
+        }
+    }
+
     // pass 1: assign backends to ops with pre-allocated inputs
     for (int i = 0; i < graph->n_leafs; i++) {
         struct ggml_tensor * leaf = graph->leafs[i];
@@ -1269,6 +1306,11 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             continue;
         }
         int * node_backend_id = &tensor_backend_id(node);
+        if (node->op == GGML_OP_MUL_MAT_ID &&
+            ggml_backend_sched_is_managed_moe_weight(node->src[0])) {
+            GGML_ASSERT(*node_backend_id == sched->n_backends - 1);
+            continue;
+        }
         if (*node_backend_id == -1) {
             // unassigned node: find the backend with the most supported inputs
             int n_supported_best = -1;

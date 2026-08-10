@@ -728,6 +728,63 @@ static bool run_scenario(
     return output_ok && stage_ok;
 }
 
+static bool run_managed_error_scenario(
+        const char * name,
+        const char * fail_stage,
+        ggml_backend_t cuda,
+        ggml_backend_t cpu,
+        test_graph & graph,
+        ggml_tensor * managed_weight,
+        log_capture & capture,
+        bool fused) {
+    configure_cache(fail_stage);
+    capture.clear();
+    ggml_backend_t backends[] = {cuda, cpu};
+    ggml_backend_sched_t scheduler = ggml_backend_sched_new(
+            backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
+    bool ok = scheduler && ggml_backend_sched_alloc_graph(scheduler, graph.graph);
+    if (ok) {
+        ok &= ggml_backend_sched_get_tensor_backend(scheduler, graph.out) == cpu;
+        ok &= ggml_backend_sched_get_tensor_backend(scheduler, managed_weight) == cpu;
+    }
+    std::vector<float> sentinel(ggml_nelements(graph.out), 1234.5f);
+    bool failed = false;
+    for (int step = 0; ok && step < max_steps; step++) {
+        ggml_backend_tensor_set(graph.out, sentinel.data(), 0,
+                sentinel.size() * sizeof(float));
+        const ggml_status status =
+            ggml_backend_sched_graph_compute(scheduler, graph.graph);
+        if (status != GGML_STATUS_SUCCESS) {
+            failed = true;
+            if (!fused && (strcmp(fail_stage, "prepare") == 0 ||
+                strstr(fail_stage, "dispatch") != nullptr)) {
+                std::vector<float> actual(sentinel.size());
+                ggml_backend_tensor_get(graph.out, actual.data(), 0,
+                        actual.size() * sizeof(float));
+                ok &= actual == sentinel;
+            }
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (scheduler) {
+        ggml_backend_sched_free(scheduler);
+    }
+    const std::string log = capture.get();
+    bool stage_seen = strcmp(fail_stage, "prepare") == 0;
+    if (strstr(fail_stage, "dispatch") != nullptr) {
+        stage_seen = has_positive_field(log, "dispatch-fail=");
+    } else if (strstr(fail_stage, "collect") != nullptr) {
+        stage_seen = has_positive_field(log, "collect-fail=");
+    }
+    ok &= failed && stage_seen;
+    printf("%s: %s\n", name, ok ? "OK" : "FAIL");
+    if (!ok) {
+        fprintf(stderr, "%s did not fail closed\n%s", name, log.c_str());
+    }
+    return ok;
+}
+
 static bool run_atomic_bundle_shadow(
         ggml_backend_t cuda,
         ggml_backend_t cpu,
@@ -888,6 +945,105 @@ static bool run_shadow_model_churn(
                 log.c_str());
     }
     printf("cache-shadow-model-churn: %s\n", ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool run_managed_prefill_boundary(
+        int64_t n_tokens,
+        ggml_backend_t cuda,
+        ggml_backend_t cpu,
+        ggml_tensor * weights,
+        log_capture & capture) {
+    const ggml_init_params params = {
+        6 * ggml_tensor_overhead(), nullptr, true,
+    };
+    ggml_context * ctx = ggml_init(params);
+    if (!ctx) {
+        return false;
+    }
+    constexpr int64_t top_k = 8;
+    ggml_tensor * ids = ggml_new_tensor_2d(
+            ctx, GGML_TYPE_I32, top_k, n_tokens);
+    ggml_tensor * acts = ggml_new_tensor_3d(
+            ctx, GGML_TYPE_F32, n_in, top_k, n_tokens);
+    ggml_set_name(ids, "managed_prefill_ids");
+    ggml_set_name(acts, "managed_prefill_acts");
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+    if (!buffer) {
+        ggml_free(ctx);
+        return false;
+    }
+    std::vector<int32_t> id_data((size_t)top_k * n_tokens);
+    for (int64_t token = 0; token < n_tokens; token++) {
+        for (int64_t id = 0; id < top_k; id++) {
+            id_data[(size_t)token * top_k + id] =
+                (int32_t)((token * 13 + id * 7) % n_expert);
+        }
+    }
+    std::vector<float> act_data(ggml_nelements(acts));
+    for (size_t index = 0; index < act_data.size(); index++) {
+        act_data[index] = 0.17f * std::sin((float)index * 0.013f) -
+            0.11f * std::cos((float)index * 0.021f);
+    }
+    ggml_backend_tensor_set(ids, id_data.data(), 0,
+            id_data.size() * sizeof(id_data[0]));
+    ggml_backend_tensor_set(acts, act_data.data(), 0,
+            act_data.size() * sizeof(act_data[0]));
+    test_graph graph = make_graph(cpu, weights, acts, ids);
+    bool ok = graph.ctx && graph.buffer;
+    std::vector<float> reference(ggml_nelements(graph.out));
+    if (ok) {
+        set_env("GGML_CUDA_MOE_CACHE", "0");
+        ok = ggml_backend_graph_compute(cpu, graph.graph) == GGML_STATUS_SUCCESS;
+        if (ok) {
+            ggml_backend_tensor_get(graph.out, reference.data(), 0,
+                    reference.size() * sizeof(float));
+        }
+    }
+
+    configure_cache(nullptr);
+    capture.clear();
+    ggml_backend_t backends[] = {cuda, cpu};
+    ggml_backend_sched_t scheduler = ggml_backend_sched_new(
+            backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
+    ok &= scheduler && ggml_backend_sched_alloc_graph(scheduler, graph.graph);
+    if (ok) {
+        ok &= ggml_backend_sched_get_tensor_backend(scheduler, graph.out) == cpu;
+        ok &= ggml_backend_sched_get_tensor_backend(scheduler, weights) == cpu;
+    }
+    std::vector<float> actual(reference.size());
+    for (int step = 0; ok && step < 10; step++) {
+        ok &= ggml_backend_sched_graph_compute(scheduler, graph.graph) ==
+            GGML_STATUS_SUCCESS;
+        if (!ok) {
+            break;
+        }
+        ggml_backend_tensor_get(graph.out, actual.data(), 0,
+                actual.size() * sizeof(float));
+        ok &= compare_output(reference, actual, 2e-3);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    if (scheduler) {
+        ggml_backend_sched_free(scheduler);
+    }
+    const std::string log = capture.get();
+    const bool observed = has_positive_field(log, "prefill-probes=") &&
+        has_positive_field(log, "prefill-admit=") &&
+        has_positive_field(log, "prefill-hits=") &&
+        has_positive_field(log, "prefill-chunks=") &&
+        has_positive_field(log, "managed-ram=") &&
+        has_positive_field(log, "managed-gpu=") &&
+        log.find("bypassing") == std::string::npos;
+    ok &= observed;
+    printf("cache-managed-prefill-%lld: %s\n",
+            (long long)n_tokens, ok ? "OK" : "FAIL");
+    if (!observed) {
+        fprintf(stderr, "managed prefill participation missing for %lld tokens\n%s",
+                (long long)n_tokens, log.c_str());
+    }
+    free_graph(graph);
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
     return ok;
 }
 
@@ -3297,8 +3453,22 @@ int main() {
         ggml_backend_free(cpu);
         return 1;
     }
+    if (ggml_moe_expert_inventory_unregister_model(&inventory_owner) !=
+            GGML_MOE_EXPERT_STORE_OK) {
+        fprintf(stderr, "failed to stage unmanaged cache tests\n");
+        return 1;
+    }
 
     bool ok = run_capability_queries(cuda_device, cpu);
+    const ggml_moe_cache_tensor_desc unmanaged_desc = {
+        weights->name, weights->data, weights->nb[2],
+        weights->ne[0], weights->ne[1], weights->ne[2], weights->type,
+    };
+    const bool unmanaged_provider_ok = ggml_moe_cache.classify &&
+        ggml_moe_cache.classify(&unmanaged_desc) == GGML_MOE_PROVIDER_UNMANAGED;
+    printf("cache-provider-unmanaged: %s\n",
+            unmanaged_provider_ok ? "OK" : "FAIL");
+    ok &= unmanaged_provider_ok;
     const bool mixed_route_pin_ok =
         ggml_moe_cache_test_mixed_route_bundle_pin_guard() != 0;
     printf("cache-mixed-route-bundle-pin: %s\n",
@@ -3316,13 +3486,42 @@ int main() {
             capture, "1", nullptr, "0");
     ok &= run_scenario("dispatch-fallback", "dispatch", cuda, cpu, graph, reference, capture);
     ok &= run_scenario("collect-fallback", "collect", cuda, cpu, graph, reference, capture);
+    ok &= ggml_moe_expert_inventory_register(&inventory_group) ==
+        GGML_MOE_EXPERT_STORE_OK;
+    const bool managed_provider_ok = ggml_moe_cache.classify &&
+        ggml_moe_cache.classify(&unmanaged_desc) == GGML_MOE_PROVIDER_READY;
+    printf("cache-provider-managed: %s\n",
+            managed_provider_ok ? "OK" : "FAIL");
+    ok &= managed_provider_ok;
     ok &= run_scenario("insert-fallback", "insert", cuda, cpu, graph, reference, capture);
     ok &= run_scenario("slab-fallback", "slab", cuda, cpu, graph, reference, capture);
+    for (const int64_t boundary : {INT64_C(8), INT64_C(9), INT64_C(32),
+                                  INT64_C(64), INT64_C(129)}) {
+        ok &= run_managed_prefill_boundary(
+                boundary, cuda, cpu, weights, capture);
+    }
+    ok &= run_managed_error_scenario(
+            "cache-managed-unfused-prepare-error", "prepare",
+            cuda, cpu, graph, weights, capture, false);
+    ok &= run_managed_error_scenario(
+            "cache-managed-unfused-dispatch-error", "dispatch",
+            cuda, cpu, graph, weights, capture, false);
+    ok &= run_managed_error_scenario(
+            "cache-managed-unfused-collect-error", "collect",
+            cuda, cpu, graph, weights, capture, false);
+    ok &= run_managed_error_scenario(
+            "cache-managed-fused-dispatch-error", "fused-dispatch",
+            cuda, cpu, atomic_bundle_graph, weights, capture, true);
+    ok &= run_managed_error_scenario(
+            "cache-managed-fused-collect-error", "fused-collect",
+            cuda, cpu, atomic_bundle_graph, weights, capture, true);
     ok &= run_atomic_bundle_shadow(
             cuda, cpu, atomic_bundle_graph, ids, capture);
     ok &= run_shadow_model_churn(
             cuda, cpu, atomic_bundle_graph, ids,
             &inventory_owner, inventory_group, capture);
+    ok &= ggml_moe_expert_inventory_unregister_model(&inventory_owner) ==
+        GGML_MOE_EXPERT_STORE_OK;
     ok &= run_scenario(
             "cache-fused-swiglu", nullptr, cuda, cpu,
             fused_graph, fused_reference, capture,
@@ -3449,11 +3648,6 @@ int main() {
     (void) cuda_reg;
     printf("cache-backend-unload: SKIP (static backend)\n");
 #endif
-    if (ggml_moe_expert_inventory_unregister_model(&inventory_owner) !=
-            GGML_MOE_EXPERT_STORE_OK) {
-        fprintf(stderr, "failed to unregister atomic bundle test inventory\n");
-        ok = false;
-    }
     if (static_buffer) {
         ggml_backend_buffer_free(static_buffer);
     }

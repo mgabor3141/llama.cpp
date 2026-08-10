@@ -54,12 +54,55 @@ enum ggml_moe_cache_mode {
     GGML_MOE_CACHE_MODE_ON = 2,
 };
 
+// Managed-provider contract. UNMANAGED preserves the stock/raw path. READY
+// makes the provider authoritative for row classification. ERROR is fatal to
+// the graph and must never fall back to the raw weight pointer.
+enum ggml_moe_provider_status {
+    GGML_MOE_PROVIDER_UNMANAGED = 0,
+    GGML_MOE_PROVIDER_READY = 1,
+    GGML_MOE_PROVIDER_ERROR = 2,
+};
+
+enum ggml_moe_provider_row_location {
+    GGML_MOE_PROVIDER_ROW_RAM = 0,
+    GGML_MOE_PROVIDER_ROW_GPU = 1,
+};
+
+struct ggml_moe_provider_row {
+    enum ggml_moe_provider_row_location location;
+    int32_t slot;
+};
+
 struct ggml_moe_cache_api {
     const void * owner;
 
     int (*query_config)(int automatic, size_t budget_mib, struct ggml_moe_cache_config * config);
     int (*query_device)(void * device, const struct ggml_moe_cache_config * config, struct ggml_moe_cache_device_caps * caps);
     int (*query_shape)(int wtype, int64_t n_in, int64_t n_out, int64_t n_expert, size_t expert_size, struct ggml_moe_cache_shape_caps * caps);
+
+    // Classifies a MUL_MAT_ID weight through the model-owned inventory.
+    // READY guarantees canonical host rows remain valid in this shadow slice.
+    enum ggml_moe_provider_status (*classify)(
+            const struct ggml_moe_cache_tensor_desc * weight);
+
+    // Tri-state wrappers for managed rows. plan reports an explicit RAM/GPU
+    // location for every row. dispatch/collect ERROR is graph-fatal.
+    enum ggml_moe_provider_status (*managed_plan)(
+            void * node, const int32_t * ids, int n_ids,
+            struct ggml_moe_provider_row * rows);
+    enum ggml_moe_provider_status (*managed_dispatch)(
+            void * node, int wtype, int64_t n_in, int64_t n_out, int n_hits,
+            const int32_t * slot_idx, const float * const * act_rows);
+    enum ggml_moe_provider_status (*managed_collect)(
+            void * node, int n_hits, float * const * dst_rows, int64_t n_out);
+    enum ggml_moe_provider_status (*managed_fused_begin)(
+            const struct ggml_moe_cache_tensor_desc * up,
+            const struct ggml_moe_cache_tensor_desc * gate,
+            int glu_op, float up_min, float up_max,
+            float gate_min, float gate_max,
+            const int32_t * ids, int n_rows, int64_t n_tokens,
+            const float * const * act_rows, uint64_t * hit_mask,
+            void ** node);
 
     // The scheduler owns one cache session. backends contains the scheduler's actual backend set, so the provider can use only selected CUDA devices.
     void * (*session_create)(void * const * backends, int n_backends, const struct ggml_moe_cache_config * config);

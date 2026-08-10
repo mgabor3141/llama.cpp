@@ -1458,6 +1458,10 @@ UseGgmlGemm2:;
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id)*ids->ne[0]*ids->ne[1] + (i1)]
 #define MOE_CACHE_MAX_TOPK 64
 
+struct mmid_provider_shared {
+    int status;
+};
+
 struct mmid_row_mapping {
     int32_t i1;
     int32_t i2;
@@ -1579,22 +1583,27 @@ static void ggml_compute_forward_mul_mat_id_impl(
     const int64_t moe_cache_n_rows = ids->ne[0] > 0 && ids->ne[1] > 0 &&
         ids->ne[0] <= INT64_MAX / ids->ne[1]
         ? ids->ne[0] * ids->ne[1] : INT64_MAX;
-    const bool moe_cache_rows_fit =
-        moe_cache_n_rows <= MOE_CACHE_MAX_TOPK;
     void *        moe_cache_node = NULL;
+    bool          moe_provider_managed = false;
     int           moe_cache_n_hits = 0;
     int32_t       moe_cache_slot_idx[MOE_CACHE_MAX_TOPK];
     int32_t       moe_cache_compact[MOE_CACHE_MAX_TOPK];
     int32_t       moe_cache_experts[MOE_CACHE_MAX_TOPK];
     int32_t       moe_cache_ids[MOE_CACHE_MAX_TOPK];
     int32_t       moe_cache_tokens[MOE_CACHE_MAX_TOPK];
+    int64_t       moe_cache_logical[MOE_CACHE_MAX_TOPK];
     const float * moe_cache_acts[MOE_CACHE_MAX_TOPK];
     float *       moe_cache_rows[MOE_CACHE_MAX_TOPK];
 
     void * wdata_cur = params->wdata;
 
+    struct mmid_provider_shared * provider_shared =
+        incr_ptr_aligned(&wdata_cur, sizeof(struct mmid_provider_shared), sizeof(int64_t));
+    void * src1_wdata = NULL;
+
     if (src1->type != vec_dot_type) {
-        incr_ptr_aligned(&wdata_cur, ggml_row_size(vec_dot_type, ggml_nelements(src1)), sizeof(int64_t));
+        src1_wdata = incr_ptr_aligned(
+            &wdata_cur, ggml_row_size(vec_dot_type, ggml_nelements(src1)), sizeof(int64_t));
     }
 
     int64_t * matrix_row_counts = // [n_as]
@@ -1608,8 +1617,43 @@ static void ggml_compute_forward_mul_mat_id_impl(
 
     GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
 
+    if (ith == 0) {
+        provider_shared->status = GGML_MOE_PROVIDER_UNMANAGED;
+        if (allow_moe_cache && ggml_moe_cache.classify) {
+            const struct ggml_moe_cache_tensor_desc desc = {
+                src0->name, src0->data, nb02,
+                ne00, ne01, ne02, (int32_t)type,
+            };
+            provider_shared->status = ggml_moe_cache.classify(&desc);
+            if (provider_shared->status == GGML_MOE_PROVIDER_READY) {
+                ggml_backend_buffer_t src0_buffer = src0->view_src
+                    ? src0->view_src->buffer : src0->buffer;
+                if (!ggml_moe_cache.managed_plan ||
+                    !ggml_moe_cache.managed_dispatch ||
+                    !ggml_moe_cache.managed_collect ||
+                    !ggml_moe_cache.begin || !ggml_moe_cache.end ||
+                    src0->op != GGML_OP_NONE || !src0_buffer ||
+                    !ggml_backend_buffer_is_host(src0_buffer) ||
+                    ggml_backend_buffer_get_usage(src0_buffer) !=
+                        GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+                    src1->type != GGML_TYPE_F32) {
+                    provider_shared->status = GGML_MOE_PROVIDER_ERROR;
+                }
+            }
+        }
+        if (provider_shared->status == GGML_MOE_PROVIDER_ERROR) {
+            params->threadpool->ec = GGML_STATUS_FAILED;
+        }
+    }
+    ggml_barrier(params->threadpool);
+    moe_provider_managed =
+        provider_shared->status == GGML_MOE_PROVIDER_READY;
+    if (provider_shared->status == GGML_MOE_PROVIDER_ERROR) {
+        return;
+    }
+
     if (src1->type != vec_dot_type) {
-        char * wdata = params->wdata;
+        char * wdata = (char *)src1_wdata;
 
         const size_t nbw0 = ggml_type_size(vec_dot_type);
         const size_t nbw1 = ggml_row_size(vec_dot_type, ne10);
@@ -1648,37 +1692,110 @@ static void ggml_compute_forward_mul_mat_id_impl(
     if (ith == 0) {
         ggml_backend_buffer_t src0_buffer =
             src0->view_src ? src0->view_src->buffer : src0->buffer;
-        if (allow_moe_cache &&
+        const bool cache_eligible = allow_moe_cache &&
             ggml_moe_cache.begin && ggml_moe_cache.plan &&
             ggml_moe_cache.dispatch && ggml_moe_cache.collect && ggml_moe_cache.end &&
             src0->op == GGML_OP_NONE && src0_buffer &&
             ggml_backend_buffer_is_host(src0_buffer) &&
             ggml_backend_buffer_get_usage(src0_buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-            src1->type == GGML_TYPE_F32) {
+            src1->type == GGML_TYPE_F32;
+        if (cache_eligible) {
             moe_cache_node = ggml_moe_cache.begin(src0->name, src0->data, nb02,
                                                   ne00, ne01, (int) type, ne02,
                                                   ids->ne[1], moe_cache_n_rows);
-            if (moe_cache_node && !moe_cache_rows_fit) {
-                ggml_moe_cache.end(moe_cache_node);
-                moe_cache_node = NULL;
-            } else if (moe_cache_node) {
+        }
+        if (moe_cache_node) {
+            for (int64_t first = 0; first < moe_cache_n_rows;
+                 first += MOE_CACHE_MAX_TOPK) {
+                const int chunk = (int)MIN(
+                    (int64_t)MOE_CACHE_MAX_TOPK, moe_cache_n_rows - first);
                 int32_t expert_ids[MOE_CACHE_MAX_TOPK];
-                for (int64_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
-                    for (int id = 0; id < n_ids; ++id) {
-                        expert_ids[iid1*n_ids + id] = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
+                struct ggml_moe_provider_row provider_rows[MOE_CACHE_MAX_TOPK];
+                for (int index = 0; index < chunk; index++) {
+                    const int64_t logical = first + index;
+                    const int64_t token = logical / n_ids;
+                    const int id = (int)(logical % n_ids);
+                    expert_ids[index] = *(const int32_t *)((const char *)ids->data +
+                        token*ids->nb[1] + id*ids->nb[0]);
+                }
+                if (moe_provider_managed) {
+                    const enum ggml_moe_provider_status status =
+                        ggml_moe_cache.managed_plan(
+                            moe_cache_node, expert_ids, chunk, provider_rows);
+                    if (status != GGML_MOE_PROVIDER_READY) {
+                        provider_shared->status = GGML_MOE_PROVIDER_ERROR;
+                        params->threadpool->ec = GGML_STATUS_FAILED;
+                        break;
+                    }
+                } else {
+                    ggml_moe_cache.plan(
+                        moe_cache_node, expert_ids, chunk, moe_cache_slot_idx);
+                    for (int index = 0; index < chunk; index++) {
+                        provider_rows[index].location = moe_cache_slot_idx[index] >= 0
+                            ? GGML_MOE_PROVIDER_ROW_GPU : GGML_MOE_PROVIDER_ROW_RAM;
+                        provider_rows[index].slot = moe_cache_slot_idx[index];
                     }
                 }
-                ggml_moe_cache.plan(moe_cache_node, expert_ids, n_ids * ids->ne[1], moe_cache_slot_idx);
+                for (int index = 0; index < chunk &&
+                     moe_cache_n_hits < MOE_CACHE_MAX_TOPK; index++) {
+                    if (provider_rows[index].location != GGML_MOE_PROVIDER_ROW_GPU) {
+                        continue;
+                    }
+                    const int64_t logical = first + index;
+                    const int32_t token = (int32_t)(logical / n_ids);
+                    const int32_t id = (int32_t)(logical % n_ids);
+                    moe_cache_compact[moe_cache_n_hits] = provider_rows[index].slot;
+                    moe_cache_experts[moe_cache_n_hits] = expert_ids[index];
+                    moe_cache_ids[moe_cache_n_hits] = id;
+                    moe_cache_tokens[moe_cache_n_hits] = token;
+                    moe_cache_logical[moe_cache_n_hits] = logical;
+                    moe_cache_acts[moe_cache_n_hits] = (const float *)((const char *)src1->data +
+                        (id % ne11)*nb11 + token*nb12);
+                    moe_cache_rows[moe_cache_n_hits] = (float *)((char *)dst->data +
+                        token*nb2 + id*nb1);
+                    moe_cache_n_hits++;
+                }
             }
         }
+        if (provider_shared->status != GGML_MOE_PROVIDER_ERROR &&
+            moe_cache_node && moe_cache_n_hits > 0) {
+            const bool accepted = moe_provider_managed
+                ? ggml_moe_cache.managed_dispatch(
+                    moe_cache_node, (int)type, ne00, ne01,
+                    moe_cache_n_hits, moe_cache_compact, moe_cache_acts) ==
+                        GGML_MOE_PROVIDER_READY
+                : ggml_moe_cache.dispatch(
+                    moe_cache_node, (int)type, ne00, ne01,
+                    moe_cache_n_hits, moe_cache_compact, moe_cache_acts) != 0;
+            if (!accepted) {
+                if (moe_provider_managed) {
+                    provider_shared->status = GGML_MOE_PROVIDER_ERROR;
+                    params->threadpool->ec = GGML_STATUS_FAILED;
+                } else {
+                    moe_cache_n_hits = 0;
+                }
+                ggml_moe_cache.end(moe_cache_node);
+                moe_cache_node = NULL;
+            }
+        } else if (moe_cache_node) {
+            ggml_moe_cache.end(moe_cache_node);
+            moe_cache_node = NULL;
+        }
+    }
 
+    ggml_barrier(params->threadpool);
+    if (provider_shared->status == GGML_MOE_PROVIDER_ERROR) {
+        return;
+    }
+
+    if (ith == 0) {
         // initialize matrix_row_counts
         memset(matrix_row_counts, 0, n_as*sizeof(int64_t));
 
         // group rows by src0 matrix
         for (int64_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
             for (int id = 0; id < n_ids; ++id) {
-                const int logical_row = (int) (iid1*n_ids + id);
+                const int64_t logical_row = iid1*n_ids + id;
                 if (use_row_mask) {
                     GGML_ASSERT(logical_row < MOE_CACHE_MAX_TOPK);
                     if ((row_mask & (UINT64_C(1) << logical_row)) == 0) {
@@ -1689,15 +1806,14 @@ static void ggml_compute_forward_mul_mat_id_impl(
 
                 assert(i02 >= 0 && i02 < n_as);
 
-                if (moe_cache_node && moe_cache_slot_idx[iid1*n_ids + id] >= 0) {
-                    const int64_t i11 = id % ne11;
-                    moe_cache_compact[moe_cache_n_hits] = moe_cache_slot_idx[iid1*n_ids + id];
-                    moe_cache_experts[moe_cache_n_hits] = i02;
-                    moe_cache_ids[moe_cache_n_hits]     = id;
-                    moe_cache_tokens[moe_cache_n_hits]  = iid1;
-                    moe_cache_acts[moe_cache_n_hits]    = (const float *) ((const char *) src1->data + i11*nb11 + iid1*nb12);
-                    moe_cache_rows[moe_cache_n_hits]    = (float *) ((char *) dst->data + iid1*nb2 + id*nb1);
-                    moe_cache_n_hits++;
+                bool gpu_row = false;
+                for (int hit = 0; hit < moe_cache_n_hits; hit++) {
+                    if (moe_cache_logical[hit] == logical_row) {
+                        gpu_row = true;
+                        break;
+                    }
+                }
+                if (gpu_row) {
                     continue;
                 }
 
@@ -1706,23 +1822,6 @@ static void ggml_compute_forward_mul_mat_id_impl(
             }
         }
 
-        if (moe_cache_node && moe_cache_n_hits > 0) {
-            if (!ggml_moe_cache.dispatch(moe_cache_node, (int) type, ne00, ne01,
-                                         moe_cache_n_hits, moe_cache_compact, moe_cache_acts)) {
-                for (int i = 0; i < moe_cache_n_hits; i++) {
-                    const int expert = moe_cache_experts[i];
-                    MMID_MATRIX_ROW(expert, matrix_row_counts[expert]) =
-                        (struct mmid_row_mapping) {moe_cache_ids[i], moe_cache_tokens[i]};
-                    matrix_row_counts[expert] += 1;
-                }
-                moe_cache_n_hits = 0;
-                ggml_moe_cache.end(moe_cache_node);
-                moe_cache_node = NULL;
-            }
-        } else if (moe_cache_node) {
-            ggml_moe_cache.end(moe_cache_node);
-            moe_cache_node = NULL;
-        }
     }
 
     // reset current_chunk
@@ -1741,7 +1840,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
         }
 
         const char * src0_cur = (const char *) src0->data + cur_a * nb02;
-        const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+        const void * wdata = (src1->type == vec_dot_type) ? src1->data : src1_wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
         const int64_t nr0 = ne01;
@@ -1795,8 +1894,17 @@ static void ggml_compute_forward_mul_mat_id_impl(
     }
 
     if (ith == 0 && moe_cache_node) {
-        if (!ggml_moe_cache.collect(moe_cache_node, moe_cache_n_hits, moe_cache_rows, ne0)) {
-            const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+        const bool collected = moe_provider_managed
+            ? ggml_moe_cache.managed_collect(
+                moe_cache_node, moe_cache_n_hits, moe_cache_rows, ne0) ==
+                    GGML_MOE_PROVIDER_READY
+            : ggml_moe_cache.collect(
+                moe_cache_node, moe_cache_n_hits, moe_cache_rows, ne0) != 0;
+        if (!collected && moe_provider_managed) {
+            provider_shared->status = GGML_MOE_PROVIDER_ERROR;
+            params->threadpool->ec = GGML_STATUS_FAILED;
+        } else if (!collected) {
+            const void * wdata = (src1->type == vec_dot_type) ? src1->data : src1_wdata;
             const size_t row_size = ggml_row_size(vec_dot_type, ne10);
             for (int i = 0; i < moe_cache_n_hits; i++) {
                 const int expert = moe_cache_experts[i];
@@ -1825,6 +1933,8 @@ struct moe_cache_fused_state {
     uint64_t hit_mask;
     int n_hits;
     int collect_ok;
+    int provider_status;
+    int managed;
     int32_t ids[MOE_CACHE_MAX_TOPK];
     const float * acts[MOE_CACHE_MAX_TOPK];
     float * rows[MOE_CACHE_MAX_TOPK];
@@ -2981,7 +3091,7 @@ struct ggml_cplan ggml_graph_plan(
                     } break;
                 case GGML_OP_MUL_MAT_ID:
                     {
-                        cur = 0;
+                        cur = sizeof(struct mmid_provider_shared) + sizeof(int64_t);
                         const struct ggml_tensor * src0 = node->src[0];
                         const struct ggml_tensor * src1 = node->src[1];
                         const struct ggml_tensor * ids = node->src[2];
@@ -3394,12 +3504,43 @@ static int ggml_cpu_try_fuse_moe_cache(
                 state->acts[row] = (const float *)((const char *)acts->data + token*acts->nb[2] + (id % acts->ne[1])*acts->nb[1]);
             }
         }
-        state->node = ggml_moe_cache.fused_begin(
-                &up_desc, &gate_desc, (int)GGML_GLU_OP_SWIGLU,
-                fusion.up_min, fusion.up_max,
-                fusion.gate_min, fusion.gate_max,
-                state->ids, n_rows, n_tokens,
-                state->acts, &state->hit_mask);
+        const enum ggml_moe_provider_status up_status =
+            ggml_moe_cache.classify
+                ? ggml_moe_cache.classify(&up_desc)
+                : GGML_MOE_PROVIDER_UNMANAGED;
+        const enum ggml_moe_provider_status gate_status =
+            ggml_moe_cache.classify
+                ? ggml_moe_cache.classify(&gate_desc)
+                : GGML_MOE_PROVIDER_UNMANAGED;
+        state->managed = up_status == GGML_MOE_PROVIDER_READY;
+        state->provider_status =
+            up_status == GGML_MOE_PROVIDER_ERROR ||
+            gate_status == GGML_MOE_PROVIDER_ERROR ||
+            (up_status == GGML_MOE_PROVIDER_READY) !=
+                (gate_status == GGML_MOE_PROVIDER_READY)
+                ? GGML_MOE_PROVIDER_ERROR : up_status;
+        if (state->provider_status == GGML_MOE_PROVIDER_ERROR) {
+            params->threadpool->ec = GGML_STATUS_FAILED;
+        } else if (state->managed) {
+            if (!ggml_moe_cache.managed_fused_begin ||
+                ggml_moe_cache.managed_fused_begin(
+                    &up_desc, &gate_desc, (int)GGML_GLU_OP_SWIGLU,
+                    fusion.up_min, fusion.up_max,
+                    fusion.gate_min, fusion.gate_max,
+                    state->ids, n_rows, n_tokens,
+                    state->acts, &state->hit_mask, &state->node) !=
+                        GGML_MOE_PROVIDER_READY) {
+                state->provider_status = GGML_MOE_PROVIDER_ERROR;
+                params->threadpool->ec = GGML_STATUS_FAILED;
+            }
+        } else {
+            state->node = ggml_moe_cache.fused_begin(
+                    &up_desc, &gate_desc, (int)GGML_GLU_OP_SWIGLU,
+                    fusion.up_min, fusion.up_max,
+                    fusion.gate_min, fusion.gate_max,
+                    state->ids, n_rows, n_tokens,
+                    state->acts, &state->hit_mask);
+        }
         if (state->node) {
             for (int row = 0; row < n_rows; row++) {
                 if (state->hit_mask & (UINT64_C(1) << row)) {
@@ -3411,6 +3552,9 @@ static int ggml_cpu_try_fuse_moe_cache(
     }
 
     ggml_barrier(params->threadpool);
+    if (state->provider_status == GGML_MOE_PROVIDER_ERROR) {
+        return fusion.skipped;
+    }
     const bool fusion_active = state->node != NULL;
     ggml_barrier(params->threadpool);
     if (!fusion_active) {
@@ -3436,13 +3580,23 @@ static int ggml_cpu_try_fuse_moe_cache(
             fusion.clamped, fusion.up_min, fusion.up_max,
             fusion.gate_min, fusion.gate_max);
     if (params->ith == 0) {
-        state->collect_ok = ggml_moe_cache.collect(
+        state->collect_ok = state->managed
+            ? ggml_moe_cache.managed_collect(
+                state->node, state->n_hits, state->rows, glu->ne[0]) ==
+                    GGML_MOE_PROVIDER_READY
+            : ggml_moe_cache.collect(
                 state->node, state->n_hits, state->rows, glu->ne[0]);
         ggml_moe_cache.end(state->node);
         state->node = NULL;
     }
     ggml_barrier(params->threadpool);
 
+    if (!state->collect_ok && state->managed) {
+        if (params->ith == 0) {
+            params->threadpool->ec = GGML_STATUS_FAILED;
+        }
+        return fusion.skipped;
+    }
     if (!state->collect_ok) {
         ggml_compute_forward_mul_mat_id_impl(
                 &sub_params, up, state->hit_mask, true, false);
