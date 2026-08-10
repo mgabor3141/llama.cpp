@@ -8,8 +8,9 @@ MODEL_SHA256=${MODEL_SHA256:-8c310f1435a1222338fd2d3d974975be9cd908180b644bab0c2
 PORT=${PORT:-8040}
 OUT=${OUT:-/tmp/olmoe-static-exclusive}
 MEMORY_MAX=${MEMORY_MAX:-6G}
-mkdir -p "$OUT/static" "$OUT/off" "$OUT/rejections"
-rm -f "$OUT/manifest.txt" "$OUT/comparison.json" "$OUT/static/server.log" "$OUT/off/server.log"
+mkdir -p "$OUT/static" "$OUT/dry-run" "$OUT/off" "$OUT/rejections"
+rm -f "$OUT/manifest.txt" "$OUT/comparison.json" \
+    "$OUT/static/server.log" "$OUT/dry-run/server.log" "$OUT/off/server.log"
 
 [[ -x $BIN && -f $MODEL ]]
 [[ $(sha256sum "$MODEL" | awk '{print $1}') == "$MODEL_SHA256" ]]
@@ -40,9 +41,12 @@ start_arm() {
     local name=$1 port=$2 cache=$3 log=$4 static=$5
     UNIT="moe-static-${name}-$$.service"
     local env_args=(CUDA_VISIBLE_DEVICES=0)
-    if [[ $static == 1 ]]; then
+    if [[ $static == 1 || $static == 2 ]]; then
         env_args+=(GGML_CUDA_NO_PINNED=1
             GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE=1)
+    fi
+    if [[ $static == 2 ]]; then
+        env_args+=(GGML_CUDA_MOE_EXPERT_STORE_STATIC_DRY_RUN=1)
     fi
     systemd-run --user --unit="$UNIT" --collect --service-type=exec \
         -p "MemoryMax=$MEMORY_MAX" -p MemorySwapMax=0 \
@@ -95,12 +99,19 @@ value() {
     awk -F'[ =:\t]+' -v key="$key" '$1 == key { for (i=2;i<=NF;i++) if ($i ~ /^[0-9]+$/) {print $i; exit} }' "$file"
 }
 
-start_arm static "$PORT" 4096 "$OUT/static/server.log" 1
+start_arm dry "$PORT" 4096 "$OUT/dry-run/server.log" 2
+snapshot "$OUT/dry-run/ready.txt"
+python3 "$ROOT/pocs/exclusive-store/static-exclusive-runner.py" "$PORT" "$OUT/dry-run" warm
+python3 "$ROOT/pocs/exclusive-store/static-exclusive-runner.py" "$PORT" "$OUT/dry-run" post-release
+snapshot "$OUT/dry-run/after.txt"
+stop_arm "$OUT/dry-run/cgroup.txt"
+
+start_arm static "$((PORT + 1))" 4096 "$OUT/static/server.log" 1
 snapshot "$OUT/static/ready.txt"
-python3 "$ROOT/pocs/exclusive-store/static-exclusive-runner.py" "$PORT" "$OUT/static" warm
+python3 "$ROOT/pocs/exclusive-store/static-exclusive-runner.py" "$((PORT + 1))" "$OUT/static" warm
 sleep 2
 snapshot "$OUT/static/released.txt"
-python3 "$ROOT/pocs/exclusive-store/static-exclusive-runner.py" "$PORT" "$OUT/static" post-release
+python3 "$ROOT/pocs/exclusive-store/static-exclusive-runner.py" "$((PORT + 1))" "$OUT/static" post-release
 snapshot "$OUT/static/after.txt"
 stop_arm "$OUT/static/cgroup.txt"
 
@@ -123,16 +134,16 @@ released_vram=$(value vram_mib "$OUT/static/released.txt")
 grep -Eq '\[moe-cache\].*managed-gpu=[1-9][0-9]*' "$OUT/static/server.log"
 grep -Eq '\[moe-cache\].*evictions=0' "$OUT/static/server.log"
 
-start_arm off "$((PORT + 1))" off "$OUT/off/server.log" 0
+start_arm off "$((PORT + 2))" off "$OUT/off/server.log" 0
 snapshot "$OUT/off/ready.txt"
-python3 "$ROOT/pocs/exclusive-store/static-exclusive-runner.py" "$((PORT + 1))" "$OUT/off" warm
-python3 "$ROOT/pocs/exclusive-store/static-exclusive-runner.py" "$((PORT + 1))" "$OUT/off" post-release
+python3 "$ROOT/pocs/exclusive-store/static-exclusive-runner.py" "$((PORT + 2))" "$OUT/off" warm
+python3 "$ROOT/pocs/exclusive-store/static-exclusive-runner.py" "$((PORT + 2))" "$OUT/off" post-release
 snapshot "$OUT/off/after.txt"
 stop_arm "$OUT/off/cgroup.txt"
 python3 "$ROOT/pocs/exclusive-store/compare-static-exclusive.py" \
-    "$OUT/static" "$OUT/off" "$OUT/comparison.json"
+    "$OUT/static" "$OUT/dry-run" "$OUT/off" "$OUT/comparison.json"
 
-for arm in static off; do
+for arm in static dry-run off; do
     ready_reads=$(value read_bytes "$OUT/$arm/ready.txt")
     after_reads=$(value read_bytes "$OUT/$arm/after.txt")
     ready_faults=$(value majflt "$OUT/$arm/ready.txt")
@@ -156,14 +167,14 @@ reject() {
 }
 reject pinned /usr/bin/env CUDA_VISIBLE_DEVICES=0 \
     GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE=1 "$BIN" "${COMMON[@]}" \
-    --port "$((PORT + 2))" --moe-cache 4096
+    --port "$((PORT + 3))" --moe-cache 4096
 reject mmap /usr/bin/env CUDA_VISIBLE_DEVICES=0 GGML_CUDA_NO_PINNED=1 \
     GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE=1 "$BIN" \
     "${COMMON[@]/--load-mode/--load-mode}" --load-mode mmap \
-    --port "$((PORT + 3))" --moe-cache 4096
+    --port "$((PORT + 4))" --moe-cache 4096
 reject parallel /usr/bin/env CUDA_VISIBLE_DEVICES=0 GGML_CUDA_NO_PINNED=1 \
     GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE=1 "$BIN" \
-    --model "$MODEL" --parallel 2 --load-mode none --port "$((PORT + 4))" \
+    --model "$MODEL" --parallel 2 --load-mode none --port "$((PORT + 5))" \
     --moe-cache 4096
 
 grep -q 'GGML_CUDA_NO_PINNED=1' "$OUT/rejections/pinned.log"
@@ -181,7 +192,7 @@ grep -q 'requires --parallel 1' "$OUT/rejections/parallel.log"
     echo "static_residual_bytes=$residual"
     echo "rss_drop_bytes=$rss_drop"
     echo "vram_mib=$ready_vram->$released_vram"
-    echo "correctness=byte_and_token_exact"
+    echo "correctness=byte_and_token_exact_static_dry_run_before_vs_after_release"
 } >"$OUT/manifest.txt"
 
 echo "static-exclusive validation passed: $OUT"

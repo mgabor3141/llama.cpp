@@ -167,6 +167,7 @@ struct moe_cache_shadow_tracker {
     size_t static_released_bytes = 0;
     size_t static_residual_bytes = 0;
     bool inject_restore_failure = false;
+    bool static_dry_run = false;
 };
 
 struct moe_cache_slot {
@@ -251,6 +252,7 @@ struct moe_cache_config {
     bool force_dedicated_mmv = false;
     bool expert_store_shadow = false;
     bool static_exclusive = false;
+    bool static_dry_run = false;
     int overlap_cpu_rows = -1;
     bool overlap_cpu_rows_explicit = false;
     std::string fail_stage;
@@ -854,6 +856,9 @@ static moe_cache_config moe_cache_read_config() {
         config.static_exclusive = value != 0;
         config.expert_store_shadow |= config.static_exclusive;
     }
+    if (moe_cache_env_i64("GGML_CUDA_MOE_EXPERT_STORE_STATIC_DRY_RUN", 0, 1, value)) {
+        config.static_dry_run = value != 0;
+    }
     if (moe_cache_env_i64("GGML_CUDA_MOE_CACHE_OVERLAP_CPU_ROWS", 0, 8, value)) {
         config.overlap_cpu_rows = (int)value;
         config.overlap_cpu_rows_explicit = true;
@@ -1102,8 +1107,8 @@ static bool moe_cache_static_try_release(
         moe_cache_shadow_tracker & shadow,
         ggml_moe_expert_key key,
         moe_cache_shadow_bundle & bundle) {
-    if (!shadow.static_exclusive || shadow.static_failed ||
-        bundle.host_released || bundle.release_failed ||
+    if (!shadow.static_exclusive || shadow.static_dry_run ||
+        shadow.static_failed || bundle.host_released || bundle.release_failed ||
         bundle.resident_parts != UINT8_C(0x7) || bundle.readers != 0) {
         return !shadow.static_failed;
     }
@@ -2045,6 +2050,7 @@ static bool moe_cache_allocate_pool(
                     // maximum number of simultaneously complete bundles.
                     const size_t bundle_slots = std::max<size_t>(1, slot_count / 2);
                     shadow->static_exclusive = session.config.static_exclusive;
+                    shadow->static_dry_run = session.config.static_dry_run;
                     shadow->logical_device = device.logical;
                     shadow->inject_restore_failure =
                         moe_cache_fail(session, "static-restore");
