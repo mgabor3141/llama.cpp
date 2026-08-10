@@ -3515,7 +3515,6 @@ static bool run_static_released_row_boundaries(
     constexpr int64_t static_n_in = 256;
     constexpr int64_t static_n_out = 256;
     constexpr int64_t static_n_expert = 64;
-    constexpr int64_t static_top_k = 8;
     const ggml_init_params weight_params = {
         8 * ggml_tensor_overhead(), nullptr, true,
     };
@@ -3564,6 +3563,24 @@ static bool run_static_released_row_boundaries(
         ok &= fill_weight(up, 0.4f);
         ok &= fill_weight(down, 0.7f);
     }
+    std::vector<uint8_t> original_gate(ggml_nbytes(gate));
+    std::vector<uint8_t> original_up(ggml_nbytes(up));
+    std::vector<uint8_t> original_down(ggml_nbytes(down));
+    if (ok) {
+        ggml_backend_tensor_get(gate, original_gate.data(), 0, original_gate.size());
+        ggml_backend_tensor_get(up, original_up.data(), 0, original_up.size());
+        ggml_backend_tensor_get(down, original_down.data(), 0, original_down.size());
+    }
+    auto weights_match = [&] {
+        std::vector<uint8_t> actual_gate(original_gate.size());
+        std::vector<uint8_t> actual_up(original_up.size());
+        std::vector<uint8_t> actual_down(original_down.size());
+        ggml_backend_tensor_get(gate, actual_gate.data(), 0, actual_gate.size());
+        ggml_backend_tensor_get(up, actual_up.data(), 0, actual_up.size());
+        ggml_backend_tensor_get(down, actual_down.data(), 0, actual_down.size());
+        return actual_gate == original_gate && actual_up == original_up &&
+            actual_down == original_down;
+    };
 
     int owner = 0;
     const ggml_moe_expert_inventory_part parts[3] = {
@@ -3590,7 +3607,7 @@ static bool run_static_released_row_boundaries(
         ggml_tensor * acts = nullptr;
         test_graph graph;
     };
-    auto make_boundary = [&](int64_t tokens) {
+    auto make_boundary = [&](int64_t tokens, int64_t top_k) {
         boundary_fixture fixture;
         const ggml_init_params params = {
             4 * ggml_tensor_overhead(), nullptr, true,
@@ -3600,15 +3617,15 @@ static bool run_static_released_row_boundaries(
             return fixture;
         }
         fixture.ids = ggml_new_tensor_2d(
-                fixture.ctx, GGML_TYPE_I32, static_top_k, tokens);
+                fixture.ctx, GGML_TYPE_I32, top_k, tokens);
         fixture.acts = ggml_new_tensor_3d(
                 fixture.ctx, GGML_TYPE_F32,
-                static_n_in, static_top_k, tokens);
+                static_n_in, top_k, tokens);
         fixture.buffer = ggml_backend_alloc_ctx_tensors(fixture.ctx, cpu);
         if (!fixture.buffer) {
             return fixture;
         }
-        std::vector<int32_t> ids_data((size_t)static_top_k * tokens);
+        std::vector<int32_t> ids_data((size_t)top_k * tokens);
         for (size_t index = 0; index < ids_data.size(); index++) {
             ids_data[index] = (int32_t)(index % static_n_expert);
         }
@@ -3635,12 +3652,16 @@ static bool run_static_released_row_boundaries(
         }
         fixture = {};
     };
-    boundary_fixture boundary64 = make_boundary(8);
-    boundary_fixture boundary72 = make_boundary(9);
+    boundary_fixture boundary64 = make_boundary(8, 8);
+    boundary_fixture boundary72 = make_boundary(9, 8);
+    boundary_fixture boundary128 = make_boundary(16, 8);
+    boundary_fixture boundary129 = make_boundary(43, 3);
     test_graph qualification_graph = make_static_qualification_graph(
             cpu, up, gate, down, boundary64.acts, boundary64.ids);
     ok &= boundary64.graph.graph && boundary64.graph.buffer;
     ok &= boundary72.graph.graph && boundary72.graph.buffer;
+    ok &= boundary128.graph.graph && boundary128.graph.buffer;
+    ok &= boundary129.graph.graph && boundary129.graph.buffer;
     ok &= qualification_graph.graph && qualification_graph.buffer;
 
     const std::string arm = "/tmp/ggml-moe-static-boundary-arm-" +
@@ -3798,12 +3819,223 @@ static bool run_static_released_row_boundaries(
     if (scheduler) {
         ggml_backend_sched_free(scheduler); // restores before weights disappear
     }
-    std::remove(arm.c_str());
+
+    // Dynamic-exclusive uses a much smaller atomic bundle pool. Alternating
+    // two disjoint routing phases forces bundle-level LRU exchange, then the
+    // released 64/128/129-row graphs exercise transactional multi-wave output.
     set_env("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE", nullptr);
+    set_env("GGML_CUDA_MOE_EXPERT_STORE_DYNAMIC_EXCLUSIVE", "1");
+    std::vector<int32_t> phase_ids(64);
+    std::vector<std::vector<float>> phase_references(
+            2, std::vector<float>(ggml_nelements(boundary64.graph.out)));
+    for (int phase = 0; ok && phase < 2; phase++) {
+        const int base = phase ? 32 : 0;
+        for (int index = 0; index < 64; index++) {
+            phase_ids[index] = base + index % 32;
+        }
+        ggml_backend_tensor_set(boundary64.ids, phase_ids.data(), 0,
+                phase_ids.size() * sizeof(phase_ids[0]));
+        ok &= ggml_backend_graph_compute(cpu, boundary64.graph.graph) ==
+            GGML_STATUS_SUCCESS;
+        if (ok) {
+            ggml_backend_tensor_get(boundary64.graph.out,
+                    phase_references[phase].data(), 0,
+                    phase_references[phase].size() * sizeof(float));
+        }
+    }
+    std::vector<float> reference128(ggml_nelements(boundary128.graph.out));
+    std::vector<float> reference129(ggml_nelements(boundary129.graph.out));
+    if (ok) {
+        ok &= ggml_backend_graph_compute(cpu, boundary128.graph.graph) ==
+            GGML_STATUS_SUCCESS;
+        ggml_backend_tensor_get(boundary128.graph.out, reference128.data(), 0,
+                reference128.size() * sizeof(float));
+        ok &= ggml_backend_graph_compute(cpu, boundary129.graph.graph) ==
+            GGML_STATUS_SUCCESS;
+        ggml_backend_tensor_get(boundary129.graph.out, reference129.data(), 0,
+                reference129.size() * sizeof(float));
+    }
+    configure_cache(nullptr, "8");
+    set_env("GGML_CUDA_MOE_CACHE_BUDGET_MB", "4");
+    set_env("GGML_CUDA_MOE_CACHE_QUEUE", "128");
+    set_env("GGML_CUDA_MOE_CACHE_QUEUE_MB", "8");
+    capture.clear();
+    ggml_backend_sched_t dynamic_scheduler = ggml_backend_sched_new(
+            backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
+    bool dynamic_ok = ok && dynamic_scheduler && ggml_backend_sched_alloc_graph(
+            dynamic_scheduler, boundary64.graph.graph);
+    for (int phase = 0; dynamic_ok && phase < 160; phase++) {
+        const int base = (phase & 1) ? 32 : 0;
+        for (int index = 0; index < 64; index++) {
+            phase_ids[index] = base + index % 32;
+        }
+        ggml_backend_tensor_set(boundary64.ids, phase_ids.data(), 0,
+                phase_ids.size() * sizeof(phase_ids[0]));
+        const ggml_status phase_status = ggml_backend_sched_graph_compute(
+                dynamic_scheduler, boundary64.graph.graph);
+        if (phase_status != GGML_STATUS_SUCCESS) {
+            fprintf(stderr, "dynamic phase failed at %d: %s\n",
+                    phase, ggml_status_to_string(phase_status));
+            dynamic_ok = false;
+        } else {
+            std::vector<float> actual(phase_references[phase & 1].size());
+            ggml_backend_tensor_get(boundary64.graph.out, actual.data(), 0,
+                    actual.size() * sizeof(float));
+            dynamic_ok &= compare_output(
+                    phase_references[phase & 1], actual, 5e-4);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    if (dynamic_ok) {
+        ggml_backend_sched_reset(dynamic_scheduler);
+        dynamic_ok &= ggml_backend_sched_alloc_graph(
+                dynamic_scheduler, boundary128.graph.graph);
+        dynamic_ok &= ggml_backend_sched_graph_compute(
+                dynamic_scheduler, boundary128.graph.graph) ==
+            GGML_STATUS_SUCCESS;
+        std::vector<float> actual(reference128.size());
+        ggml_backend_tensor_get(boundary128.graph.out, actual.data(), 0,
+                actual.size() * sizeof(float));
+        dynamic_ok &= compare_output(reference128, actual, 5e-4);
+    }
+    if (dynamic_ok) {
+        ggml_backend_sched_reset(dynamic_scheduler);
+        dynamic_ok &= ggml_backend_sched_alloc_graph(
+                dynamic_scheduler, boundary129.graph.graph);
+        dynamic_ok &= ggml_backend_sched_graph_compute(
+                dynamic_scheduler, boundary129.graph.graph) ==
+            GGML_STATUS_SUCCESS;
+        std::vector<float> actual(reference129.size());
+        ggml_backend_tensor_get(boundary129.graph.out, actual.data(), 0,
+                actual.size() * sizeof(float));
+        dynamic_ok &= compare_output(reference129, actual, 5e-4);
+    }
+    if (dynamic_ok) {
+        ggml_moe_cache.invalidate(up->data, ggml_nbytes(up));
+        dynamic_ok &= weights_match();
+        ggml_backend_sched_reset(dynamic_scheduler);
+        dynamic_ok &= ggml_backend_sched_alloc_graph(
+                dynamic_scheduler, boundary64.graph.graph);
+        dynamic_ok &= ggml_backend_sched_graph_compute(
+                dynamic_scheduler, boundary64.graph.graph) ==
+            GGML_STATUS_SUCCESS;
+        std::vector<float> actual(phase_references[1].size());
+        ggml_backend_tensor_get(boundary64.graph.out, actual.data(), 0,
+                actual.size() * sizeof(float));
+        dynamic_ok &= compare_output(phase_references[1], actual, 5e-4);
+    }
+    if (dynamic_scheduler) {
+        ggml_backend_sched_free(dynamic_scheduler);
+    }
+    dynamic_ok &= weights_match();
+    const std::string dynamic_log = capture.get();
+    dynamic_ok &= max_field_value(dynamic_log, "exchanges=") >= 40;
+    dynamic_ok &= max_field_value(dynamic_log, "failures=") == 0;
+    dynamic_ok &= dynamic_log.find("evictions=1") == std::string::npos;
+
+    // A failure in wave two must leave the final graph output untouched.
+    configure_cache("dynamic-wave-2", "8");
+    set_env("GGML_CUDA_MOE_CACHE_BUDGET_MB", "4");
+    set_env("GGML_CUDA_MOE_CACHE_QUEUE", "128");
+    set_env("GGML_CUDA_MOE_CACHE_QUEUE_MB", "8");
+    capture.clear();
+    ggml_backend_sched_t wave_failure_scheduler = ggml_backend_sched_new(
+            backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
+    bool wave_failure_ok = wave_failure_scheduler &&
+        ggml_backend_sched_alloc_graph(
+                wave_failure_scheduler, boundary64.graph.graph);
+    for (int step = 0; wave_failure_ok && step < 24; step++) {
+        for (int index = 0; index < 64; index++) {
+            phase_ids[index] = index;
+        }
+        ggml_backend_tensor_set(boundary64.ids, phase_ids.data(), 0,
+                phase_ids.size() * sizeof(phase_ids[0]));
+        wave_failure_ok &= ggml_backend_sched_graph_compute(
+                wave_failure_scheduler, boundary64.graph.graph) ==
+            GGML_STATUS_SUCCESS;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    std::vector<float> dynamic_sentinel(
+            ggml_nelements(boundary128.graph.out), 10423.5f);
+    if (wave_failure_ok) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        ggml_backend_sched_reset(wave_failure_scheduler);
+        wave_failure_ok &= ggml_backend_sched_alloc_graph(
+                wave_failure_scheduler, boundary128.graph.graph);
+        ggml_backend_tensor_set(boundary128.graph.out,
+                dynamic_sentinel.data(), 0,
+                dynamic_sentinel.size() * sizeof(float));
+        const ggml_status status = ggml_backend_sched_graph_compute(
+                wave_failure_scheduler, boundary128.graph.graph);
+        std::vector<float> actual(dynamic_sentinel.size());
+        ggml_backend_tensor_get(boundary128.graph.out, actual.data(), 0,
+                actual.size() * sizeof(float));
+        wave_failure_ok &= status != GGML_STATUS_SUCCESS &&
+            actual == dynamic_sentinel;
+    }
+    if (wave_failure_scheduler) {
+        ggml_backend_sched_free(wave_failure_scheduler);
+    }
+
+    auto run_dynamic_failure = [&](const char * stage) {
+        configure_cache(stage, "8");
+        set_env("GGML_CUDA_MOE_CACHE_BUDGET_MB", "4");
+        set_env("GGML_CUDA_MOE_CACHE_QUEUE", "128");
+        set_env("GGML_CUDA_MOE_CACHE_QUEUE_MB", "8");
+        capture.clear();
+        ggml_backend_sched_t failure_scheduler = ggml_backend_sched_new(
+                backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
+        bool setup = failure_scheduler && ggml_backend_sched_alloc_graph(
+                failure_scheduler, boundary64.graph.graph);
+        bool saw_failure = false;
+        for (int phase = 0; setup && !saw_failure && phase < 160; phase++) {
+            const int base = (phase & 1) ? 32 : 0;
+            for (int index = 0; index < 64; index++) {
+                phase_ids[index] = base + index % 32;
+            }
+            ggml_backend_tensor_set(boundary64.ids, phase_ids.data(), 0,
+                    phase_ids.size() * sizeof(phase_ids[0]));
+            saw_failure = ggml_backend_sched_graph_compute(
+                    failure_scheduler, boundary64.graph.graph) !=
+                GGML_STATUS_SUCCESS;
+            if (!saw_failure) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+        if (failure_scheduler) {
+            ggml_backend_sched_free(failure_scheduler);
+        }
+        const std::string failure_log = capture.get();
+        const bool allocation_failure = strcmp(stage, "shadow") == 0 ||
+            strcmp(stage, "slab") == 0;
+        const bool failure_recorded = allocation_failure
+            ? failure_log.find("enabled: first pool allocated") ==
+                std::string::npos
+            : max_field_value(failure_log, "failures=") >= 1;
+        return setup && saw_failure && failure_recorded && weights_match();
+    };
+    const bool shadow_failure_dynamic_ok = run_dynamic_failure("shadow");
+    const bool slab_failure_dynamic_ok = run_dynamic_failure("slab");
+    const bool d2h_failure_ok = run_dynamic_failure("dynamic-d2h");
+    const bool h2d_failure_ok = run_dynamic_failure("dynamic-exchange-h2d");
+    const bool commit_failure_ok =
+        run_dynamic_failure("dynamic-exchange-commit");
+    const bool release_failure_ok =
+        run_dynamic_failure("dynamic-release-up");
+    const bool authority_failure_ok = shadow_failure_dynamic_ok &&
+        slab_failure_dynamic_ok && d2h_failure_ok && h2d_failure_ok &&
+        commit_failure_ok && release_failure_ok;
+    dynamic_ok &= wave_failure_ok && authority_failure_ok;
+    ok &= dynamic_ok;
+    std::remove(arm.c_str());
+    set_env("GGML_CUDA_MOE_EXPERT_STORE_DYNAMIC_EXCLUSIVE", nullptr);
     set_env("GGML_CUDA_MOE_EXPERT_STORE_STATIC_ARM_FILE", nullptr);
     ok &= ggml_moe_expert_inventory_unregister_model(&owner) ==
         GGML_MOE_EXPERT_STORE_OK;
     free_graph(qualification_graph);
+    free_boundary(boundary129);
+    free_boundary(boundary128);
     free_boundary(boundary72);
     free_boundary(boundary64);
     if (weight_buffer) {
@@ -3816,6 +4048,14 @@ static bool run_static_released_row_boundaries(
             boundary64_ok ? "OK" : "FAIL");
     printf("cache-static-released-rows-over-64-fail-closed: %s\n",
             boundary72_ok ? "OK" : "FAIL");
+    printf("cache-dynamic-bundle-lru-thousands: %s\n",
+            dynamic_ok ? "OK" : "FAIL");
+    printf("cache-dynamic-multiwave-64-128-129: %s\n",
+            dynamic_ok ? "OK" : "FAIL");
+    printf("cache-dynamic-later-wave-fail-closed: %s\n",
+            wave_failure_ok ? "OK" : "FAIL");
+    printf("cache-dynamic-failure-authority: %s\n",
+            authority_failure_ok ? "OK" : "FAIL");
     if (!ok) {
         fprintf(stderr, "static released-row boundary test failed\n%s",
                 capture.get().c_str());
