@@ -300,6 +300,9 @@ struct moe_cache_device {
     long long prefill_chunks = 0;
     long long managed_ram_rows = 0;
     long long managed_gpu_rows = 0;
+    long long managed_all_host_nodes = 0;
+    long long managed_all_gpu_nodes = 0;
+    long long managed_mixed_nodes = 0;
     std::atomic<int> error_logs{0};
 };
 
@@ -350,6 +353,9 @@ struct moe_cache_node {
     moe_cache_pin pins[2 * moe_cache_node_rows_max];
     int n_pins = 0;
     int inserts_remaining = -1;
+    int64_t managed_ram_rows = 0;
+    int64_t managed_gpu_rows = 0;
+    bool managed_planned = false;
     bool planned = false;
     bool dispatched = false;
 };
@@ -1806,7 +1812,7 @@ static void moe_cache_log_stats(moe_cache_device & device) {
         used += pool.n_slots - pool.free_slots.size();
     }
     const long long total = device.hits + device.misses;
-    MOE_CACHE_LOG("[moe-cache] CUDA%d hits=%lld/%lld (%.1f%%) used=%zu/%zu enqueued=%lld filled=%lld fill-fail=%lld evictions=%lld skips=%lld admission=%lld queue=%zu jobs/%zu MiB dispatch-fail=%lld collect-fail=%lld act-dedup=%lld cpu-overlap=%lld prefill-probes=%lld prefill-admit=%lld prefill-hits=%lld prefill-chunks=%lld managed-ram=%lld managed-gpu=%lld fusion=%lld/%lld pairs=%lld/%lld/%lld/%lld fusion-attempts=%lld fusion-nodes=%lld\n",
+    MOE_CACHE_LOG("[moe-cache] CUDA%d hits=%lld/%lld (%.1f%%) used=%zu/%zu enqueued=%lld filled=%lld fill-fail=%lld evictions=%lld skips=%lld admission=%lld queue=%zu jobs/%zu MiB dispatch-fail=%lld collect-fail=%lld act-dedup=%lld cpu-overlap=%lld prefill-probes=%lld prefill-admit=%lld prefill-hits=%lld prefill-chunks=%lld managed-ram=%lld managed-gpu=%lld managed-all-host=%lld managed-all-gpu=%lld managed-mixed=%lld fusion=%lld/%lld pairs=%lld/%lld/%lld/%lld fusion-attempts=%lld fusion-nodes=%lld\n",
             device.physical, device.hits, total,
             total ? 100.0 * (double)device.hits / (double)total : 0.0,
             used, slots, device.inserts, device.fills, device.fill_failures,
@@ -1817,6 +1823,8 @@ static void moe_cache_log_stats(moe_cache_device & device) {
             device.prefill_probes, device.prefill_admissions,
             device.prefill_hits, device.prefill_chunks,
             device.managed_ram_rows, device.managed_gpu_rows,
+            device.managed_all_host_nodes, device.managed_all_gpu_nodes,
+            device.managed_mixed_nodes,
             device.fused_rows, device.fused_candidates,
             device.pair_both, device.pair_up_only,
             device.pair_gate_only, device.pair_neither,
@@ -2814,6 +2822,9 @@ static ggml_moe_provider_status moe_cache_managed_plan(
         std::lock_guard<std::mutex> lock(node->session->mu);
         node->device->managed_ram_rows += ram_rows;
         node->device->managed_gpu_rows += gpu_rows;
+        node->managed_planned = true;
+        node->managed_ram_rows += ram_rows;
+        node->managed_gpu_rows += gpu_rows;
     }
     return GGML_MOE_PROVIDER_READY;
 }
@@ -3133,6 +3144,15 @@ static void moe_cache_end(void * opaque) {
     const bool trim = node->device->dead.load();
     {
         std::lock_guard<std::mutex> lock(session.mu);
+        if (node->managed_planned) {
+            if (node->managed_gpu_rows == 0) {
+                node->device->managed_all_host_nodes++;
+            } else if (node->managed_ram_rows == 0) {
+                node->device->managed_all_gpu_nodes++;
+            } else {
+                node->device->managed_mixed_nodes++;
+            }
+        }
         for (int index = 0; index < node->n_pins; index++) {
             const moe_cache_pin & pin = node->pins[index];
             if (pin.pool && pin.slot >= 0 && pin.slot < pin.pool->n_slots) {

@@ -1012,7 +1012,8 @@ static bool run_managed_prefill_boundary(
         ok &= ggml_backend_sched_get_tensor_backend(scheduler, weights) == cpu;
     }
     std::vector<float> actual(reference.size());
-    for (int step = 0; ok && step < 10; step++) {
+    const int steps = n_tokens == 8 ? 32 : 10;
+    for (int step = 0; ok && step < steps; step++) {
         ok &= ggml_backend_sched_graph_compute(scheduler, graph.graph) ==
             GGML_STATUS_SUCCESS;
         if (!ok) {
@@ -1033,10 +1034,18 @@ static bool run_managed_prefill_boundary(
         has_positive_field(log, "prefill-chunks=") &&
         has_positive_field(log, "managed-ram=") &&
         has_positive_field(log, "managed-gpu=") &&
+        has_positive_field(log, "managed-all-host=") &&
+        (n_tokens != 8 || has_positive_field(log, "managed-all-gpu=")) &&
+        (n_tokens <= 8 || has_positive_field(log, "managed-mixed=")) &&
         log.find("bypassing") == std::string::npos;
     ok &= observed;
     printf("cache-managed-prefill-%lld: %s\n",
             (long long)n_tokens, ok ? "OK" : "FAIL");
+    if (n_tokens == 8) {
+        printf("cache-managed-all-host-all-gpu: %s\n", ok ? "OK" : "FAIL");
+    } else if (n_tokens == 129) {
+        printf("cache-managed-mixed: %s\n", ok ? "OK" : "FAIL");
+    }
     if (!observed) {
         fprintf(stderr, "managed prefill participation missing for %lld tokens\n%s",
                 (long long)n_tokens, log.c_str());
@@ -3509,6 +3518,9 @@ int main() {
     ok &= run_managed_error_scenario(
             "cache-managed-unfused-collect-error", "collect",
             cuda, cpu, graph, weights, capture, false);
+    ok &= run_managed_error_scenario(
+            "cache-managed-fused-prepare-error", "prepare",
+            cuda, cpu, atomic_bundle_graph, weights, capture, true);
     ok &= run_managed_error_scenario(
             "cache-managed-fused-dispatch-error", "fused-dispatch",
             cuda, cpu, atomic_bundle_graph, weights, capture, true);
