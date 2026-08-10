@@ -88,6 +88,31 @@ static void log_callback(enum ggml_log_level level, const char * text, void * us
     capture.cv.notify_all();
 }
 
+static enum ggml_moe_provider_status malformed_classification =
+    GGML_MOE_PROVIDER_ERROR;
+static enum ggml_moe_provider_status (*saved_classify)(
+        const struct ggml_moe_cache_tensor_desc *) = nullptr;
+static enum ggml_moe_provider_status (*saved_managed_plan)(
+        void *, const int32_t *, int,
+        struct ggml_moe_provider_row *) = nullptr;
+
+static enum ggml_moe_provider_status classify_malformed(
+        const struct ggml_moe_cache_tensor_desc *) {
+    return malformed_classification;
+}
+
+static enum ggml_moe_provider_status plan_malformed_location(
+        void * node, const int32_t * ids, int n_ids,
+        struct ggml_moe_provider_row * rows) {
+    const enum ggml_moe_provider_status status =
+        saved_managed_plan(node, ids, n_ids, rows);
+    if (status == GGML_MOE_PROVIDER_READY && n_ids > 0) {
+        rows[0].location =
+            (enum ggml_moe_provider_row_location)99;
+    }
+    return status;
+}
+
 static void set_env(const char * name, const char * value) {
 #ifdef _WIN32
     _putenv_s(name, value ? value : "");
@@ -830,6 +855,68 @@ static bool run_managed_error_scenario(
     printf("%s: %s\n", name, ok ? "OK" : "FAIL");
     if (!ok) {
         fprintf(stderr, "%s did not fail closed\n%s", name, log.c_str());
+    }
+    return ok;
+}
+
+static bool run_malformed_provider_scenario(
+        const char * name,
+        int classification_value,
+        bool malformed_row,
+        ggml_backend_t cuda,
+        ggml_backend_t cpu,
+        test_graph & graph,
+        ggml_tensor * managed_weight) {
+    configure_cache(nullptr);
+    ggml_backend_t backends[] = {cuda, cpu};
+    ggml_backend_sched_t scheduler = ggml_backend_sched_new(
+            backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
+    bool ok = scheduler && ggml_backend_sched_alloc_graph(scheduler, graph.graph);
+    if (ok) {
+        ok &= ggml_backend_sched_get_tensor_backend(scheduler, managed_weight) == cpu;
+    }
+
+    std::vector<float> output_sentinel(
+            ggml_nelements(graph.out), 6123.5f);
+    std::vector<float> provider_sentinel(
+            ggml_nelements(graph.provider_out), 7123.5f);
+    ggml_backend_tensor_set(graph.out, output_sentinel.data(), 0,
+            output_sentinel.size() * sizeof(float));
+    ggml_backend_tensor_set(graph.provider_out, provider_sentinel.data(), 0,
+            provider_sentinel.size() * sizeof(float));
+
+    saved_classify = ggml_moe_cache.classify;
+    saved_managed_plan = ggml_moe_cache.managed_plan;
+    if (malformed_row) {
+        ggml_moe_cache.managed_plan = plan_malformed_location;
+    } else {
+        malformed_classification =
+            (enum ggml_moe_provider_status)classification_value;
+        ggml_moe_cache.classify = classify_malformed;
+    }
+    const ggml_status status = ok
+        ? ggml_backend_sched_graph_compute(scheduler, graph.graph)
+        : GGML_STATUS_FAILED;
+    ggml_moe_cache.classify = saved_classify;
+    ggml_moe_cache.managed_plan = saved_managed_plan;
+    saved_classify = nullptr;
+    saved_managed_plan = nullptr;
+
+    std::vector<float> output_actual(output_sentinel.size());
+    std::vector<float> provider_actual(provider_sentinel.size());
+    ggml_backend_tensor_get(graph.out, output_actual.data(), 0,
+            output_actual.size() * sizeof(float));
+    ggml_backend_tensor_get(graph.provider_out, provider_actual.data(), 0,
+            provider_actual.size() * sizeof(float));
+    ok &= status == GGML_STATUS_FAILED;
+    ok &= output_actual == output_sentinel;
+    ok &= provider_actual == provider_sentinel;
+    if (scheduler) {
+        ggml_backend_sched_free(scheduler);
+    }
+    printf("%s: %s\n", name, ok ? "OK" : "FAIL");
+    if (!ok) {
+        fprintf(stderr, "%s did not reject malformed provider metadata\n", name);
     }
     return ok;
 }
@@ -3691,6 +3778,16 @@ int main() {
         ok &= run_managed_prefill_boundary(
                 boundary, cuda, cpu, weights, capture);
     }
+    ok &= run_malformed_provider_scenario(
+            "cache-provider-classify-not-applicable-error",
+            GGML_MOE_PROVIDER_NOT_APPLICABLE, false,
+            cuda, cpu, graph, weights);
+    ok &= run_malformed_provider_scenario(
+            "cache-provider-classify-unknown-error", 99, false,
+            cuda, cpu, graph, weights);
+    ok &= run_malformed_provider_scenario(
+            "cache-provider-row-location-unknown-error", 0, true,
+            cuda, cpu, graph, weights);
     ok &= run_managed_unregister_lifetime(
             "cache-managed-unregister-all-host", "hold-source", false,
             cuda, cpu, graph, weights, ids,

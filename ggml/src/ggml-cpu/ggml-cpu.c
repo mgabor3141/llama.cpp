@@ -1625,6 +1625,10 @@ static void ggml_compute_forward_mul_mat_id_impl(
                 ne00, ne01, ne02, (int32_t)type,
             };
             provider_shared->status = ggml_moe_cache.classify(&desc);
+            if (provider_shared->status != GGML_MOE_PROVIDER_UNMANAGED &&
+                provider_shared->status != GGML_MOE_PROVIDER_READY) {
+                provider_shared->status = GGML_MOE_PROVIDER_ERROR;
+            }
             if (provider_shared->status == GGML_MOE_PROVIDER_READY) {
                 ggml_backend_buffer_t src0_buffer = src0->view_src
                     ? src0->view_src->buffer : src0->buffer;
@@ -1749,24 +1753,53 @@ static void ggml_compute_forward_mul_mat_id_impl(
                         provider_rows[index].slot = moe_cache_slot_idx[index];
                     }
                 }
+                if (moe_provider_managed) {
+                    if (!src1->data || !dst->data) {
+                        provider_shared->status = GGML_MOE_PROVIDER_ERROR;
+                        params->threadpool->ec = GGML_STATUS_FAILED;
+                        break;
+                    }
+                    for (int index = 0; index < chunk; index++) {
+                        const enum ggml_moe_provider_row_location location =
+                            provider_rows[index].location;
+                        const int32_t slot = provider_rows[index].slot;
+                        if ((location == GGML_MOE_PROVIDER_ROW_RAM && slot != -1) ||
+                            (location == GGML_MOE_PROVIDER_ROW_GPU && slot < 0) ||
+                            (location != GGML_MOE_PROVIDER_ROW_RAM &&
+                             location != GGML_MOE_PROVIDER_ROW_GPU)) {
+                            provider_shared->status = GGML_MOE_PROVIDER_ERROR;
+                            params->threadpool->ec = GGML_STATUS_FAILED;
+                            break;
+                        }
+                    }
+                    if (provider_shared->status == GGML_MOE_PROVIDER_ERROR) {
+                        break;
+                    }
+                }
                 for (int index = 0; index < chunk &&
                      moe_cache_n_hits < MOE_CACHE_MAX_TOPK; index++) {
-                    if (provider_rows[index].location != GGML_MOE_PROVIDER_ROW_GPU) {
+                    if (provider_rows[index].location ==
+                            GGML_MOE_PROVIDER_ROW_RAM) {
                         continue;
                     }
                     const int64_t logical = first + index;
                     const int32_t token = (int32_t)(logical / n_ids);
                     const int32_t id = (int32_t)(logical % n_ids);
+                    const float * act_row = (const float *)((const char *)src1->data +
+                        (id % ne11)*nb11 + token*nb12);
+                    float * dst_row = (float *)((char *)dst->data +
+                        token*nb2 + id*nb1);
                     moe_cache_compact[moe_cache_n_hits] = provider_rows[index].slot;
                     moe_cache_experts[moe_cache_n_hits] = expert_ids[index];
                     moe_cache_ids[moe_cache_n_hits] = id;
                     moe_cache_tokens[moe_cache_n_hits] = token;
                     moe_cache_logical[moe_cache_n_hits] = logical;
-                    moe_cache_acts[moe_cache_n_hits] = (const float *)((const char *)src1->data +
-                        (id % ne11)*nb11 + token*nb12);
-                    moe_cache_rows[moe_cache_n_hits] = (float *)((char *)dst->data +
-                        token*nb2 + id*nb1);
+                    moe_cache_acts[moe_cache_n_hits] = act_row;
+                    moe_cache_rows[moe_cache_n_hits] = dst_row;
                     moe_cache_n_hits++;
+                }
+                if (provider_shared->status == GGML_MOE_PROVIDER_ERROR) {
+                    break;
                 }
             }
         }
