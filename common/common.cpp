@@ -1233,10 +1233,16 @@ struct common_init_result::impl {
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
-    if (getenv("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE") &&
-        params.n_parallel != 1) {
-        throw std::runtime_error(
-            "static-exclusive MoE requires --parallel 1");
+    if (getenv("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE")) {
+        if (params.n_parallel != 1) {
+            throw std::runtime_error(
+                "static-exclusive MoE requires --parallel 1");
+        }
+        if (params.moe_cache.mode != COMMON_MOE_CACHE_MODE_ON ||
+            params.moe_cache.budget_mib == 0) {
+            throw std::runtime_error(
+                "static-exclusive MoE requires an explicit fixed --moe-cache budget");
+        }
     }
 
     auto mparams = common_model_params_to_llama(params);

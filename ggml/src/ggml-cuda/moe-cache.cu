@@ -4532,6 +4532,9 @@ extern "C" int ggml_moe_cache_test_static_exclusive_pages(void) {
             }
         }
         ok &= moe_cache_select_replacement(pools[0]) == -1;
+        moe_cache_session trim_session;
+        trim_session.config.static_exclusive = true;
+        ok &= moe_cache_trim_session(trim_session, 0) == 0;
         if (!ok) {
             MOE_CACHE_LOG("[moe-cache] static page test failed at residency oracle\n");
         }
