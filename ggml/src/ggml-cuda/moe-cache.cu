@@ -508,6 +508,7 @@ static int moe_cache_static_model_validate(
         return 0;
     }
     uint64_t serial = 0;
+    size_t static_pool_bytes = 0;
     for (size_t index = 0; index < model->part_count; index++) {
         const ggml_moe_static_part_desc & part = model->parts[index];
         const int role = (int)(index % 3);
@@ -533,8 +534,15 @@ static int moe_cache_static_model_validate(
             return 0;
         }
         serial = inventory.model_serial;
+        if (part.bytes > SIZE_MAX - static_pool_bytes) {
+            return 0;
+        }
+        static_pool_bytes += part.bytes;
     }
-    if (serial == 0) {
+    // V1 reserves 256 MiB of the required 4096 MiB fixed budget for bounded
+    // coordinator scratch and accepts only models whose complete pools fit.
+    if (serial == 0 || static_pool_bytes > (3840ull << 20)) {
+        MOE_CACHE_LOG("[moe-cache] static-exclusive rejected: complete pools exceed the V1 3840 MiB limit\n");
         return 0;
     }
     {

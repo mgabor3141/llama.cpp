@@ -1241,9 +1241,9 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
                 "static-exclusive MoE requires --parallel 1");
         }
         if (params.moe_cache.mode != COMMON_MOE_CACHE_MODE_ON ||
-            params.moe_cache.budget_mib == 0) {
+            params.moe_cache.budget_mib < 4096) {
             throw std::runtime_error(
-                "static-exclusive MoE requires an explicit fixed --moe-cache budget");
+                "static-exclusive MoE V1 requires an explicit --moe-cache budget of at least 4096 MiB");
         }
     }
 

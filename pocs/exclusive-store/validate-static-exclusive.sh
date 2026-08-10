@@ -161,18 +161,23 @@ reject() {
         exit 1
     fi
 }
+reject budget /usr/bin/env CUDA_VISIBLE_DEVICES=0 GGML_CUDA_NO_PINNED=1 \
+    GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE=1 "$BIN" \
+    --model "$MODEL" --parallel 1 --load-mode none --port "$((PORT + 2))" \
+    --moe-cache 1024
 reject pinned /usr/bin/env CUDA_VISIBLE_DEVICES=0 \
     GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE=1 "$BIN" "${COMMON[@]}" \
-    --port "$((PORT + 2))" --moe-cache 4096
+    --port "$((PORT + 3))" --moe-cache 4096
 reject mmap /usr/bin/env CUDA_VISIBLE_DEVICES=0 GGML_CUDA_NO_PINNED=1 \
     GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE=1 "$BIN" \
     "${COMMON[@]/--load-mode/--load-mode}" --load-mode mmap \
-    --port "$((PORT + 3))" --moe-cache 4096
+    --port "$((PORT + 4))" --moe-cache 4096
 reject parallel /usr/bin/env CUDA_VISIBLE_DEVICES=0 GGML_CUDA_NO_PINNED=1 \
     GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE=1 "$BIN" \
-    --model "$MODEL" --parallel 2 --load-mode none --port "$((PORT + 4))" \
+    --model "$MODEL" --parallel 2 --load-mode none --port "$((PORT + 5))" \
     --moe-cache 4096
 
+grep -q 'at least 4096 MiB' "$OUT/rejections/budget.log"
 grep -q 'GGML_CUDA_NO_PINNED=1' "$OUT/rejections/pinned.log"
 grep -q 'load-mode none' "$OUT/rejections/mmap.log"
 grep -q 'requires --parallel 1' "$OUT/rejections/parallel.log"
