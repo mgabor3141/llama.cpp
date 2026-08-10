@@ -52,6 +52,7 @@
 
 #if defined(__linux__)
 #include <sys/types.h>
+#include <sys/prctl.h>
 #include <pwd.h>
 #endif
 
@@ -1247,6 +1248,20 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     }
     if (static_requested || dynamic_requested) {
         const char * mode = static_requested ? "static-exclusive" : "dynamic-exclusive";
+#if defined(__linux__)
+        // The DeepSeek host allocation is close to physical RAM capacity.
+        // System-wide THP=always otherwise fragments Normal memory during the
+        // 4 KiB inference transaction buffers and can invoke the global OOM
+        // killer despite tens of GiB remaining. Scope the opt-out to this
+        // explicitly requested process before model buffers are allocated.
+        if (dynamic_requested && prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0) {
+            throw std::runtime_error(
+                "dynamic-exclusive MoE could not disable transparent huge pages");
+        }
+        if (dynamic_requested) {
+            COM_INF("%s", "dynamic-exclusive MoE: transparent huge pages disabled for process allocations\n");
+        }
+#endif
         if (params.n_parallel != 1) {
             throw std::runtime_error(std::string(mode) +
                 " MoE requires --parallel 1");
