@@ -1235,15 +1235,28 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     pimpl(new impl{}) {
     const char * static_exclusive =
         getenv("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE");
-    if (static_exclusive && strcmp(static_exclusive, "1") == 0) {
+    const char * dynamic_exclusive =
+        getenv("GGML_CUDA_MOE_EXPERT_STORE_DYNAMIC_EXCLUSIVE");
+    const bool static_requested =
+        static_exclusive && strcmp(static_exclusive, "1") == 0;
+    const bool dynamic_requested =
+        dynamic_exclusive && strcmp(dynamic_exclusive, "1") == 0;
+    if (static_requested && dynamic_requested) {
+        throw std::runtime_error(
+            "static-exclusive and dynamic-exclusive MoE modes are mutually exclusive");
+    }
+    if (static_requested || dynamic_requested) {
+        const char * mode = static_requested ? "static-exclusive" : "dynamic-exclusive";
         if (params.n_parallel != 1) {
-            throw std::runtime_error(
-                "static-exclusive MoE requires --parallel 1");
+            throw std::runtime_error(std::string(mode) +
+                " MoE requires --parallel 1");
         }
+        const size_t minimum_budget = static_requested ? 4096 : 1;
         if (params.moe_cache.mode != COMMON_MOE_CACHE_MODE_ON ||
-            params.moe_cache.budget_mib < 4096) {
-            throw std::runtime_error(
-                "static-exclusive MoE V1 requires an explicit --moe-cache budget of at least 4096 MiB");
+            params.moe_cache.budget_mib < minimum_budget) {
+            throw std::runtime_error(static_requested
+                ? "static-exclusive MoE V1 requires an explicit --moe-cache budget of at least 4096 MiB"
+                : "dynamic-exclusive MoE V1 requires an explicit fixed --moe-cache budget");
         }
     }
 

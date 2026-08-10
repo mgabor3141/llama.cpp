@@ -1585,6 +1585,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
         ? ids->ne[0] * ids->ne[1] : INT64_MAX;
     void *        moe_cache_node = NULL;
     bool          moe_provider_managed = false;
+    bool          moe_provider_multiwave = false;
     int           moe_cache_n_hits = 0;
     int32_t       moe_cache_slot_idx[MOE_CACHE_MAX_TOPK];
     int32_t       moe_cache_compact[MOE_CACHE_MAX_TOPK];
@@ -1695,6 +1696,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
     }
 
     if (ith == 0) {
+        memset(matrix_row_counts, 0, n_as*sizeof(int64_t));
         ggml_backend_buffer_t src0_buffer =
             src0->view_src ? src0->view_src->buffer : src0->buffer;
         const bool cache_eligible = allow_moe_cache &&
@@ -1715,6 +1717,11 @@ static void ggml_compute_forward_mul_mat_id_impl(
                 !moe_cache_node) {
                 provider_shared->status = GGML_MOE_PROVIDER_ERROR;
                 params->threadpool->ec = GGML_STATUS_FAILED;
+            } else if (ggml_moe_cache.managed_multiwave &&
+                       ggml_moe_cache.managed_wave &&
+                       ggml_moe_cache.managed_wave_commit) {
+                moe_provider_multiwave =
+                    ggml_moe_cache.managed_multiwave(moe_cache_node) != 0;
             }
         } else if (cache_eligible) {
             moe_cache_node = ggml_moe_cache.begin(src0->name, src0->data, nb02,
@@ -1776,7 +1783,52 @@ static void ggml_compute_forward_mul_mat_id_impl(
                         break;
                     }
                 }
-                for (int index = 0; index < chunk &&
+                if (moe_provider_multiwave) {
+                    int wave_hits = 0;
+                    int32_t wave_slots[MOE_CACHE_MAX_TOPK];
+                    const float * wave_acts[MOE_CACHE_MAX_TOPK];
+                    float * wave_rows[MOE_CACHE_MAX_TOPK];
+                    for (int index = 0; index < chunk; index++) {
+                        if (provider_rows[index].location !=
+                                GGML_MOE_PROVIDER_ROW_GPU) {
+                            continue;
+                        }
+                        const int64_t logical = first + index;
+                        const int32_t token = (int32_t)(logical / n_ids);
+                        const int32_t id = (int32_t)(logical % n_ids);
+                        wave_slots[wave_hits] = provider_rows[index].slot;
+                        wave_acts[wave_hits] =
+                            (const float *)((const char *)src1->data +
+                                (id % ne11)*nb11 + token*nb12);
+                        wave_rows[wave_hits] =
+                            (float *)((char *)dst->data + token*nb2 + id*nb1);
+                        wave_hits++;
+                    }
+                    if (wave_hits > 0 &&
+                        ggml_moe_cache.managed_wave(
+                            moe_cache_node, (int)type, ne00, ne01,
+                            wave_hits, wave_slots, wave_acts, wave_rows) !=
+                                GGML_MOE_PROVIDER_READY) {
+                        provider_shared->status = GGML_MOE_PROVIDER_ERROR;
+                        params->threadpool->ec = GGML_STATUS_FAILED;
+                        break;
+                    }
+                }
+                for (int index = 0; moe_provider_multiwave && index < chunk;
+                     index++) {
+                    if (provider_rows[index].location !=
+                            GGML_MOE_PROVIDER_ROW_RAM) {
+                        continue;
+                    }
+                    const int64_t logical = first + index;
+                    const int32_t token = (int32_t)(logical / n_ids);
+                    const int32_t id = (int32_t)(logical % n_ids);
+                    const int32_t expert = expert_ids[index];
+                    const int64_t row = matrix_row_counts[expert]++;
+                    MMID_MATRIX_ROW(expert, row) =
+                        (struct mmid_row_mapping) {id, token};
+                }
+                for (int index = 0; !moe_provider_multiwave && index < chunk &&
                      moe_cache_n_hits < MOE_CACHE_MAX_TOPK; index++) {
                     if (provider_rows[index].location ==
                             GGML_MOE_PROVIDER_ROW_RAM) {
@@ -1804,7 +1856,15 @@ static void ggml_compute_forward_mul_mat_id_impl(
             }
         }
         if (provider_shared->status != GGML_MOE_PROVIDER_ERROR &&
-            moe_cache_node && moe_cache_n_hits > 0) {
+            moe_cache_node && moe_provider_multiwave &&
+            ggml_moe_cache.managed_wave_commit(moe_cache_node) !=
+                GGML_MOE_PROVIDER_READY) {
+            provider_shared->status = GGML_MOE_PROVIDER_ERROR;
+            params->threadpool->ec = GGML_STATUS_FAILED;
+        }
+        if (provider_shared->status != GGML_MOE_PROVIDER_ERROR &&
+            moe_cache_node && !moe_provider_multiwave &&
+            moe_cache_n_hits > 0) {
             const bool accepted = moe_provider_managed
                 ? ggml_moe_cache.managed_dispatch(
                     moe_cache_node, (int)type, ne00, ne01,
@@ -1838,7 +1898,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
     // Managed output is transactional with respect to provider failure: finish
     // GPU collection before any worker mutates RAM rows. The operation/source
     // token remains live through both phases.
-    if (ith == 0 && moe_provider_managed &&
+    if (ith == 0 && moe_provider_managed && !moe_provider_multiwave &&
         moe_cache_node && moe_cache_n_hits > 0) {
         if (ggml_moe_cache.managed_collect(
                 moe_cache_node, moe_cache_n_hits,
@@ -1856,7 +1916,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
         return;
     }
 
-    if (ith == 0) {
+    if (ith == 0 && !moe_provider_multiwave) {
         // initialize matrix_row_counts
         memset(matrix_row_counts, 0, n_as*sizeof(int64_t));
 

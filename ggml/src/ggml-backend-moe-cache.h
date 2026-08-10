@@ -128,6 +128,14 @@ struct ggml_moe_cache_api {
             const int32_t * slot_idx, const float * const * act_rows);
     enum ggml_moe_provider_status (*managed_collect)(
             void * node, int n_hits, float * const * dst_rows, int64_t n_out);
+    // Dynamic-exclusive nodes process arbitrarily large managed prompts as
+    // bounded waves. Wave outputs remain provider-private until commit.
+    int (*managed_multiwave)(void * node);
+    enum ggml_moe_provider_status (*managed_wave)(
+            void * node, int wtype, int64_t n_in, int64_t n_out,
+            int n_hits, const int32_t * slot_idx,
+            const float * const * act_rows, float * const * dst_rows);
+    enum ggml_moe_provider_status (*managed_wave_commit)(void * node);
     // READY returns a non-NULL node. NOT_APPLICABLE requests the managed
     // unfused coordinator. ERROR is graph-fatal and never falls back.
     enum ggml_moe_provider_status (*managed_fused_begin)(

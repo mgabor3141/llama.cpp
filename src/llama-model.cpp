@@ -1773,12 +1773,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     const char * static_mode =
         getenv("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE");
+    const char * dynamic_mode =
+        getenv("GGML_CUDA_MOE_EXPERT_STORE_DYNAMIC_EXCLUSIVE");
     const bool static_requested =
         static_mode && strcmp(static_mode, "1") == 0;
-    if (static_requested) {
+    const bool dynamic_requested =
+        dynamic_mode && strcmp(dynamic_mode, "1") == 0;
+    if (static_requested || dynamic_requested) {
         if (!ggml_moe_cache.static_model_validate) {
             throw std::runtime_error(
-                "static-exclusive MoE requested without a supporting provider");
+                "exclusive MoE requested without a supporting provider");
         }
         const ggml_moe_static_model_desc static_model = {
             this, (int32_t)inventory_arch, (int32_t)params.load_mode,
@@ -1788,7 +1792,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         };
         if (!ggml_moe_cache.static_model_validate(&static_model)) {
             throw std::runtime_error(
-                "static-exclusive MoE model/allocation validation failed");
+                "exclusive MoE model/allocation validation failed");
         }
     }
 
