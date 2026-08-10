@@ -51,7 +51,7 @@ Common applications report an explicit or cache-aware-fit-selected mode at norma
 
 The cache never transfers a missing expert synchronously for the current matvec. The miss stays on the CPU, and a bounded background request may populate the expert for a later use.
 
-An experimental expert-store state machine can shadow the current per-projection cache by setting `GGML_CUDA_MOE_EXPERT_STORE_SHADOW=1`. It validates fixed-slot registration, upload, completion, failure rollback, generation, range invalidation, and device-release transitions while host weights remain authoritative. Teardown logs monotonic `expert-store-shadow` counters for these operations. This mode deliberately does not release, decommit, or unmap host expert bytes. The state machine also defines atomic gate/up/down bundle accounting and exclusive host/device transitions for model-free testing, but the CUDA provider uses one-part shadow bundles until graph routing and every prefill, decode, and fallback path can consume atomic bundles safely. One-part bundles are never eligible for host release.
+An experimental expert-store state machine can shadow the current cache by setting `GGML_CUDA_MOE_EXPERT_STORE_SHADOW=1`. The model loader registers routed gate/up/down tensors for OLMoE and DeepSeek V4 from their tensor fields and architecture enum, assigning a stable model-serial/layer/expert identity. A group is eligible only when all three tensors have matching type, expert count and stride, matching gate/up shapes, and a transposed down shape; shared experts and rejected groups remain unmanaged. CUDA tracks the three existing projection slots and marks one logical bundle resident only while all parts are resident. Logical fixed-slot capacity is the projection pool slot count divided by three. Teardown logs monotonic `expert-store-shadow` atomic-completion, replacement-release, and failure counters. This mode deliberately does not release, decommit, or unmap host expert bytes, so all existing prefill, decode-miss, and fallback behavior is unchanged.
 
 By default:
 
@@ -219,7 +219,7 @@ CUDA_VISIBLE_DEVICES=0 ./build/bin/test-moe-cache
 CUDA_VISIBLE_DEVICES=0 GGML_CUDA_MOE_EXPERT_STORE_SHADOW=1 ./build/bin/test-moe-cache
 ```
 
-CTest also registers the second invocation as `test-moe-cache-shadow`.
+CTest also registers the second invocation as `test-moe-cache-shadow`. A real no-mmap OLMoE validation, including post-readiness disk-read and major-fault checks, is available as `pocs/exclusive-store/validate-olmoe-shadow.sh`.
 
 ## Benchmarking
 
@@ -258,7 +258,7 @@ An `off` versus `on` comparison without `--repack off` includes the intended rep
 - CUDA only. HIP, MUSA, Metal, Vulkan, and other backends do not register an implementation.
 - CPU-resident expert `MUL_MAT_ID` only. Exact gate/up/SwiGLU graphs, including DeepSeek's per-input clamps, can fuse for up to the configured token batch and 64 flattened routed rows. Other GLU graphs use the stock path. There is no GPU-resident output handoff.
 - Demand fill only. There is no predictive prefetch or separate prompt-time population path.
-- The experimental expert store is shadow validation only in the CUDA provider. Gate/up/down are still independent cache entries, host expert bytes remain allocated, and exclusive dispatch/fallback integration is not implemented.
+- The experimental expert store is shadow validation only. Gate/up/down remain independent physical cache entries beneath the atomic accounting layer, host expert bytes remain allocated, and exclusive dispatch/fallback integration is not implemented.
 - No hot-set file or persistence across scheduler sessions or process restarts.
 - Direct writes through a raw host pointer bypass invalidation. Mutate cached weight buffers through the backend tensor and buffer APIs.
 - No runtime performance bail-out. An eligible but unprofitable cache remains active unless it fails, is trimmed, or is disabled by configuration.
