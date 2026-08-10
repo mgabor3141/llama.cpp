@@ -88,6 +88,28 @@ struct moe_cache_key_hash {
     }
 };
 
+struct moe_cache_shadow_key_hash {
+    size_t operator()(const ggml_moe_expert_key & key) const {
+        uint64_t value = key.owner;
+        value ^= value >> 33;
+        value *= UINT64_C(0xff51afd7ed558ccd);
+        value ^= (uint64_t)key.expert * UINT64_C(0x9e3779b97f4a7c15);
+        value ^= value >> 29;
+        return (size_t)value;
+    }
+};
+
+struct moe_cache_shadow_key_equal {
+    bool operator()(const ggml_moe_expert_key & lhs,
+                    const ggml_moe_expert_key & rhs) const {
+        return lhs.owner == rhs.owner && lhs.expert == rhs.expert;
+    }
+};
+
+struct moe_cache_shadow_bundle {
+    uint8_t resident_parts = 0;
+};
+
 struct moe_cache_slot {
     moe_cache_key key;
     uint64_t generation = 0;
@@ -95,7 +117,9 @@ struct moe_cache_slot {
     int next = -1;
     int readers = 0;
     moe_cache_slot_state state = moe_cache_slot_state::free;
-    ggml_moe_expert_store_ticket shadow_ticket = {};
+    bool shadow_managed = false;
+    uint8_t shadow_part = 0;
+    ggml_moe_expert_key shadow_bundle = {};
 };
 
 struct moe_cache_pool {
@@ -112,7 +136,8 @@ struct moe_cache_pool {
     std::vector<moe_cache_slot> slots;
     std::vector<int> free_slots;
     std::unordered_map<moe_cache_key, int, moe_cache_key_hash> map;
-    std::unordered_set<moe_cache_key, moe_cache_key_hash> shadow_registrations;
+    std::unordered_map<ggml_moe_expert_key, moe_cache_shadow_bundle,
+        moe_cache_shadow_key_hash, moe_cache_shadow_key_equal> shadow_bundles;
     ggml_moe_expert_store * shadow_store = nullptr;
     // Causal validation counters: increment only after the store transition
     // succeeds at the named cache path.
@@ -763,8 +788,14 @@ static void moe_cache_map_erase(moe_cache_pool & pool, int index) {
     }
 }
 
-static ggml_moe_expert_key moe_cache_shadow_key(const moe_cache_key & key) {
-    return {(uint64_t)(uintptr_t)key.tensor, key.expert};
+static int moe_cache_shadow_part_index(ggml_moe_expert_part_role role) {
+    switch (role) {
+        case GGML_MOE_EXPERT_PART_GATE: return 0;
+        case GGML_MOE_EXPERT_PART_UP:   return 1;
+        case GGML_MOE_EXPERT_PART_DOWN: return 2;
+        case GGML_MOE_EXPERT_PART_OTHER: break;
+    }
+    return -1;
 }
 
 static void moe_cache_shadow_disable(
@@ -773,64 +804,173 @@ static void moe_cache_shadow_disable(
     if (!pool.shadow_store) {
         return;
     }
-    MOE_CACHE_LOG("[moe-cache] expert-store shadow validation disabled during %s: %s\n",
+    MOE_CACHE_LOG("[moe-cache] atomic expert-store shadow disabled during %s: %s\n",
             operation, ggml_moe_expert_store_status_name(status));
     (void) ggml_moe_expert_store_destroy(pool.shadow_store);
     pool.shadow_store = nullptr;
-    pool.shadow_registrations.clear();
+    pool.shadow_bundles.clear();
+}
+
+static void moe_cache_shadow_bind_slot(
+        moe_cache_pool & pool, moe_cache_slot & slot,
+        const void * host_base, int32_t expert,
+        size_t expert_size, int wtype) {
+    if (!pool.shadow_store) {
+        return;
+    }
+    struct ggml_moe_expert_inventory_lookup inventory = {};
+    ggml_moe_expert_store_status status =
+        ggml_moe_expert_inventory_lookup(host_base, expert, &inventory);
+    if (status == GGML_MOE_EXPERT_STORE_NOT_FOUND) {
+        return;
+    }
+    if (status != GGML_MOE_EXPERT_STORE_OK ||
+        inventory.type != wtype || inventory.expert_size != expert_size ||
+        inventory.bundle_bytes != expert_size * 3) {
+        moe_cache_shadow_disable(pool, "inventory lookup",
+                status == GGML_MOE_EXPERT_STORE_OK
+                    ? GGML_MOE_EXPERT_STORE_UNSAFE : status);
+        return;
+    }
+    const int part_index = moe_cache_shadow_part_index(inventory.role);
+    if (part_index < 0) {
+        moe_cache_shadow_disable(
+                pool, "inventory role", GGML_MOE_EXPERT_STORE_UNSAFE);
+        return;
+    }
+
+    auto found = pool.shadow_bundles.find(inventory.key);
+    if (found == pool.shadow_bundles.end()) {
+        const ggml_moe_expert_part parts[] = {
+            {GGML_MOE_EXPERT_PART_GATE, inventory.part_bytes[0]},
+            {GGML_MOE_EXPERT_PART_UP,   inventory.part_bytes[1]},
+            {GGML_MOE_EXPERT_PART_DOWN, inventory.part_bytes[2]},
+        };
+        status = ggml_moe_expert_store_register(
+                pool.shadow_store, inventory.key, parts, 3);
+        if (status == GGML_MOE_EXPERT_STORE_OK) {
+            try {
+                found = pool.shadow_bundles.emplace(
+                        inventory.key, moe_cache_shadow_bundle{}).first;
+            } catch (...) {
+                (void) ggml_moe_expert_store_unregister(
+                        pool.shadow_store, inventory.key);
+                status = GGML_MOE_EXPERT_STORE_NO_MEMORY;
+            }
+        }
+        if (status != GGML_MOE_EXPERT_STORE_OK) {
+            moe_cache_shadow_disable(pool, "atomic bundle registration", status);
+            return;
+        }
+    }
+
+    slot.shadow_managed = true;
+    slot.shadow_part = (uint8_t)part_index;
+    slot.shadow_bundle = inventory.key;
+}
+
+static void moe_cache_shadow_mark_resident(
+        moe_cache_pool & pool, const moe_cache_slot & slot) {
+    if (!pool.shadow_store || !slot.shadow_managed) {
+        return;
+    }
+    auto found = pool.shadow_bundles.find(slot.shadow_bundle);
+    if (found == pool.shadow_bundles.end() || slot.shadow_part >= 3) {
+        moe_cache_shadow_disable(
+                pool, "resident part", GGML_MOE_EXPERT_STORE_STALE);
+        return;
+    }
+    const uint8_t bit = (uint8_t)(1u << slot.shadow_part);
+    if ((found->second.resident_parts & bit) != 0) {
+        moe_cache_shadow_disable(
+                pool, "duplicate resident part", GGML_MOE_EXPERT_STORE_STALE);
+        return;
+    }
+    found->second.resident_parts |= bit;
+    if (found->second.resident_parts != UINT8_C(0x7)) {
+        return;
+    }
+
+    ggml_moe_expert_store_info info = {};
+    ggml_moe_expert_store_status status = ggml_moe_expert_store_query(
+            pool.shadow_store, slot.shadow_bundle, &info);
+    if (status != GGML_MOE_EXPERT_STORE_OK ||
+        info.location != GGML_MOE_EXPERT_LOCATION_HOST) {
+        moe_cache_shadow_disable(pool, "atomic bundle completion",
+                status == GGML_MOE_EXPERT_STORE_OK
+                    ? GGML_MOE_EXPERT_STORE_WRONG_STATE : status);
+        return;
+    }
+    ggml_moe_expert_store_selection selection = {};
+    status = ggml_moe_expert_store_select_slot(
+            pool.shadow_store, info.bytes, &selection);
+    if (status != GGML_MOE_EXPERT_STORE_OK || selection.occupied) {
+        moe_cache_shadow_disable(pool, "atomic slot selection",
+                status == GGML_MOE_EXPERT_STORE_OK
+                    ? GGML_MOE_EXPERT_STORE_SLOT_OCCUPIED : status);
+        return;
+    }
+    ggml_moe_expert_store_ticket ticket = {};
+    status = ggml_moe_expert_store_begin_upload(
+            pool.shadow_store, slot.shadow_bundle, selection.slot, &ticket);
+    if (status == GGML_MOE_EXPERT_STORE_OK) {
+        status = ggml_moe_expert_store_complete(pool.shadow_store, &ticket);
+    }
+    if (status != GGML_MOE_EXPERT_STORE_OK) {
+        moe_cache_shadow_disable(pool, "atomic bundle completion", status);
+    }
 }
 
 static bool moe_cache_shadow_reset_slot(
         moe_cache_pool & pool, moe_cache_slot & slot) {
-    if (!pool.shadow_store || slot.state == moe_cache_slot_state::free) {
+    if (!pool.shadow_store || !slot.shadow_managed ||
+        slot.state == moe_cache_slot_state::free) {
         return false;
     }
-
-    ggml_moe_expert_store_status status = GGML_MOE_EXPERT_STORE_OK;
+    auto found = pool.shadow_bundles.find(slot.shadow_bundle);
+    if (found == pool.shadow_bundles.end() || slot.shadow_part >= 3) {
+        moe_cache_shadow_disable(
+                pool, "slot reset lookup", GGML_MOE_EXPERT_STORE_STALE);
+        return false;
+    }
     if (slot.state == moe_cache_slot_state::copying) {
-        status = ggml_moe_expert_store_fail(
-                pool.shadow_store, &slot.shadow_ticket);
-    } else {
-        ggml_moe_expert_store_ticket release = {};
-        status = ggml_moe_expert_store_begin_device_release(
-                pool.shadow_store, moe_cache_shadow_key(slot.key), &release);
-        if (status == GGML_MOE_EXPERT_STORE_OK) {
-            status = ggml_moe_expert_store_complete(
-                    pool.shadow_store, &release);
-        }
+        return true;
+    }
+
+    const uint8_t bit = (uint8_t)(1u << slot.shadow_part);
+    if ((found->second.resident_parts & bit) == 0) {
+        moe_cache_shadow_disable(
+                pool, "nonresident slot reset", GGML_MOE_EXPERT_STORE_STALE);
+        return false;
+    }
+    found->second.resident_parts &= (uint8_t)~bit;
+
+    ggml_moe_expert_store_info info = {};
+    ggml_moe_expert_store_status status = ggml_moe_expert_store_query(
+            pool.shadow_store, slot.shadow_bundle, &info);
+    if (status != GGML_MOE_EXPERT_STORE_OK) {
+        moe_cache_shadow_disable(pool, "bundle release query", status);
+        return false;
+    }
+    if (info.location == GGML_MOE_EXPERT_LOCATION_HOST) {
+        return false;
+    }
+    if (info.location != GGML_MOE_EXPERT_LOCATION_SHADOW) {
+        moe_cache_shadow_disable(
+                pool, "bundle release state", GGML_MOE_EXPERT_STORE_WRONG_STATE);
+        return false;
+    }
+    ggml_moe_expert_store_ticket release = {};
+    status = ggml_moe_expert_store_begin_device_release(
+            pool.shadow_store, slot.shadow_bundle, &release);
+    if (status == GGML_MOE_EXPERT_STORE_OK) {
+        status = ggml_moe_expert_store_complete(pool.shadow_store, &release);
     }
     if (status != GGML_MOE_EXPERT_STORE_OK) {
-        moe_cache_shadow_disable(pool, "slot reset", status);
+        moe_cache_shadow_disable(pool, "atomic bundle release", status);
         return false;
     }
     return true;
-}
-
-static void moe_cache_shadow_unregister_range(
-        moe_cache_pool & pool, const void * base, size_t size) {
-    if (!pool.shadow_store) {
-        return;
-    }
-    for (auto it = pool.shadow_registrations.begin();
-         it != pool.shadow_registrations.end();) {
-        const void * source = it->expert >= 0
-            ? (const char *)it->tensor +
-                (size_t)it->expert * pool.expert_size
-            : nullptr;
-        if (!moe_cache_ranges_overlap(
-                    source, pool.expert_size, base, size)) {
-            ++it;
-            continue;
-        }
-        const ggml_moe_expert_store_status status =
-            ggml_moe_expert_store_unregister(
-                    pool.shadow_store, moe_cache_shadow_key(*it));
-        if (status != GGML_MOE_EXPERT_STORE_OK) {
-            moe_cache_shadow_disable(pool, "range unregister", status);
-            return;
-        }
-        it = pool.shadow_registrations.erase(it);
-    }
 }
 
 static void moe_cache_slot_reset(
@@ -855,7 +995,9 @@ static void moe_cache_slot_reset(
     slot.generation++;
     slot.readers = 0;
     slot.state = moe_cache_slot_state::free;
-    slot.shadow_ticket = {};
+    slot.shadow_managed = false;
+    slot.shadow_part = 0;
+    slot.shadow_bundle = {};
     slot.prev = -1;
     slot.next = -1;
     if (add_to_free) {
@@ -1222,16 +1364,8 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
                 if (slot.state == moe_cache_slot_state::copying &&
                     slot.generation == job.generation && slot.key == job.key) {
                     if (error == cudaSuccess) {
-                        if (pool->shadow_store) {
-                            const ggml_moe_expert_store_status status =
-                                ggml_moe_expert_store_complete(
-                                        pool->shadow_store, &slot.shadow_ticket);
-                            if (status != GGML_MOE_EXPERT_STORE_OK) {
-                                moe_cache_shadow_disable(
-                                        *pool, "upload completion", status);
-                            }
-                        }
                         slot.state = moe_cache_slot_state::valid;
+                        moe_cache_shadow_mark_resident(*pool, slot);
                         moe_cache_lru_push_back(*pool, job.slot);
                         device->demand_count.erase(job.key);
                         device->fills++;
@@ -1393,12 +1527,13 @@ static bool moe_cache_allocate_pool(
             pool->free_slots.push_back(index);
         }
         if (session.config.expert_store_shadow) {
+            const size_t bundle_slots = slot_count / 3;
             const ggml_moe_expert_store_config store_config = {
-                slot_count, shape.expert_size, 0,
+                bundle_slots, shape.expert_size * 3, 0,
             };
             pool->shadow_store = ggml_moe_expert_store_create(&store_config);
             if (!pool->shadow_store) {
-                MOE_CACHE_LOG("[moe-cache] CUDA%d expert-store shadow validation unavailable for pool[%zu]\n",
+                MOE_CACHE_LOG("[moe-cache] CUDA%d atomic expert-store shadow unavailable for pool[%zu]\n",
                         device.physical, device.pools.size());
             }
         }
@@ -1611,19 +1746,17 @@ static void moe_cache_log_shadow_stats(const moe_cache_device & device) {
                     ggml_moe_expert_store_status_name(status));
             continue;
         }
-        MOE_CACHE_LOG("[moe-cache] CUDA%d expert-store-shadow pool=%zu registrations=%llu unregisters=%llu upload-begin=%llu upload-complete=%llu upload-rollback=%llu release-begin=%llu release-complete=%llu release-rollback=%llu replacement-release=%llu insert-failure-rollback=%llu bundles=%zu occupied=%zu\n",
+        const size_t bundle_size = pool.expert_size * 3;
+        const size_t bundle_slots = bundle_size > 0
+            ? state.slot_capacity_bytes / bundle_size : 0;
+        MOE_CACHE_LOG("[moe-cache] CUDA%d expert-store-shadow pool=%zu atomic-registrations=%llu atomic-complete=%llu release-complete=%llu replacement-release=%llu insert-failure-part-rollback=%llu bundles=%zu occupied=%zu bundle-slots=%zu\n",
                 device.physical, index,
                 (unsigned long long)state.registrations,
-                (unsigned long long)state.unregisters,
-                (unsigned long long)state.uploads_started,
                 (unsigned long long)state.uploads_completed,
-                (unsigned long long)state.uploads_rolled_back,
-                (unsigned long long)state.device_releases_started,
                 (unsigned long long)state.device_releases_completed,
-                (unsigned long long)state.device_releases_rolled_back,
                 (unsigned long long)pool.shadow_replacement_releases,
                 (unsigned long long)pool.shadow_insert_failure_rollbacks,
-                state.bundle_count, state.occupied_slots);
+                state.bundle_count, state.occupied_slots, bundle_slots);
     }
 }
 
@@ -1653,7 +1786,7 @@ static void moe_cache_log_configuration(moe_cache_session & session) {
             admission.c_str(),
             overlap_cpu_rows.c_str(),
             session.config.serial_fill ? "serial" : "parallel",
-            session.config.expert_store_shadow ? "shadow" : "off");
+            session.config.expert_store_shadow ? "atomic-shadow" : "off");
 }
 
 static void * moe_cache_session_create(
@@ -2387,34 +2520,8 @@ static int moe_cache_lookup_or_queue_locked(
     slot.generation++;
     slot.readers = 0;
     slot.state = moe_cache_slot_state::copying;
-    if (pool.shadow_store) {
-        ggml_moe_expert_store_status status = GGML_MOE_EXPERT_STORE_OK;
-        if (pool.shadow_registrations.find(key) ==
-            pool.shadow_registrations.end()) {
-            const ggml_moe_expert_part part = {
-                GGML_MOE_EXPERT_PART_OTHER, expert_size,
-            };
-            status = ggml_moe_expert_store_register(
-                    pool.shadow_store, moe_cache_shadow_key(key), &part, 1);
-            if (status == GGML_MOE_EXPERT_STORE_OK) {
-                try {
-                    pool.shadow_registrations.insert(key);
-                } catch (...) {
-                    (void) ggml_moe_expert_store_unregister(
-                            pool.shadow_store, moe_cache_shadow_key(key));
-                    status = GGML_MOE_EXPERT_STORE_NO_MEMORY;
-                }
-            }
-        }
-        if (status == GGML_MOE_EXPERT_STORE_OK) {
-            status = ggml_moe_expert_store_begin_upload(
-                    pool.shadow_store, moe_cache_shadow_key(key),
-                    slot_index, &slot.shadow_ticket);
-        }
-        if (status != GGML_MOE_EXPERT_STORE_OK) {
-            moe_cache_shadow_disable(pool, "upload begin", status);
-        }
-    }
+    moe_cache_shadow_bind_slot(
+            pool, slot, host_base, expert, expert_size, pool.wtype);
     try {
         const auto inserted = pool.map.emplace(key, slot_index);
         if (!inserted.second) {
@@ -3203,7 +3310,6 @@ static void moe_cache_invalidate_session(
                     moe_cache_slot_reset(pool, index, true);
                 }
             }
-            moe_cache_shadow_unregister_range(pool, base, size);
         }
         for (auto it = device.seen_tensors.begin(); it != device.seen_tensors.end();) {
             if (moe_cache_ranges_overlap(it->first, it->second.bytes, base, size)) {

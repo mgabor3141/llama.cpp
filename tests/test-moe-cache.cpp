@@ -2,6 +2,7 @@
 #include "ggml-backend.h"
 #include "../ggml/src/ggml-backend-impl.h"
 #include "../ggml/src/ggml-backend-moe-cache.h"
+#include "../ggml/src/ggml-moe-expert-store.h"
 
 #include <algorithm>
 #include <atomic>
@@ -75,10 +76,10 @@ static void log_callback(enum ggml_log_level level, const char * text, void * us
         std::lock_guard<std::mutex> lock(capture.mutex);
         capture.text += text;
         capture.expert_store_shadow_seen |=
-            strstr(text, "expert-store=shadow") != nullptr;
+            strstr(text, "expert-store=atomic-shadow") != nullptr;
         capture.expert_store_shadow_failed |=
-            strstr(text, "expert-store shadow validation disabled") != nullptr ||
-            strstr(text, "expert-store shadow validation unavailable") != nullptr;
+            strstr(text, "atomic expert-store shadow disabled") != nullptr ||
+            strstr(text, "atomic expert-store shadow unavailable") != nullptr;
         if (strstr(text, "expert-store-shadow pool=") != nullptr) {
             capture.expert_store_shadow_stats += text;
         }
@@ -560,6 +561,40 @@ static test_graph make_fused_graph(
     return result;
 }
 
+static test_graph make_atomic_bundle_graph(
+        ggml_backend_t cpu,
+        ggml_tensor * up_weights,
+        ggml_tensor * gate_weights,
+        ggml_tensor * down_weights,
+        ggml_tensor * activations,
+        ggml_tensor * ids) {
+    ggml_init_params params = {
+        16 * ggml_tensor_overhead() + ggml_graph_overhead(),
+        nullptr,
+        true,
+    };
+    test_graph result;
+    result.ctx = ggml_init(params);
+    if (!result.ctx) {
+        return result;
+    }
+    ggml_tensor * up = ggml_mul_mat_id(
+            result.ctx, up_weights, activations, ids);
+    ggml_tensor * gate = ggml_mul_mat_id(
+            result.ctx, gate_weights, activations, ids);
+    ggml_tensor * hidden = ggml_swiglu_split(result.ctx, gate, up);
+    result.out = ggml_mul_mat_id(
+            result.ctx, down_weights, hidden, ids);
+    ggml_set_name(up, "moe_cache_atomic_up");
+    ggml_set_name(gate, "moe_cache_atomic_gate");
+    ggml_set_name(hidden, "moe_cache_atomic_hidden");
+    ggml_set_name(result.out, "moe_cache_atomic_down");
+    result.graph = ggml_new_graph(result.ctx);
+    ggml_build_forward_expand(result.graph, result.out);
+    result.buffer = ggml_backend_alloc_ctx_tensors(result.ctx, cpu);
+    return result;
+}
+
 static test_graph make_clamped_fused_graph(
         ggml_backend_t cpu,
         ggml_tensor * up_weights,
@@ -690,6 +725,93 @@ static bool run_scenario(
     }
     printf("%s: %s\n", name, output_ok && stage_ok ? "OK" : "FAIL");
     return output_ok && stage_ok;
+}
+
+static bool run_atomic_bundle_shadow(
+        ggml_backend_t cuda,
+        ggml_backend_t cpu,
+        test_graph & graph,
+        ggml_tensor * ids,
+        log_capture & capture) {
+    const char * shadow = getenv("GGML_CUDA_MOE_EXPERT_STORE_SHADOW");
+    if (!shadow || strcmp(shadow, "1") != 0) {
+        printf("cache-atomic-bundle: SKIP (shadow disabled)\n");
+        return true;
+    }
+    constexpr int routes = (int)(n_expert / n_used);
+    std::vector<std::vector<float>> references(
+            routes, std::vector<float>(ggml_nelements(graph.out)));
+    for (int route = 0; route < routes; route++) {
+        const int32_t ids_data[n_used] = {
+            (int32_t)(route * n_used),
+            (int32_t)(route * n_used + 1),
+        };
+        ggml_backend_tensor_set(ids, ids_data, 0, sizeof(ids_data));
+        set_env("GGML_CUDA_MOE_CACHE", "0");
+        if (ggml_backend_graph_compute(cpu, graph.graph) != GGML_STATUS_SUCCESS) {
+            fprintf(stderr, "cache-atomic-bundle: CPU reference failed for route %d\n", route);
+            return false;
+        }
+        ggml_backend_tensor_get(
+                graph.out, references[route].data(), 0,
+                references[route].size() * sizeof(float));
+    }
+
+    configure_cache(nullptr);
+    set_env("GGML_CUDA_MOE_CACHE_BUDGET_MB", "2");
+    capture.clear();
+    ggml_backend_t backends[] = {cuda, cpu};
+    ggml_backend_sched_t scheduler = ggml_backend_sched_new(
+            backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, false);
+    if (!scheduler) {
+        fprintf(stderr, "cache-atomic-bundle: failed to create scheduler\n");
+        return false;
+    }
+    ggml_backend_sched_set_tensor_backend(scheduler, graph.out, cpu);
+    bool ok = ggml_backend_sched_alloc_graph(scheduler, graph.graph) &&
+        ggml_backend_sched_get_tensor_backend(scheduler, graph.out) == cpu;
+    std::vector<float> actual(ggml_nelements(graph.out));
+    for (int step = 0; ok && step < max_steps; step++) {
+        const int route = step % routes;
+        const int32_t ids_data[n_used] = {
+            (int32_t)(route * n_used),
+            (int32_t)(route * n_used + 1),
+        };
+        ggml_backend_tensor_set(ids, ids_data, 0, sizeof(ids_data));
+        const ggml_status status =
+            ggml_backend_sched_graph_compute(scheduler, graph.graph);
+        if (status != GGML_STATUS_SUCCESS) {
+            fprintf(stderr, "cache-atomic-bundle: graph compute failed at step %d\n", step);
+            ok = false;
+            break;
+        }
+        ggml_backend_tensor_get(
+                graph.out, actual.data(), 0, actual.size() * sizeof(float));
+        if (!compare_output(references[route], actual, 2e-3)) {
+            fprintf(stderr, "cache-atomic-bundle: output mismatch at step %d\n", step);
+            ok = false;
+            break;
+        }
+        if (step >= 64) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    ggml_backend_sched_free(scheduler);
+    const int32_t initial_ids[n_used] = {0, 1};
+    ggml_backend_tensor_set(ids, initial_ids, 0, sizeof(initial_ids));
+
+    const std::string log = capture.get();
+    const bool observed =
+        has_positive_field(log, "atomic-registrations=") &&
+        has_positive_field(log, "atomic-complete=") &&
+        has_positive_field(log, "replacement-release=") &&
+        has_positive_field(log, "evictions=");
+    if (!observed) {
+        fprintf(stderr, "cache-atomic-bundle: atomic shadow activity was incomplete\n%s",
+                log.c_str());
+    }
+    printf("cache-atomic-bundle: %s\n", ok && observed ? "OK" : "FAIL");
+    return ok && observed;
 }
 
 static bool run_multi_token_scenario(
@@ -2865,12 +2987,15 @@ int main() {
             static_ctx, GGML_TYPE_Q4_0, n_in, n_out, n_expert);
     ggml_tensor * gate_weights = ggml_new_tensor_3d(
             static_ctx, GGML_TYPE_Q4_0, n_in, n_out, n_expert);
+    ggml_tensor * down_weights = ggml_new_tensor_3d(
+            static_ctx, GGML_TYPE_Q4_0, n_out, n_in, n_expert);
     ggml_tensor * ids = ggml_new_tensor_2d(
             static_ctx, GGML_TYPE_I32, n_used, n_tokens);
     ggml_tensor * activations = ggml_new_tensor_3d(
             static_ctx, GGML_TYPE_F32, n_in, 1, n_tokens);
     ggml_set_name(weights, "blk.0.ffn_up_exps.weight");
     ggml_set_name(gate_weights, "blk.0.ffn_gate_exps.weight");
+    ggml_set_name(down_weights, "blk.0.ffn_down_exps.weight");
     ggml_set_name(ids, "moe_cache_test_ids");
     ggml_set_name(activations, "moe_cache_test_activations");
 
@@ -2930,6 +3055,28 @@ int main() {
     ggml_backend_tensor_set(
             gate_weights, gate_weights_q4.data(), 0,
             gate_weights_q4.size());
+
+    std::vector<float> down_weights_f32(ggml_nelements(down_weights));
+    for (size_t index = 0; index < down_weights_f32.size(); index++) {
+        down_weights_f32[index] =
+            0.09f * std::sin((float)(index % 769) * 0.019f) +
+            0.04f * std::cos((float)(index % 353) * 0.029f);
+    }
+    std::vector<uint8_t> down_weights_q4(ggml_nbytes(down_weights));
+    const size_t down_quantized = ggml_quantize_chunk(
+            GGML_TYPE_Q4_0, down_weights_f32.data(), down_weights_q4.data(),
+            0, n_in * n_expert, n_out, nullptr);
+    if (down_quantized != down_weights_q4.size()) {
+        fprintf(stderr, "unexpected down quantized size: %zu != %zu\n",
+                down_quantized, down_weights_q4.size());
+        ggml_backend_buffer_free(static_buffer);
+        ggml_free(static_ctx);
+        ggml_backend_free(cuda);
+        ggml_backend_free(cpu);
+        return 1;
+    }
+    ggml_backend_tensor_set(
+            down_weights, down_weights_q4.data(), 0, down_weights_q4.size());
 
     const int32_t ids_data[n_used] = { 0, 1 };
     ggml_backend_tensor_set(ids, ids_data, 0, sizeof(ids_data));
@@ -3029,6 +3176,51 @@ int main() {
             clamped_fused_graph.out, clamped_fused_reference.data(), 0,
             clamped_fused_reference.size() * sizeof(float));
 
+    test_graph atomic_bundle_graph = make_atomic_bundle_graph(
+            cpu, weights, gate_weights, down_weights, activations, ids);
+    if (!atomic_bundle_graph.ctx || !atomic_bundle_graph.buffer) {
+        fprintf(stderr, "failed to create atomic bundle test graph\n");
+        free_graph(atomic_bundle_graph);
+        free_graph(clamped_fused_graph);
+        free_graph(fused_graph);
+        free_graph(graph);
+        ggml_backend_buffer_free(static_buffer);
+        ggml_free(static_ctx);
+        ggml_backend_free(cuda);
+        ggml_backend_free(cpu);
+        return 1;
+    }
+
+    int inventory_owner = 0;
+    const ggml_moe_expert_inventory_part inventory_parts[] = {
+        {GGML_MOE_EXPERT_PART_GATE, gate_weights, gate_weights->data,
+         ggml_nbytes(gate_weights), gate_weights->nb[2],
+         gate_weights->ne[0], gate_weights->ne[1], gate_weights->ne[2], gate_weights->type},
+        {GGML_MOE_EXPERT_PART_UP, weights, weights->data,
+         ggml_nbytes(weights), weights->nb[2],
+         weights->ne[0], weights->ne[1], weights->ne[2], weights->type},
+        {GGML_MOE_EXPERT_PART_DOWN, down_weights, down_weights->data,
+         ggml_nbytes(down_weights), down_weights->nb[2],
+         down_weights->ne[0], down_weights->ne[1], down_weights->ne[2], down_weights->type},
+    };
+    const ggml_moe_expert_inventory_group inventory_group = {
+        &inventory_owner, GGML_MOE_EXPERT_INVENTORY_ARCH_TEST,
+        0, inventory_parts, 3,
+    };
+    if (ggml_moe_expert_inventory_register(&inventory_group) !=
+            GGML_MOE_EXPERT_STORE_OK) {
+        fprintf(stderr, "failed to register atomic bundle test inventory\n");
+        free_graph(atomic_bundle_graph);
+        free_graph(clamped_fused_graph);
+        free_graph(fused_graph);
+        free_graph(graph);
+        ggml_backend_buffer_free(static_buffer);
+        ggml_free(static_ctx);
+        ggml_backend_free(cuda);
+        ggml_backend_free(cpu);
+        return 1;
+    }
+
     bool ok = run_capability_queries(cuda_device, cpu);
     ok &= run_invalidation_hook_coverage(cpu);
     ok &= run_scenario("cache-hit", nullptr, cuda, cpu, graph, reference, capture);
@@ -3039,6 +3231,8 @@ int main() {
     ok &= run_scenario("collect-fallback", "collect", cuda, cpu, graph, reference, capture);
     ok &= run_scenario("insert-fallback", "insert", cuda, cpu, graph, reference, capture);
     ok &= run_scenario("slab-fallback", "slab", cuda, cpu, graph, reference, capture);
+    ok &= run_atomic_bundle_shadow(
+            cuda, cpu, atomic_bundle_graph, ids, capture);
     ok &= run_scenario(
             "cache-fused-swiglu", nullptr, cuda, cpu,
             fused_graph, fused_reference, capture,
@@ -3132,6 +3326,7 @@ int main() {
     ok &= run_route_override(cuda_device, cuda, cpu, capture);
     ok &= run_admission_policy(cuda, cpu, capture);
 
+    free_graph(atomic_bundle_graph);
     free_graph(clamped_fused_graph);
     free_graph(fused_graph);
     free_graph(graph);
@@ -3164,6 +3359,11 @@ int main() {
     (void) cuda_reg;
     printf("cache-backend-unload: SKIP (static backend)\n");
 #endif
+    if (ggml_moe_expert_inventory_unregister_model(&inventory_owner) !=
+            GGML_MOE_EXPERT_STORE_OK) {
+        fprintf(stderr, "failed to unregister atomic bundle test inventory\n");
+        ok = false;
+    }
     if (static_buffer) {
         ggml_backend_buffer_free(static_buffer);
     }
@@ -3174,15 +3374,11 @@ int main() {
         if (strcmp(shadow, "1") == 0) {
             const std::string stats = capture.get_expert_store_shadow_stats();
             const bool shadow_ok = capture.expert_store_shadow_ok() &&
-                has_positive_field(stats, "registrations=") &&
-                has_positive_field(stats, "unregisters=") &&
-                has_positive_field(stats, "upload-begin=") &&
-                has_positive_field(stats, "upload-complete=") &&
-                has_positive_field(stats, "upload-rollback=") &&
-                has_positive_field(stats, "release-begin=") &&
+                has_positive_field(stats, "atomic-registrations=") &&
+                has_positive_field(stats, "atomic-complete=") &&
                 has_positive_field(stats, "release-complete=") &&
                 has_positive_field(stats, "replacement-release=") &&
-                has_positive_field(stats, "insert-failure-rollback=");
+                has_positive_field(stats, "insert-failure-part-rollback=");
             printf("cache-expert-store-shadow: %s\n", shadow_ok ? "OK" : "FAIL");
             if (!shadow_ok) {
                 fprintf(stderr, "cache-expert-store-shadow stats:\n%s",
