@@ -119,7 +119,7 @@ def run(args, label, dynamic, port):
         "--moe-cache", str(args.budget_mib) if dynamic else "off",
         "--n-cpu-moe", "30", "-ot", OVERRIDES, "-ngl", "99", "--fit", "off",
         "-sm", "layer", "-ts", "1,1,1,1", "-c", "8192", "-b", "4096",
-        "-ub", "4096", "--no-warmup", "--metrics", "-lv", "4"]
+        "-ub", "4096", "--no-warmup", "--cache-ram", "0", "--metrics", "-lv", "4"]
     (out / "command.json").write_text(json.dumps(command, indent=2) + "\n")
     samples, stop = [], threading.Event()
     with (out / "server.log").open("wb") as log:
