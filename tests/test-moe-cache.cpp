@@ -667,6 +667,54 @@ static test_graph make_atomic_bundle_graph(
     return result;
 }
 
+static test_graph make_static_qualification_graph(
+        ggml_backend_t cpu,
+        ggml_tensor * up_weights,
+        ggml_tensor * gate_weights,
+        ggml_tensor * down_weights,
+        ggml_tensor * activations,
+        ggml_tensor * ids) {
+    const ggml_init_params params = {
+        28 * ggml_tensor_overhead() + ggml_graph_overhead(),
+        nullptr, true,
+    };
+    test_graph result;
+    result.ctx = ggml_init(params);
+    if (!result.ctx) {
+        return result;
+    }
+    auto branch = [&](const char * suffix) {
+        ggml_tensor * up = ggml_mul_mat_id(
+                result.ctx, up_weights, activations, ids);
+        ggml_tensor * gate = ggml_mul_mat_id(
+                result.ctx, gate_weights, activations, ids);
+        ggml_tensor * hidden = ggml_swiglu_split(result.ctx, gate, up);
+        ggml_tensor * down = ggml_mul_mat_id(
+                result.ctx, down_weights, hidden, ids);
+        ggml_set_name(up, (std::string("moe_static_qual_up_") + suffix).c_str());
+        ggml_set_name(gate, (std::string("moe_static_qual_gate_") + suffix).c_str());
+        ggml_set_name(hidden, (std::string("moe_static_qual_hidden_") + suffix).c_str());
+        ggml_set_name(down, (std::string("moe_static_qual_down_") + suffix).c_str());
+        return std::pair<ggml_tensor *, ggml_tensor *>(hidden, down);
+    };
+    const auto first = branch("first");
+    const auto second = branch("second");
+    result.managed_stage_out = second.first;
+    result.provider_out = second.second;
+    ggml_tensor * combined = ggml_add(
+            result.ctx, first.second, second.second);
+    ggml_tensor * zero = ggml_dup_tensor(result.ctx, combined);
+    result.out = ggml_add(result.ctx, combined, zero);
+    ggml_set_name(result.out, "moe_static_qualification_downstream");
+    result.graph = ggml_new_graph(result.ctx);
+    ggml_build_forward_expand(result.graph, result.out);
+    result.buffer = ggml_backend_alloc_ctx_tensors(result.ctx, cpu);
+    if (result.buffer) {
+        ggml_backend_tensor_memset(zero, 0, 0, ggml_nbytes(zero));
+    }
+    return result;
+}
+
 static test_graph make_clamped_fused_graph(
         ggml_backend_t cpu,
         ggml_tensor * up_weights,
@@ -3589,13 +3637,78 @@ static bool run_static_released_row_boundaries(
     };
     boundary_fixture boundary64 = make_boundary(8);
     boundary_fixture boundary72 = make_boundary(9);
+    test_graph qualification_graph = make_static_qualification_graph(
+            cpu, up, gate, down, boundary64.acts, boundary64.ids);
     ok &= boundary64.graph.graph && boundary64.graph.buffer;
     ok &= boundary72.graph.graph && boundary72.graph.buffer;
+    ok &= qualification_graph.graph && qualification_graph.buffer;
 
     const std::string arm = "/tmp/ggml-moe-static-boundary-arm-" +
         std::to_string((uintptr_t)&owner);
     std::remove(arm.c_str());
-    configure_cache(nullptr, "16");
+    configure_cache(nullptr, "8");
+    set_env("GGML_CUDA_MOE_CACHE_BUDGET_MB", "16");
+    set_env("GGML_CUDA_MOE_CACHE_INSERTS", "64");
+    set_env("GGML_CUDA_MOE_CACHE_QUEUE", "256");
+    set_env("GGML_CUDA_MOE_CACHE_QUEUE_MB", "16");
+    set_env("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE", "1");
+    set_env("GGML_CUDA_MOE_EXPERT_STORE_STATIC_ARM_FILE", arm.c_str());
+    ggml_backend_t backends[] = {cuda, cpu};
+
+    // The CUDA slab succeeds, but deterministic tracker construction failure
+    // must make the first graph qualification fatal. No provider or downstream
+    // output may be published, and no host pages may be released.
+    set_env("GGML_CUDA_MOE_CACHE_FAIL", "shadow");
+    capture.clear();
+    ggml_backend_sched_t failed_scheduler = ggml_backend_sched_new(
+            backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
+    bool shadow_failure_ok = failed_scheduler &&
+        ggml_backend_sched_alloc_graph(
+                failed_scheduler, qualification_graph.graph);
+    std::vector<float> failed_out(
+            ggml_nelements(qualification_graph.out), 7123.5f);
+    std::vector<float> failed_provider(
+            ggml_nelements(qualification_graph.provider_out), 7223.5f);
+    std::vector<float> failed_stage(
+            ggml_nelements(qualification_graph.managed_stage_out), 7323.5f);
+    bool qualification_failed = false;
+    // Two branches complete shape census inside one graph. The same graph's
+    // tracker qualification must fail before publishing inference output.
+    if (shadow_failure_ok) {
+        ggml_backend_tensor_set(qualification_graph.out, failed_out.data(), 0,
+                failed_out.size() * sizeof(float));
+        ggml_backend_tensor_set(qualification_graph.provider_out,
+                failed_provider.data(), 0,
+                failed_provider.size() * sizeof(float));
+        ggml_backend_tensor_set(qualification_graph.managed_stage_out,
+                failed_stage.data(), 0,
+                failed_stage.size() * sizeof(float));
+        const ggml_status status = ggml_backend_sched_graph_compute(
+                failed_scheduler, qualification_graph.graph);
+        std::vector<float> out_actual(failed_out.size());
+        ggml_backend_tensor_get(qualification_graph.out, out_actual.data(), 0,
+                out_actual.size() * sizeof(float));
+        qualification_failed = status != GGML_STATUS_SUCCESS &&
+            out_actual == failed_out;
+    }
+    shadow_failure_ok &= qualification_failed;
+    if (failed_scheduler) {
+        ggml_backend_sched_free(failed_scheduler);
+    }
+    const std::string failed_log = capture.get();
+    shadow_failure_ok &=
+        failed_log.find("static-exclusive authority tracker unavailable") !=
+            std::string::npos;
+    shadow_failure_ok &=
+        failed_log.find("released-bundles=") == std::string::npos;
+    shadow_failure_ok &=
+        failed_log.find("enabled: first pool allocated") == std::string::npos;
+    if (!shadow_failure_ok) {
+        fprintf(stderr, "static shadow-allocation failure probe failed\n%s",
+                failed_log.c_str());
+    }
+
+    configure_cache(nullptr, "8");
     set_env("GGML_CUDA_MOE_CACHE_BUDGET_MB", "16");
     set_env("GGML_CUDA_MOE_CACHE_INSERTS", "64");
     set_env("GGML_CUDA_MOE_CACHE_QUEUE", "256");
@@ -3603,7 +3716,6 @@ static bool run_static_released_row_boundaries(
     set_env("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE", "1");
     set_env("GGML_CUDA_MOE_EXPERT_STORE_STATIC_ARM_FILE", arm.c_str());
     capture.clear();
-    ggml_backend_t backends[] = {cuda, cpu};
     ggml_backend_sched_t scheduler = ggml_backend_sched_new(
             backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
     ok &= scheduler &&
@@ -3682,7 +3794,7 @@ static bool run_static_released_row_boundaries(
             provider_actual == provider_sentinel &&
             stage_actual == stage_sentinel;
     }
-    ok &= boundary64_ok && boundary72_ok;
+    ok &= shadow_failure_ok && boundary64_ok && boundary72_ok;
     if (scheduler) {
         ggml_backend_sched_free(scheduler); // restores before weights disappear
     }
@@ -3691,12 +3803,15 @@ static bool run_static_released_row_boundaries(
     set_env("GGML_CUDA_MOE_EXPERT_STORE_STATIC_ARM_FILE", nullptr);
     ok &= ggml_moe_expert_inventory_unregister_model(&owner) ==
         GGML_MOE_EXPERT_STORE_OK;
+    free_graph(qualification_graph);
     free_boundary(boundary72);
     free_boundary(boundary64);
     if (weight_buffer) {
         ggml_backend_buffer_free(weight_buffer);
     }
     ggml_free(weight_ctx);
+    printf("cache-static-shadow-allocation-fail-closed: %s\n",
+            shadow_failure_ok ? "OK" : "FAIL");
     printf("cache-static-released-rows-64: %s\n",
             boundary64_ok ? "OK" : "FAIL");
     printf("cache-static-released-rows-over-64-fail-closed: %s\n",

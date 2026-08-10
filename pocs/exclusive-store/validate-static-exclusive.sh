@@ -25,6 +25,7 @@ VERSION=$("$BIN" --version 2>&1)
 grep -q "$SHORT" <<<"$VERSION"
 CUDA_VISIBLE_DEVICES=0 "$TEST_BIN" >"$OUT/static-unit.log" 2>&1
 for probe in cache-static-slab-failure-closed \
+             cache-static-shadow-allocation-fail-closed \
              cache-static-release-reader-barrier \
              cache-static-partial-madvise-accounting \
              cache-static-inventory-completeness-rejection \

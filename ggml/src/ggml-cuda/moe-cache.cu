@@ -2137,8 +2137,10 @@ static bool moe_cache_allocate_pool(
         }
         if (session.config.expert_store_shadow) {
             if (!device.shadow) {
-                std::unique_ptr<moe_cache_shadow_tracker> shadow(
-                    new (std::nothrow) moe_cache_shadow_tracker());
+                std::unique_ptr<moe_cache_shadow_tracker> shadow;
+                if (!moe_cache_fail(session, "shadow")) {
+                    shadow.reset(new (std::nothrow) moe_cache_shadow_tracker());
+                }
                 if (shadow) {
                     // Gate/up may share one physical pool while down uses a
                     // heterogeneous pool. Two first-pool parts bound the
@@ -2160,14 +2162,26 @@ static bool moe_cache_allocate_pool(
                     }
                 }
                 if (!device.shadow) {
-                    MOE_CACHE_LOG("[moe-cache] CUDA%d atomic expert-store shadow unavailable\n",
-                            device.physical);
                     if (session.config.static_exclusive) {
+                        MOE_CACHE_LOG("[moe-cache] CUDA%d static-exclusive authority tracker unavailable\n",
+                                device.physical);
                         session.static_capacity_failed.store(true);
+                    } else {
+                        MOE_CACHE_LOG("[moe-cache] CUDA%d atomic expert-store shadow unavailable\n",
+                                device.physical);
                     }
                 }
             }
             pool->shadow = device.shadow.get();
+        }
+        if (session.config.static_exclusive && !pool->shadow) {
+            // A static slab without its authority tracker must never become a
+            // usable duplicate cache. Discard it before publication.
+            cudaFree(slab);
+            pool->slab = nullptr;
+            moe_cache_budget_allocation(device, allocated, false);
+            session.static_capacity_failed.store(true);
+            return false;
         }
         device.pools.push_back(std::move(pool));
     } catch (...) {
@@ -3323,6 +3337,8 @@ static int moe_cache_lookup_or_queue_locked(
     return -1;
 }
 
+static void moe_cache_end(void * opaque);
+
 static ggml_moe_provider_status moe_cache_managed_begin(
         const ggml_moe_cache_tensor_desc * weight,
         int64_t n_tokens, int64_t n_rows, void ** result) {
@@ -3336,10 +3352,13 @@ static ggml_moe_provider_status moe_cache_managed_begin(
         n_tokens <= 0 || n_rows < n_tokens || n_rows % n_tokens != 0) {
         return GGML_MOE_PROVIDER_ERROR;
     }
-    if (g_session_suppressed == 0 && !g_session_stack.empty() &&
-        g_session_stack.back().active &&
-        moe_cache_fail(*g_session_stack.back().active, "managed-begin")) {
-        *result = nullptr;
+    moe_cache_session * active =
+        g_session_suppressed == 0 && !g_session_stack.empty()
+            ? g_session_stack.back().active : nullptr;
+    if (active &&
+        (moe_cache_fail(*active, "managed-begin") ||
+         (active->config.static_exclusive &&
+          active->static_capacity_failed.load()))) {
         return GGML_MOE_PROVIDER_ERROR;
     }
     *result = moe_cache_begin(
@@ -3347,11 +3366,15 @@ static ggml_moe_provider_status moe_cache_managed_begin(
             weight->n_in, weight->n_out, weight->type, weight->n_expert,
             n_tokens, n_rows);
     if (*result) {
+        if (active && active->config.static_exclusive &&
+            active->static_capacity_failed.load()) {
+            moe_cache_end(*result);
+            *result = nullptr;
+            return GGML_MOE_PROVIDER_ERROR;
+        }
         return GGML_MOE_PROVIDER_READY;
     }
-    if (g_session_suppressed == 0 && !g_session_stack.empty() &&
-        g_session_stack.back().active &&
-        g_session_stack.back().active->static_capacity_failed.load()) {
+    if (active && active->static_capacity_failed.load()) {
         return GGML_MOE_PROVIDER_ERROR;
     }
 
@@ -3373,7 +3396,9 @@ static ggml_moe_provider_status moe_cache_managed_begin(
     }
     {
         std::lock_guard<std::mutex> lock(session->mu);
-        if (session->stopping || session->dormant) {
+        if (session->stopping || session->dormant ||
+            (session->config.static_exclusive &&
+             session->static_capacity_failed.load())) {
             return GGML_MOE_PROVIDER_ERROR;
         }
         try {
