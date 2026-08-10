@@ -4550,9 +4550,14 @@ int main(int argc, char ** argv) {
     ok &= dynamic_lru_order_ok;
     const bool dynamic_wave_cap_ok =
         ggml_moe_cache_test_dynamic_wave_cap() != 0;
-    printf("cache-dynamic-transaction-cap-64mib: %s\n",
+    printf("cache-dynamic-transaction-cap-512mib: %s\n",
             dynamic_wave_cap_ok ? "OK" : "FAIL");
     ok &= dynamic_wave_cap_ok;
+    const bool dynamic_device_isolation_ok =
+        ggml_moe_cache_test_dynamic_device_isolation() != 0;
+    printf("cache-dynamic-device-authority-isolation: %s\n",
+            dynamic_device_isolation_ok ? "OK" : "FAIL");
+    ok &= dynamic_device_isolation_ok;
     ok &= run_static_inventory_rejection();
     ok &= run_static_released_row_boundaries(cuda, cpu, capture);
     if (getenv("GGML_MOE_CACHE_TEST_TEARDOWN_FAIL_CHILD")) {

@@ -35,6 +35,10 @@ extern "C" int ggml_moe_cache_test_dynamic_wave_cap(void) {
     return 0;
 }
 
+extern "C" int ggml_moe_cache_test_dynamic_device_isolation(void) {
+    return 0;
+}
+
 extern "C" size_t ggml_moe_cache_test_validated_model_count(void) {
     return 0;
 }
@@ -95,7 +99,7 @@ static constexpr int    moe_cache_pool_slots_min              = 64;
 static constexpr size_t moe_cache_slab_bytes_auto_min         = 1ull << 30;
 static constexpr int    moe_cache_node_rows_max               = 64;
 static constexpr size_t moe_cache_overlap_bytes_per_token     = 8u << 20;
-static constexpr size_t moe_cache_transaction_bytes_max        = 64u << 20;
+static constexpr size_t moe_cache_transaction_bytes_max        = 512u << 20;
 
 enum class moe_cache_slot_state : uint8_t {
     free,
@@ -592,14 +596,16 @@ static int moe_cache_static_model_validate(
     return 0;
 #else
     const char * no_pinned = getenv("GGML_CUDA_NO_PINNED");
+    const bool load_mode_ok = model &&
+        (model->load_mode == 0 || (dynamic_requested && model->load_mode == 4));
     if (!model || !model->model || !model->parts || model->part_count == 0 ||
-        model->load_mode != 0 || !no_pinned || strcmp(no_pinned, "1") != 0 ||
+        !load_mode_ok || !no_pinned || strcmp(no_pinned, "1") != 0 ||
         model->expected_groups == 0 ||
         model->expected_groups != model->registered_groups ||
         model->rejected_groups != 0 ||
         model->registered_groups > SIZE_MAX / 3 ||
         model->part_count != model->registered_groups * 3) {
-        MOE_CACHE_LOG("[moe-cache] exclusive model rejected: require a complete managed host inventory, load-mode none, and GGML_CUDA_NO_PINNED=1\n");
+        MOE_CACHE_LOG("[moe-cache] exclusive model rejected: require a complete managed host inventory, no-mmap load mode, and GGML_CUDA_NO_PINNED=1\n");
         return 0;
     }
     const bool olmoe_model =
@@ -5874,6 +5880,85 @@ extern "C" int ggml_moe_cache_test_dynamic_wave_cap(void) {
         !moe_cache_dynamic_wave_fits(values, 1, 1) &&
         !moe_cache_dynamic_wave_fits(0, SIZE_MAX, 2) &&
         !moe_cache_dynamic_wave_fits(0, 1, 0);
+}
+
+extern "C" int ggml_moe_cache_test_dynamic_device_isolation(void) {
+    moe_cache_session session;
+    session.config.dynamic_exclusive = true;
+    session.config.queue_max = 8;
+    session.layer_devices.emplace(0, 0);
+    session.layer_devices.emplace(1, 1);
+
+    constexpr uint64_t serial = UINT64_C(0x5eed);
+    int tensor_handles[6] = {};
+    char host_bytes[6][4096] = {};
+    std::vector<moe_cache_dynamic_bundle_spec> specs;
+    for (int layer = 0; layer < 2; layer++) {
+        moe_cache_dynamic_bundle_spec spec;
+        spec.key = {serial, (int64_t)((uint64_t)layer << 32)};
+        for (int role = 0; role < 3; role++) {
+            const int index = layer * 3 + role;
+            spec.tensor[role] = &tensor_handles[index];
+            spec.host[role] = host_bytes[index];
+            spec.bytes[role] = sizeof(host_bytes[index]);
+            spec.type[role] = GGML_TYPE_MXFP4;
+        }
+        specs.push_back(spec);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_static_models_mu);
+        g_dynamic_models[serial] = specs;
+    }
+
+    bool ok = true;
+    for (int physical = 0; physical < 2; physical++) {
+        auto device = std::unique_ptr<moe_cache_device>(
+                new (std::nothrow) moe_cache_device(physical, physical));
+        if (!device) {
+            ok = false;
+            break;
+        }
+        device->dynamic_model_serial = serial;
+        auto pool = std::unique_ptr<moe_cache_pool>(
+                new (std::nothrow) moe_cache_pool());
+        if (!pool) {
+            ok = false;
+            break;
+        }
+        pool->expert_size = sizeof(host_bytes[0]);
+        pool->wtype = GGML_TYPE_MXFP4;
+        pool->n_slots = 6;
+        pool->slots.resize(6);
+        for (int slot = 5; slot >= 0; slot--) {
+            pool->free_slots.push_back(slot);
+        }
+        device->pools.push_back(std::move(pool));
+        session.devices.push_back(std::move(device));
+    }
+    if (ok) {
+        ok &= moe_cache_dynamic_build_topology_locked(
+                session, *session.devices[0]);
+        ok &= moe_cache_dynamic_build_topology_locked(
+                session, *session.devices[1]);
+        const ggml_moe_expert_key first = specs[0].key;
+        const ggml_moe_expert_key second = specs[1].key;
+        ok &= session.devices[0]->dynamic_specs.size() == 1;
+        ok &= session.devices[1]->dynamic_specs.size() == 1;
+        ok &= session.devices[0]->dynamic_specs.count(first) == 1;
+        ok &= session.devices[0]->dynamic_specs.count(second) == 0;
+        ok &= session.devices[1]->dynamic_specs.count(first) == 0;
+        ok &= session.devices[1]->dynamic_specs.count(second) == 1;
+        ok &= session.devices[0]->dynamic_slots.size() == 1;
+        ok &= session.devices[1]->dynamic_slots.size() == 1;
+        ok &= session.devices[0]->dynamic_capacity_bytes == 3 * sizeof(host_bytes[0]);
+        ok &= session.devices[1]->dynamic_capacity_bytes == 3 * sizeof(host_bytes[0]);
+        ok &= session.dynamic_assignments_frozen;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_static_models_mu);
+        g_dynamic_models.erase(serial);
+    }
+    return ok ? 1 : 0;
 }
 
 extern "C" int ggml_moe_cache_test_dynamic_contention_guard(void) {
