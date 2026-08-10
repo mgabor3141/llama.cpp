@@ -82,6 +82,9 @@ struct ggml_moe_expert_store_config {
 struct ggml_moe_expert_store_ticket {
     struct ggml_moe_expert_key key;
     uint64_t generation;
+    // Store-wide serial for this active transition. Unlike per-bundle
+    // generation, this is never reused after unregister/re-register.
+    uint64_t serial;
     int32_t slot;
     enum ggml_moe_expert_transition transition;
 };
@@ -108,6 +111,7 @@ struct ggml_moe_expert_store_info {
     uint32_t part_count;
     uint32_t host_pins;
     uint32_t device_pins;
+    int exclusive_eligible;
 };
 
 struct ggml_moe_expert_store_snapshot {
@@ -122,11 +126,34 @@ struct ggml_moe_expert_store_snapshot {
     size_t transitional_bundles;
     size_t host_pins;
     size_t device_pins;
+
+    uint64_t registrations;
+    uint64_t unregisters;
+    uint64_t uploads_started;
+    uint64_t uploads_completed;
+    uint64_t uploads_rolled_back;
+    uint64_t host_releases_started;
+    uint64_t host_releases_completed;
+    uint64_t host_releases_rolled_back;
+    uint64_t downloads_started;
+    uint64_t downloads_completed;
+    uint64_t downloads_rolled_back;
+    uint64_t device_releases_started;
+    uint64_t device_releases_completed;
+    uint64_t device_releases_rolled_back;
 };
 
 GGML_API struct ggml_moe_expert_store * ggml_moe_expert_store_create(
         const struct ggml_moe_expert_store_config * config);
-GGML_API void ggml_moe_expert_store_destroy(struct ggml_moe_expert_store * store);
+
+// Shadow-only stores can always discard metadata because host bytes remain
+// authoritative. Exclusive-capable stores are destroyed only from a drained
+// state: no pins, no transition in progress, and no device-only authority.
+// BUSY/UNSAFE leaves the store alive so the caller can drain and retry.
+// As with releasing the underlying memory, the caller must serialize destroy
+// against all store calls and external transfers.
+GGML_API enum ggml_moe_expert_store_status ggml_moe_expert_store_destroy(
+        struct ggml_moe_expert_store * store);
 
 GGML_API enum ggml_moe_expert_store_status ggml_moe_expert_store_register(
         struct ggml_moe_expert_store * store,

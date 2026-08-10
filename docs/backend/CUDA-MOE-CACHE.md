@@ -51,7 +51,7 @@ Common applications report an explicit or cache-aware-fit-selected mode at norma
 
 The cache never transfers a missing expert synchronously for the current matvec. The miss stays on the CPU, and a bounded background request may populate the expert for a later use.
 
-An experimental expert-store state machine can shadow the current per-projection cache by setting `GGML_CUDA_MOE_EXPERT_STORE_SHADOW=1`. It validates fixed-slot upload, completion, failure rollback, generation, and eviction transitions while host weights remain authoritative. This mode deliberately does not release, decommit, or unmap host expert bytes. The state machine also defines atomic gate/up/down bundle accounting and exclusive host/device transitions for model-free testing, but the CUDA provider uses one-part shadow bundles until graph routing and every prefill, decode, and fallback path can consume atomic bundles safely.
+An experimental expert-store state machine can shadow the current per-projection cache by setting `GGML_CUDA_MOE_EXPERT_STORE_SHADOW=1`. It validates fixed-slot registration, upload, completion, failure rollback, generation, range invalidation, and device-release transitions while host weights remain authoritative. Teardown logs monotonic `expert-store-shadow` counters for these operations. This mode deliberately does not release, decommit, or unmap host expert bytes. The state machine also defines atomic gate/up/down bundle accounting and exclusive host/device transitions for model-free testing, but the CUDA provider uses one-part shadow bundles until graph routing and every prefill, decode, and fallback path can consume atomic bundles safely. One-part bundles are never eligible for host release.
 
 By default:
 
@@ -216,7 +216,10 @@ Keep `GGML_OP_OFFLOAD_MIN_BATCH` above the decode batch size. Setting it to `1` 
 
 ```sh
 CUDA_VISIBLE_DEVICES=0 ./build/bin/test-moe-cache
+CUDA_VISIBLE_DEVICES=0 GGML_CUDA_MOE_EXPERT_STORE_SHADOW=1 ./build/bin/test-moe-cache
 ```
+
+CTest also registers the second invocation as `test-moe-cache-shadow`.
 
 ## Benchmarking
 

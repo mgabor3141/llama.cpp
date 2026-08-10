@@ -270,7 +270,11 @@ llama_build_and_test(test-backend-ops.cpp)
 if (NOT LLAMA_USE_SYSTEM_GGML)
     llama_build(test-moe-cache.cpp)
     llama_test(test-moe-cache LABEL "main;backend")
+    llama_test(test-moe-cache NAME test-moe-cache-shadow LABEL "main;backend")
     set_tests_properties(test-moe-cache PROPERTIES TIMEOUT 120)
+    set_tests_properties(test-moe-cache-shadow PROPERTIES
+        TIMEOUT 120
+        ENVIRONMENT "GGML_CUDA_MOE_EXPERT_STORE_SHADOW=1")
 endif()
 
 llama_build_and_test(test-moe-cache-fit.cpp)

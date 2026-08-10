@@ -42,6 +42,22 @@ static ggml_moe_expert_store * make_store(
     return store;
 }
 
+static void destroy_store(ggml_moe_expert_store * store) {
+    expect_status(ggml_moe_expert_store_destroy(store),
+            GGML_MOE_EXPERT_STORE_OK, "drained store destruction");
+}
+
+static void register_one_part(
+        ggml_moe_expert_store * store,
+        ggml_moe_expert_key bundle,
+        size_t bytes) {
+    const ggml_moe_expert_part part = {
+        GGML_MOE_EXPERT_PART_OTHER, bytes,
+    };
+    expect_status(ggml_moe_expert_store_register(store, bundle, &part, 1),
+            GGML_MOE_EXPERT_STORE_OK, "one-part shadow bundle registration");
+}
+
 static void register_bundle(
         ggml_moe_expert_store * store,
         ggml_moe_expert_key bundle,
@@ -121,13 +137,26 @@ static void test_registration_and_accounting() {
     expect_status(ggml_moe_expert_store_unregister(store, bundle),
             GGML_MOE_EXPERT_STORE_OK, "host bundle unregister");
     expect(snapshot(store).logical_bytes == 0, "unregister must remove logical bytes");
-    ggml_moe_expert_store_destroy(store);
+    destroy_store(store);
 }
 
 static void test_shadow_safety_failure_and_generation() {
     ggml_moe_expert_store * store = make_store(1, 96);
     const ggml_moe_expert_key bundle = key(22, 3);
     register_bundle(store, bundle, 32, 32, 32);
+
+    struct ggml_moe_expert_store_pin host_pin = {};
+    expect_status(ggml_moe_expert_store_pin(
+            store, bundle, GGML_MOE_EXPERT_TIER_HOST, &host_pin),
+            GGML_MOE_EXPERT_STORE_OK, "pin authoritative host bundle");
+    ggml_moe_expert_store_ticket blocked_upload = {};
+    expect_status(ggml_moe_expert_store_begin_upload(
+            store, bundle, 0, &blocked_upload),
+            GGML_MOE_EXPERT_STORE_BUSY, "host pin must block upload transition");
+    expect_status(ggml_moe_expert_store_unregister(store, bundle),
+            GGML_MOE_EXPERT_STORE_BUSY, "host pin must block unregister");
+    expect_status(ggml_moe_expert_store_unpin(store, &host_pin),
+            GGML_MOE_EXPERT_STORE_OK, "unpin authoritative host bundle");
 
     ggml_moe_expert_store_selection selected = {};
     expect_status(ggml_moe_expert_store_select_slot(store, 96, &selected),
@@ -146,6 +175,9 @@ static void test_shadow_safety_failure_and_generation() {
     expect(state.host_valid_bytes == 96 && state.device_valid_bytes == 0 &&
            state.occupied_slots == 0 && state.transitional_bundles == 0,
             "failed upload must return to host and free its slot");
+    expect(state.registrations == 1 && state.uploads_started == 1 &&
+           state.uploads_rolled_back == 1 && state.uploads_completed == 0,
+            "failed upload must be observable in monotonic counters");
     expect_status(ggml_moe_expert_store_complete(store, &failed_upload),
             GGML_MOE_EXPERT_STORE_STALE, "completed failed ticket must be stale");
 
@@ -155,6 +187,8 @@ static void test_shadow_safety_failure_and_generation() {
     expect(state.logical_bytes == 96 && state.host_valid_bytes == 96 &&
            state.device_valid_bytes == 96 && state.duplicate_bytes == 96,
             "shadow mode must expose duplicate bytes explicitly");
+    expect(state.uploads_started == 2 && state.uploads_completed == 1,
+            "successful upload must be observable in monotonic counters");
 
     ggml_moe_expert_store_ticket release_host = {};
     expect_status(ggml_moe_expert_store_begin_host_release(store, bundle, &release_host),
@@ -188,8 +222,16 @@ static void test_shadow_safety_failure_and_generation() {
            state.device_valid_bytes == 0 && state.duplicate_bytes == 0 &&
            state.occupied_slots == 0,
             "shadow eviction must restore one-copy host accounting");
+    expect(state.device_releases_started == 1 &&
+           state.device_releases_completed == 1,
+            "shadow eviction must be observable in monotonic counters");
+    expect_status(ggml_moe_expert_store_unregister(store, bundle),
+            GGML_MOE_EXPERT_STORE_OK, "unregister evicted host bundle");
+    state = snapshot(store);
+    expect(state.unregisters == 1 && state.bundle_count == 0,
+            "unregister must be observable and remove bundle lifetime");
 
-    ggml_moe_expert_store_destroy(store);
+    destroy_store(store);
 }
 
 static void test_exclusive_metadata_transitions() {
@@ -201,6 +243,15 @@ static void test_exclusive_metadata_transitions() {
     complete(store, ticket, "exclusive upload copy completion");
 
     ggml_moe_expert_store_ticket release_host = {};
+    struct ggml_moe_expert_store_pin host_pin = {};
+    expect_status(ggml_moe_expert_store_pin(
+            store, bundle, GGML_MOE_EXPERT_TIER_HOST, &host_pin),
+            GGML_MOE_EXPERT_STORE_OK, "pin host side of complete atomic bundle");
+    expect_status(ggml_moe_expert_store_begin_host_release(store, bundle, &release_host),
+            GGML_MOE_EXPERT_STORE_BUSY,
+            "host pin must block exclusive host release");
+    expect_status(ggml_moe_expert_store_unpin(store, &host_pin),
+            GGML_MOE_EXPERT_STORE_OK, "unpin host side of atomic bundle");
     expect_status(ggml_moe_expert_store_begin_host_release(store, bundle, &release_host),
             GGML_MOE_EXPERT_STORE_OK, "begin acknowledged host release");
     expect(snapshot(store).duplicate_bytes == 90,
@@ -262,7 +313,118 @@ static void test_exclusive_metadata_transitions() {
            state.duplicate_bytes == 0 && state.occupied_slots == 0,
             "host state must have exactly one valid accounted copy");
 
-    ggml_moe_expert_store_destroy(store);
+    destroy_store(store);
+}
+
+static void test_transition_aba_and_atomic_release_gate() {
+    {
+        ggml_moe_expert_store * store = make_store(1, 48);
+        const ggml_moe_expert_key bundle = key(50, 2);
+        register_one_part(store, bundle, 48);
+
+        ggml_moe_expert_store_ticket old_ticket = upload(store, bundle, 0);
+        expect_status(ggml_moe_expert_store_fail(store, &old_ticket),
+                GGML_MOE_EXPERT_STORE_OK, "rollback first incarnation upload");
+        expect_status(ggml_moe_expert_store_unregister(store, bundle),
+                GGML_MOE_EXPERT_STORE_OK, "unregister first bundle incarnation");
+        register_one_part(store, bundle, 48);
+        ggml_moe_expert_store_ticket new_ticket = upload(store, bundle, 0);
+
+        expect(old_ticket.generation == new_ticket.generation &&
+               old_ticket.slot == new_ticket.slot,
+                "ABA regression must recreate the old per-bundle generation and slot");
+        expect(old_ticket.serial != new_ticket.serial,
+                "store-wide transition serial must not be reused across incarnations");
+        expect_status(ggml_moe_expert_store_complete(store, &old_ticket),
+                GGML_MOE_EXPERT_STORE_STALE,
+                "old incarnation ticket must not complete the new upload");
+        complete(store, new_ticket, "complete new incarnation upload");
+        destroy_store(store);
+    }
+
+    {
+        ggml_moe_expert_store * store = make_store(1, 48, true);
+        const ggml_moe_expert_key bundle = key(51, 4);
+        register_one_part(store, bundle, 48);
+        ggml_moe_expert_store_ticket ticket = upload(store, bundle, 0);
+        complete(store, ticket, "complete one-part shadow upload");
+
+        ggml_moe_expert_store_info info = {};
+        expect_status(ggml_moe_expert_store_query(store, bundle, &info),
+                GGML_MOE_EXPERT_STORE_OK, "query one-part bundle eligibility");
+        expect(!info.exclusive_eligible,
+                "one-part OTHER bundle must not be exclusive-release eligible");
+        ggml_moe_expert_store_ticket host_release = {};
+        expect_status(ggml_moe_expert_store_begin_host_release(
+                store, bundle, &host_release),
+                GGML_MOE_EXPERT_STORE_UNSAFE,
+                "one-part bundle must never authorize host release");
+
+        ggml_moe_expert_store_ticket device_release = {};
+        expect_status(ggml_moe_expert_store_begin_device_release(
+                store, bundle, &device_release),
+                GGML_MOE_EXPERT_STORE_OK, "begin one-part shadow cleanup");
+        complete(store, device_release, "complete one-part shadow cleanup");
+        destroy_store(store);
+    }
+}
+
+static void test_destroy_preflight() {
+    {
+        ggml_moe_expert_store * store = make_store(1, 60, true);
+        const ggml_moe_expert_key bundle = key(60, 0);
+        register_bundle(store, bundle, 20, 20, 20);
+        struct ggml_moe_expert_store_pin pin = {};
+        expect_status(ggml_moe_expert_store_pin(
+                store, bundle, GGML_MOE_EXPERT_TIER_HOST, &pin),
+                GGML_MOE_EXPERT_STORE_OK, "pin before checked destroy");
+        expect_status(ggml_moe_expert_store_destroy(store),
+                GGML_MOE_EXPERT_STORE_BUSY,
+                "exclusive store destroy must reject a pinned bundle");
+        expect_status(ggml_moe_expert_store_unpin(store, &pin),
+                GGML_MOE_EXPERT_STORE_OK, "unpin after rejected destroy");
+        destroy_store(store);
+    }
+
+    {
+        ggml_moe_expert_store * store = make_store(1, 60, true);
+        const ggml_moe_expert_key bundle = key(61, 0);
+        register_bundle(store, bundle, 20, 20, 20);
+        ggml_moe_expert_store_ticket ticket = upload(store, bundle, 0);
+        expect_status(ggml_moe_expert_store_destroy(store),
+                GGML_MOE_EXPERT_STORE_BUSY,
+                "exclusive store destroy must reject an active transition");
+        expect_status(ggml_moe_expert_store_fail(store, &ticket),
+                GGML_MOE_EXPERT_STORE_OK, "rollback transition after rejected destroy");
+        destroy_store(store);
+    }
+
+    {
+        ggml_moe_expert_store * store = make_store(1, 60, true);
+        const ggml_moe_expert_key bundle = key(62, 0);
+        register_bundle(store, bundle, 20, 20, 20);
+        ggml_moe_expert_store_ticket ticket = upload(store, bundle, 0);
+        complete(store, ticket, "upload before device-authoritative destroy");
+        expect_status(ggml_moe_expert_store_begin_host_release(store, bundle, &ticket),
+                GGML_MOE_EXPERT_STORE_OK, "release host before destroy preflight");
+        complete(store, ticket, "enter device-only authority before destroy");
+        struct ggml_moe_expert_store_pin pin = {};
+        expect_status(ggml_moe_expert_store_pin(
+                store, bundle, GGML_MOE_EXPERT_TIER_DEVICE, &pin),
+                GGML_MOE_EXPERT_STORE_OK, "pin device-only authority before destroy");
+        expect_status(ggml_moe_expert_store_destroy(store),
+                GGML_MOE_EXPERT_STORE_BUSY,
+                "exclusive store destroy must reject a device pin");
+        expect_status(ggml_moe_expert_store_unpin(store, &pin),
+                GGML_MOE_EXPERT_STORE_OK, "unpin device-only authority");
+        expect_status(ggml_moe_expert_store_destroy(store),
+                GGML_MOE_EXPERT_STORE_UNSAFE,
+                "exclusive store destroy must reject device-only authority");
+        expect_status(ggml_moe_expert_store_begin_download(store, bundle, &ticket),
+                GGML_MOE_EXPERT_STORE_OK, "restore host after rejected destroy");
+        complete(store, ticket, "complete host restoration before destroy");
+        destroy_store(store);
+    }
 }
 
 static void test_fixed_slots_and_lru() {
@@ -310,14 +472,19 @@ static void test_fixed_slots_and_lru() {
     expect(state.logical_bytes == 180 && state.host_valid_bytes == 180 &&
            state.device_valid_bytes == 120 && state.duplicate_bytes == 120,
             "shadow LRU replacement must preserve all authoritative host bundles");
+    expect(state.device_releases_started == 1 &&
+           state.device_releases_completed == 1,
+            "actual LRU replacement must increment device-release counters");
 
-    ggml_moe_expert_store_destroy(store);
+    destroy_store(store);
 }
 
 int main() {
     test_registration_and_accounting();
     test_shadow_safety_failure_and_generation();
     test_exclusive_metadata_transitions();
+    test_transition_aba_and_atomic_release_gate();
+    test_destroy_preflight();
     test_fixed_slots_and_lru();
 
     if (failures != 0) {

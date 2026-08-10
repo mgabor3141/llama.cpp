@@ -32,12 +32,15 @@ struct key_equal {
 struct bundle_state {
     ggml_moe_expert_location location = GGML_MOE_EXPERT_LOCATION_HOST;
     uint64_t generation = 1;
+    uint64_t active_transition = 0;
     uint64_t last_use = 0;
     size_t bytes = 0;
     int32_t slot = -1;
     uint32_t part_count = 0;
+    uint32_t roles = 0;
     uint32_t host_pins = 0;
     uint32_t device_pins = 0;
+    bool exclusive_eligible = false;
 };
 
 struct slot_state {
@@ -99,6 +102,8 @@ struct ggml_moe_expert_store {
     size_t logical_bytes = 0;
     uint64_t clock = 0;
     uint64_t next_pin = 0;
+    uint64_t next_transition = 0;
+    struct ggml_moe_expert_store_snapshot totals = {};
 };
 
 static uint64_t expert_store_touch(ggml_moe_expert_store & store, bundle_state & bundle) {
@@ -110,6 +115,26 @@ static uint64_t expert_store_touch(ggml_moe_expert_store & store, bundle_state &
     }
     bundle.last_use = ++store.clock;
     return bundle.last_use;
+}
+
+static void expert_store_count_transition(
+        struct ggml_moe_expert_store_snapshot & totals,
+        ggml_moe_expert_transition transition,
+        bool completed) {
+    switch (transition) {
+        case GGML_MOE_EXPERT_TRANSITION_UPLOAD:
+            completed ? totals.uploads_completed++ : totals.uploads_rolled_back++;
+            break;
+        case GGML_MOE_EXPERT_TRANSITION_RELEASE_HOST:
+            completed ? totals.host_releases_completed++ : totals.host_releases_rolled_back++;
+            break;
+        case GGML_MOE_EXPERT_TRANSITION_DOWNLOAD:
+            completed ? totals.downloads_completed++ : totals.downloads_rolled_back++;
+            break;
+        case GGML_MOE_EXPERT_TRANSITION_RELEASE_DEVICE:
+            completed ? totals.device_releases_completed++ : totals.device_releases_rolled_back++;
+            break;
+    }
 }
 
 static ggml_moe_expert_store_status expert_store_begin(
@@ -129,10 +154,20 @@ static ggml_moe_expert_store_status expert_store_begin(
     if (bundle.host_pins != 0 || bundle.device_pins != 0) {
         return GGML_MOE_EXPERT_STORE_BUSY;
     }
+    if (store.next_transition == std::numeric_limits<uint64_t>::max()) {
+        return GGML_MOE_EXPERT_STORE_CAPACITY;
+    }
     bundle.location = next;
     bundle.generation++;
-    *ticket = {key, bundle.generation, bundle.slot, transition};
-    (void)store;
+    bundle.active_transition = ++store.next_transition;
+    *ticket = {key, bundle.generation, bundle.active_transition,
+               bundle.slot, transition};
+    switch (transition) {
+        case GGML_MOE_EXPERT_TRANSITION_UPLOAD:         store.totals.uploads_started++; break;
+        case GGML_MOE_EXPERT_TRANSITION_RELEASE_HOST:   store.totals.host_releases_started++; break;
+        case GGML_MOE_EXPERT_TRANSITION_DOWNLOAD:       store.totals.downloads_started++; break;
+        case GGML_MOE_EXPERT_TRANSITION_RELEASE_DEVICE: store.totals.device_releases_started++; break;
+    }
     return GGML_MOE_EXPERT_STORE_OK;
 }
 
@@ -148,7 +183,9 @@ static ggml_moe_expert_store_status expert_store_validate_ticket(
         return GGML_MOE_EXPERT_STORE_NOT_FOUND;
     }
     bundle = &found->second;
-    if (bundle->generation != ticket->generation ||
+    if (ticket->serial == 0 ||
+        bundle->generation != ticket->generation ||
+        bundle->active_transition != ticket->serial ||
         bundle->slot != ticket->slot) {
         return GGML_MOE_EXPERT_STORE_STALE;
     }
@@ -189,8 +226,28 @@ ggml_moe_expert_store * ggml_moe_expert_store_create(
     return store;
 }
 
-void ggml_moe_expert_store_destroy(ggml_moe_expert_store * store) {
+ggml_moe_expert_store_status ggml_moe_expert_store_destroy(
+        ggml_moe_expert_store * store) {
+    if (!store) {
+        return GGML_MOE_EXPERT_STORE_OK;
+    }
+    if (store->config.allow_host_release) {
+        {
+            std::lock_guard<std::mutex> lock(store->mutex);
+            for (const auto & item : store->bundles) {
+                const bundle_state & bundle = item.second;
+                if (bundle.host_pins != 0 || bundle.device_pins != 0 ||
+                    transitional(bundle.location)) {
+                    return GGML_MOE_EXPERT_STORE_BUSY;
+                }
+                if (!host_valid(bundle.location)) {
+                    return GGML_MOE_EXPERT_STORE_UNSAFE;
+                }
+            }
+        }
+    }
     delete store;
+    return GGML_MOE_EXPERT_STORE_OK;
 }
 
 ggml_moe_expert_store_status ggml_moe_expert_store_register(
@@ -231,7 +288,15 @@ ggml_moe_expert_store_status ggml_moe_expert_store_register(
         }
         inserted.first->second.bytes = bytes;
         inserted.first->second.part_count = (uint32_t)part_count;
+        inserted.first->second.roles = roles;
+        const uint32_t exclusive_roles =
+            (UINT32_C(1) << GGML_MOE_EXPERT_PART_GATE) |
+            (UINT32_C(1) << GGML_MOE_EXPERT_PART_UP) |
+            (UINT32_C(1) << GGML_MOE_EXPERT_PART_DOWN);
+        inserted.first->second.exclusive_eligible =
+            part_count == 3 && roles == exclusive_roles;
         store->logical_bytes += bytes;
+        store->totals.registrations++;
     } catch (...) {
         return GGML_MOE_EXPERT_STORE_NO_MEMORY;
     }
@@ -257,6 +322,7 @@ ggml_moe_expert_store_status ggml_moe_expert_store_unregister(
     }
     store->logical_bytes -= bundle.bytes;
     store->bundles.erase(found);
+    store->totals.unregisters++;
     return GGML_MOE_EXPERT_STORE_OK;
 }
 
@@ -274,7 +340,8 @@ ggml_moe_expert_store_status ggml_moe_expert_store_query(
     }
     const bundle_state & bundle = found->second;
     *info = {bundle.location, bundle.generation, bundle.bytes, bundle.slot,
-             bundle.part_count, bundle.host_pins, bundle.device_pins};
+             bundle.part_count, bundle.host_pins, bundle.device_pins,
+             bundle.exclusive_eligible ? 1 : 0};
     return GGML_MOE_EXPERT_STORE_OK;
 }
 
@@ -342,12 +409,18 @@ ggml_moe_expert_store_status ggml_moe_expert_store_begin_upload(
     if (target.occupied) {
         return GGML_MOE_EXPERT_STORE_SLOT_OCCUPIED;
     }
+    if (store->next_transition == std::numeric_limits<uint64_t>::max()) {
+        return GGML_MOE_EXPERT_STORE_CAPACITY;
+    }
     target.occupied = true;
     target.key = key;
     bundle.slot = slot;
     bundle.location = GGML_MOE_EXPERT_LOCATION_UPLOADING;
     bundle.generation++;
-    *ticket = {key, bundle.generation, slot, GGML_MOE_EXPERT_TRANSITION_UPLOAD};
+    bundle.active_transition = ++store->next_transition;
+    store->totals.uploads_started++;
+    *ticket = {key, bundle.generation, bundle.active_transition,
+               slot, GGML_MOE_EXPERT_TRANSITION_UPLOAD};
     return GGML_MOE_EXPERT_STORE_OK;
 }
 
@@ -365,6 +438,9 @@ ggml_moe_expert_store_status ggml_moe_expert_store_begin_host_release(
     auto found = store->bundles.find(key);
     if (found == store->bundles.end()) {
         return GGML_MOE_EXPERT_STORE_NOT_FOUND;
+    }
+    if (!found->second.exclusive_eligible) {
+        return GGML_MOE_EXPERT_STORE_UNSAFE;
     }
     return expert_store_begin(*store, key, found->second,
             GGML_MOE_EXPERT_LOCATION_SHADOW,
@@ -453,6 +529,8 @@ ggml_moe_expert_store_status ggml_moe_expert_store_complete(
         default:
             return GGML_MOE_EXPERT_STORE_INVALID_ARGUMENT;
     }
+    expert_store_count_transition(store->totals, ticket->transition, true);
+    bundle->active_transition = 0;
     bundle->generation++;
     return GGML_MOE_EXPERT_STORE_OK;
 }
@@ -502,6 +580,8 @@ ggml_moe_expert_store_status ggml_moe_expert_store_fail(
         default:
             return GGML_MOE_EXPERT_STORE_INVALID_ARGUMENT;
     }
+    expert_store_count_transition(store->totals, ticket->transition, false);
+    bundle->active_transition = 0;
     bundle->generation++;
     return GGML_MOE_EXPERT_STORE_OK;
 }
@@ -594,7 +674,7 @@ ggml_moe_expert_store_status ggml_moe_expert_store_snapshot(
         return GGML_MOE_EXPERT_STORE_INVALID_ARGUMENT;
     }
     std::lock_guard<std::mutex> lock(store->mutex);
-    struct ggml_moe_expert_store_snapshot result = {};
+    struct ggml_moe_expert_store_snapshot result = store->totals;
     result.bundle_count = store->bundles.size();
     result.logical_bytes = store->logical_bytes;
     result.slot_capacity_bytes = store->config.slot_count * store->config.slot_capacity;

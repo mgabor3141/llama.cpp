@@ -35,6 +35,7 @@ struct log_capture {
     std::string text;
     bool expert_store_shadow_seen = false;
     bool expert_store_shadow_failed = false;
+    std::string expert_store_shadow_stats;
 
     void clear() {
         std::lock_guard<std::mutex> lock(mutex);
@@ -49,6 +50,11 @@ struct log_capture {
     bool expert_store_shadow_ok() {
         std::lock_guard<std::mutex> lock(mutex);
         return expert_store_shadow_seen && !expert_store_shadow_failed;
+    }
+
+    std::string get_expert_store_shadow_stats() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return expert_store_shadow_stats;
     }
 
     bool wait_for(
@@ -73,6 +79,9 @@ static void log_callback(enum ggml_log_level level, const char * text, void * us
         capture.expert_store_shadow_failed |=
             strstr(text, "expert-store shadow validation disabled") != nullptr ||
             strstr(text, "expert-store shadow validation unavailable") != nullptr;
+        if (strstr(text, "expert-store-shadow pool=") != nullptr) {
+            capture.expert_store_shadow_stats += text;
+        }
     }
     capture.cv.notify_all();
 }
@@ -3163,8 +3172,20 @@ int main() {
     ggml_backend_free(cpu);
     if (const char * shadow = getenv("GGML_CUDA_MOE_EXPERT_STORE_SHADOW")) {
         if (strcmp(shadow, "1") == 0) {
-            const bool shadow_ok = capture.expert_store_shadow_ok();
+            const std::string stats = capture.get_expert_store_shadow_stats();
+            const bool shadow_ok = capture.expert_store_shadow_ok() &&
+                has_positive_field(stats, "registrations=") &&
+                has_positive_field(stats, "unregisters=") &&
+                has_positive_field(stats, "upload-begin=") &&
+                has_positive_field(stats, "upload-complete=") &&
+                has_positive_field(stats, "upload-rollback=") &&
+                has_positive_field(stats, "release-begin=") &&
+                has_positive_field(stats, "release-complete=");
             printf("cache-expert-store-shadow: %s\n", shadow_ok ? "OK" : "FAIL");
+            if (!shadow_ok) {
+                fprintf(stderr, "cache-expert-store-shadow stats:\n%s",
+                        stats.c_str());
+            }
             ok &= shadow_ok;
         }
     }
