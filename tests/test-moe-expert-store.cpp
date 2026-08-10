@@ -1,0 +1,329 @@
+#include "../ggml/src/ggml-moe-expert-store.h"
+
+#include <cstdio>
+#include <limits>
+
+static int failures = 0;
+
+static void expect(bool condition, const char * message) {
+    if (!condition) {
+        std::fprintf(stderr, "FAIL: %s\n", message);
+        failures++;
+    }
+}
+
+static void expect_status(
+        ggml_moe_expert_store_status actual,
+        ggml_moe_expert_store_status expected,
+        const char * message) {
+    if (actual != expected) {
+        std::fprintf(stderr, "FAIL: %s: got %s, expected %s\n", message,
+                ggml_moe_expert_store_status_name(actual),
+                ggml_moe_expert_store_status_name(expected));
+        failures++;
+    }
+}
+
+static ggml_moe_expert_key key(uint64_t owner, int64_t expert) {
+    return {owner, expert};
+}
+
+static bool same_key(ggml_moe_expert_key lhs, ggml_moe_expert_key rhs) {
+    return lhs.owner == rhs.owner && lhs.expert == rhs.expert;
+}
+
+static ggml_moe_expert_store * make_store(
+        size_t slots, size_t slot_capacity, bool exclusive_metadata = false) {
+    const ggml_moe_expert_store_config config = {
+        slots, slot_capacity, exclusive_metadata ? 1 : 0,
+    };
+    ggml_moe_expert_store * store = ggml_moe_expert_store_create(&config);
+    expect(store != nullptr, "store creation should succeed");
+    return store;
+}
+
+static void register_bundle(
+        ggml_moe_expert_store * store,
+        ggml_moe_expert_key bundle,
+        size_t gate, size_t up, size_t down) {
+    const ggml_moe_expert_part parts[] = {
+        {GGML_MOE_EXPERT_PART_GATE, gate},
+        {GGML_MOE_EXPERT_PART_UP, up},
+        {GGML_MOE_EXPERT_PART_DOWN, down},
+    };
+    expect_status(ggml_moe_expert_store_register(store, bundle, parts, 3),
+            GGML_MOE_EXPERT_STORE_OK, "atomic three-projection bundle registration");
+}
+
+static ggml_moe_expert_store_ticket upload(
+        ggml_moe_expert_store * store,
+        ggml_moe_expert_key bundle,
+        int32_t slot) {
+    ggml_moe_expert_store_ticket ticket = {};
+    expect_status(ggml_moe_expert_store_begin_upload(store, bundle, slot, &ticket),
+            GGML_MOE_EXPERT_STORE_OK, "begin upload");
+    return ticket;
+}
+
+static void complete(
+        ggml_moe_expert_store * store,
+        const ggml_moe_expert_store_ticket & ticket,
+        const char * message) {
+    expect_status(ggml_moe_expert_store_complete(store, &ticket),
+            GGML_MOE_EXPERT_STORE_OK, message);
+}
+
+static struct ggml_moe_expert_store_snapshot snapshot(ggml_moe_expert_store * store) {
+    struct ggml_moe_expert_store_snapshot result = {};
+    expect_status(ggml_moe_expert_store_snapshot(store, &result),
+            GGML_MOE_EXPERT_STORE_OK, "snapshot");
+    return result;
+}
+
+static void test_registration_and_accounting() {
+    const ggml_moe_expert_store_config zero_slots = {0, 1024, 0};
+    expect(ggml_moe_expert_store_create(&zero_slots) == nullptr,
+            "zero-slot store must be rejected");
+    const ggml_moe_expert_store_config overflowing = {
+        std::numeric_limits<size_t>::max(), 2, 0,
+    };
+    expect(ggml_moe_expert_store_create(&overflowing) == nullptr,
+            "slot allocation accounting overflow must be rejected");
+
+    ggml_moe_expert_store * store = make_store(2, 120);
+    const ggml_moe_expert_key bundle = key(11, 7);
+    register_bundle(store, bundle, 40, 30, 50);
+
+    struct ggml_moe_expert_store_snapshot state = snapshot(store);
+    expect(state.bundle_count == 1, "registered bundle count");
+    expect(state.logical_bytes == 120, "bundle parts must account atomically");
+    expect(state.host_valid_bytes == 120 && state.device_valid_bytes == 0,
+            "new bundle must have exactly one valid host copy");
+    expect(state.duplicate_bytes == 0 && state.occupied_slots == 0,
+            "new bundle must not consume a device slot");
+    expect(state.slot_capacity_bytes == 240, "fixed slot capacity accounting");
+
+    const ggml_moe_expert_part too_large[] = {
+        {GGML_MOE_EXPERT_PART_GATE, 121},
+    };
+    expect_status(ggml_moe_expert_store_register(store, key(11, 8), too_large, 1),
+            GGML_MOE_EXPERT_STORE_CAPACITY, "oversized bundle rejection");
+    const ggml_moe_expert_part duplicate_roles[] = {
+        {GGML_MOE_EXPERT_PART_UP, 40},
+        {GGML_MOE_EXPERT_PART_UP, 40},
+    };
+    expect_status(ggml_moe_expert_store_register(store, key(11, 9), duplicate_roles, 2),
+            GGML_MOE_EXPERT_STORE_INVALID_ARGUMENT, "duplicate projection role rejection");
+    expect_status(ggml_moe_expert_store_register(store, bundle, too_large, 1),
+            GGML_MOE_EXPERT_STORE_CAPACITY,
+            "validation should fail before duplicate-key lookup");
+
+    expect_status(ggml_moe_expert_store_unregister(store, bundle),
+            GGML_MOE_EXPERT_STORE_OK, "host bundle unregister");
+    expect(snapshot(store).logical_bytes == 0, "unregister must remove logical bytes");
+    ggml_moe_expert_store_destroy(store);
+}
+
+static void test_shadow_safety_failure_and_generation() {
+    ggml_moe_expert_store * store = make_store(1, 96);
+    const ggml_moe_expert_key bundle = key(22, 3);
+    register_bundle(store, bundle, 32, 32, 32);
+
+    ggml_moe_expert_store_selection selected = {};
+    expect_status(ggml_moe_expert_store_select_slot(store, 96, &selected),
+            GGML_MOE_EXPERT_STORE_OK, "select free slot");
+    expect(selected.slot == 0 && !selected.occupied,
+            "only fixed slot should be selected as free");
+
+    ggml_moe_expert_store_ticket failed_upload = upload(store, bundle, selected.slot);
+    struct ggml_moe_expert_store_snapshot state = snapshot(store);
+    expect(state.transitional_bundles == 1 && state.host_valid_bytes == 96 &&
+           state.device_valid_bytes == 0 && state.occupied_slots == 1,
+            "upload must retain the proven host copy while reserving one slot");
+    expect_status(ggml_moe_expert_store_fail(store, &failed_upload),
+            GGML_MOE_EXPERT_STORE_OK, "failed upload rollback");
+    state = snapshot(store);
+    expect(state.host_valid_bytes == 96 && state.device_valid_bytes == 0 &&
+           state.occupied_slots == 0 && state.transitional_bundles == 0,
+            "failed upload must return to host and free its slot");
+    expect_status(ggml_moe_expert_store_complete(store, &failed_upload),
+            GGML_MOE_EXPERT_STORE_STALE, "completed failed ticket must be stale");
+
+    const ggml_moe_expert_store_ticket successful_upload = upload(store, bundle, 0);
+    complete(store, successful_upload, "complete upload into shadow");
+    state = snapshot(store);
+    expect(state.logical_bytes == 96 && state.host_valid_bytes == 96 &&
+           state.device_valid_bytes == 96 && state.duplicate_bytes == 96,
+            "shadow mode must expose duplicate bytes explicitly");
+
+    ggml_moe_expert_store_ticket release_host = {};
+    expect_status(ggml_moe_expert_store_begin_host_release(store, bundle, &release_host),
+            GGML_MOE_EXPERT_STORE_UNSAFE,
+            "shadow-only store must reject host release before touching state");
+    ggml_moe_expert_store_info info = {};
+    expect_status(ggml_moe_expert_store_query(store, bundle, &info),
+            GGML_MOE_EXPERT_STORE_OK, "query shadow bundle");
+    expect(info.location == GGML_MOE_EXPERT_LOCATION_SHADOW,
+            "unsafe host release must leave shadow state unchanged");
+
+    struct ggml_moe_expert_store_pin pin = {};
+    expect_status(ggml_moe_expert_store_pin(
+            store, bundle, GGML_MOE_EXPERT_TIER_DEVICE, &pin),
+            GGML_MOE_EXPERT_STORE_OK, "pin device shadow");
+    ggml_moe_expert_store_ticket release_device = {};
+    expect_status(ggml_moe_expert_store_begin_device_release(
+            store, bundle, &release_device),
+            GGML_MOE_EXPERT_STORE_BUSY, "pinned device shadow cannot be evicted");
+    expect_status(ggml_moe_expert_store_unpin(store, &pin),
+            GGML_MOE_EXPERT_STORE_OK, "unpin device shadow");
+    expect_status(ggml_moe_expert_store_unpin(store, &pin),
+            GGML_MOE_EXPERT_STORE_STALE, "double unpin must be rejected");
+
+    expect_status(ggml_moe_expert_store_begin_device_release(
+            store, bundle, &release_device),
+            GGML_MOE_EXPERT_STORE_OK, "begin shadow eviction");
+    complete(store, release_device, "complete shadow eviction");
+    state = snapshot(store);
+    expect(state.host_valid_bytes == state.logical_bytes &&
+           state.device_valid_bytes == 0 && state.duplicate_bytes == 0 &&
+           state.occupied_slots == 0,
+            "shadow eviction must restore one-copy host accounting");
+
+    ggml_moe_expert_store_destroy(store);
+}
+
+static void test_exclusive_metadata_transitions() {
+    ggml_moe_expert_store * store = make_store(1, 90, true);
+    const ggml_moe_expert_key bundle = key(33, 1);
+    register_bundle(store, bundle, 30, 30, 30);
+
+    ggml_moe_expert_store_ticket ticket = upload(store, bundle, 0);
+    complete(store, ticket, "exclusive upload copy completion");
+
+    ggml_moe_expert_store_ticket release_host = {};
+    expect_status(ggml_moe_expert_store_begin_host_release(store, bundle, &release_host),
+            GGML_MOE_EXPERT_STORE_OK, "begin acknowledged host release");
+    expect(snapshot(store).duplicate_bytes == 90,
+            "release preparation must retain both valid copies");
+    expect_status(ggml_moe_expert_store_fail(store, &release_host),
+            GGML_MOE_EXPERT_STORE_OK, "failed host release rollback");
+    expect(snapshot(store).duplicate_bytes == 90,
+            "failed host release must return to shadow");
+
+    expect_status(ggml_moe_expert_store_begin_host_release(store, bundle, &release_host),
+            GGML_MOE_EXPERT_STORE_OK, "retry acknowledged host release");
+    complete(store, release_host, "commit acknowledged host release");
+    struct ggml_moe_expert_store_snapshot state = snapshot(store);
+    expect(state.logical_bytes == 90 && state.host_valid_bytes == 0 &&
+           state.device_valid_bytes == 90 && state.duplicate_bytes == 0 &&
+           state.occupied_slots == 1,
+            "device state must have exactly one valid accounted copy");
+
+    struct ggml_moe_expert_store_pin pin = {};
+    expect_status(ggml_moe_expert_store_pin(
+            store, bundle, GGML_MOE_EXPERT_TIER_DEVICE, &pin),
+            GGML_MOE_EXPERT_STORE_OK, "pin exclusive device bundle");
+    ggml_moe_expert_store_ticket download = {};
+    expect_status(ggml_moe_expert_store_begin_download(store, bundle, &download),
+            GGML_MOE_EXPERT_STORE_BUSY, "pin must block exclusive download transition");
+    expect_status(ggml_moe_expert_store_unpin(store, &pin),
+            GGML_MOE_EXPERT_STORE_OK, "unpin exclusive device bundle");
+
+    expect_status(ggml_moe_expert_store_begin_download(store, bundle, &download),
+            GGML_MOE_EXPERT_STORE_OK, "begin device-to-host download");
+    expect_status(ggml_moe_expert_store_fail(store, &download),
+            GGML_MOE_EXPERT_STORE_OK, "failed download rollback");
+    state = snapshot(store);
+    expect(state.host_valid_bytes == 0 && state.device_valid_bytes == 90,
+            "failed download must retain the proven device copy");
+    expect_status(ggml_moe_expert_store_complete(store, &download),
+            GGML_MOE_EXPERT_STORE_STALE, "failed download ticket must become stale");
+
+    expect_status(ggml_moe_expert_store_begin_download(store, bundle, &download),
+            GGML_MOE_EXPERT_STORE_OK, "retry device-to-host download");
+    complete(store, download, "complete device-to-host download");
+    expect(snapshot(store).duplicate_bytes == 90,
+            "completed download must enter explicit shadow state");
+
+    ggml_moe_expert_store_ticket release_device = {};
+    expect_status(ggml_moe_expert_store_begin_device_release(
+            store, bundle, &release_device),
+            GGML_MOE_EXPERT_STORE_OK, "begin device release");
+    expect_status(ggml_moe_expert_store_fail(store, &release_device),
+            GGML_MOE_EXPERT_STORE_OK, "failed device release rollback");
+    expect(snapshot(store).duplicate_bytes == 90,
+            "failed device release must retain shadow copies");
+    expect_status(ggml_moe_expert_store_begin_device_release(
+            store, bundle, &release_device),
+            GGML_MOE_EXPERT_STORE_OK, "retry device release");
+    complete(store, release_device, "commit device release");
+    state = snapshot(store);
+    expect(state.host_valid_bytes == 90 && state.device_valid_bytes == 0 &&
+           state.duplicate_bytes == 0 && state.occupied_slots == 0,
+            "host state must have exactly one valid accounted copy");
+
+    ggml_moe_expert_store_destroy(store);
+}
+
+static void test_fixed_slots_and_lru() {
+    ggml_moe_expert_store * store = make_store(2, 60);
+    const ggml_moe_expert_key first = key(44, 0);
+    const ggml_moe_expert_key second = key(44, 1);
+    const ggml_moe_expert_key third = key(44, 2);
+    register_bundle(store, first, 20, 20, 20);
+    register_bundle(store, second, 20, 20, 20);
+    register_bundle(store, third, 20, 20, 20);
+
+    ggml_moe_expert_store_ticket ticket = upload(store, first, 0);
+    complete(store, ticket, "fill first fixed slot");
+    ticket = upload(store, second, 1);
+    complete(store, ticket, "fill second fixed slot");
+
+    struct ggml_moe_expert_store_pin touch = {};
+    expect_status(ggml_moe_expert_store_pin(
+            store, first, GGML_MOE_EXPERT_TIER_DEVICE, &touch),
+            GGML_MOE_EXPERT_STORE_OK, "touch first bundle through pin");
+    expect_status(ggml_moe_expert_store_unpin(store, &touch),
+            GGML_MOE_EXPERT_STORE_OK, "release LRU touch pin");
+
+    ggml_moe_expert_store_selection selected = {};
+    expect_status(ggml_moe_expert_store_select_slot(store, 60, &selected),
+            GGML_MOE_EXPERT_STORE_OK, "select LRU victim from full fixed slots");
+    expect(selected.occupied && same_key(selected.victim, second) && selected.slot == 1,
+            "untouched second bundle should be the LRU victim");
+    expect_status(ggml_moe_expert_store_begin_upload(store, third, selected.slot, &ticket),
+            GGML_MOE_EXPERT_STORE_SLOT_OCCUPIED,
+            "selection must not implicitly overwrite an atomic bundle");
+
+    ggml_moe_expert_store_ticket release = {};
+    expect_status(ggml_moe_expert_store_begin_device_release(
+            store, selected.victim, &release),
+            GGML_MOE_EXPERT_STORE_OK, "prepare selected shadow victim release");
+    complete(store, release, "release selected shadow victim");
+    ticket = upload(store, third, selected.slot);
+    complete(store, ticket, "fill released fixed slot with third bundle");
+
+    const struct ggml_moe_expert_store_snapshot state = snapshot(store);
+    expect(state.bundle_count == 3 && state.occupied_slots == 2 &&
+           state.slot_payload_bytes == 120 && state.slot_capacity_bytes == 120,
+            "fixed slots must account whole bundles without partial projections");
+    expect(state.logical_bytes == 180 && state.host_valid_bytes == 180 &&
+           state.device_valid_bytes == 120 && state.duplicate_bytes == 120,
+            "shadow LRU replacement must preserve all authoritative host bundles");
+
+    ggml_moe_expert_store_destroy(store);
+}
+
+int main() {
+    test_registration_and_accounting();
+    test_shadow_safety_failure_and_generation();
+    test_exclusive_metadata_transitions();
+    test_fixed_slots_and_lru();
+
+    if (failures != 0) {
+        std::fprintf(stderr, "%d expert-store tests failed\n", failures);
+        return 1;
+    }
+    std::printf("MoE expert-store tests passed\n");
+    return 0;
+}
