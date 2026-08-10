@@ -1707,11 +1707,32 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         size_t accepted = 0;
         size_t rejected = 0;
+        auto is_pageable_cpu_tensor = [](ggml_tensor * tensor) {
+            if (!tensor) {
+                return false;
+            }
+            ggml_backend_buffer_t buffer = tensor->view_src
+                ? tensor->view_src->buffer : tensor->buffer;
+            return buffer && ggml_backend_buffer_get_type(buffer) ==
+                ggml_backend_cpu_buffer_type();
+        };
         for (int32_t layer_index = 0;
              layer_index < (int32_t)layers.size(); layer_index++) {
             llama_layer & layer = layers[(size_t)layer_index];
             if (!layer.ffn_gate_exps && !layer.ffn_up_exps &&
                 !layer.ffn_down_exps) {
+                continue;
+            }
+            // DeepSeek V4 may deliberately keep only --n-cpu-moe routed
+            // layers under exclusive management. GPU-resident routed layers
+            // stay entirely outside the inventory/provider; shared experts
+            // and every non-routed tensor are absent by construction.
+            if (arch == LLM_ARCH_DEEPSEEK4 &&
+                (!is_pageable_cpu_tensor(layer.ffn_gate_exps) ||
+                 !is_pageable_cpu_tensor(layer.ffn_up_exps) ||
+                 !is_pageable_cpu_tensor(layer.ffn_down_exps))) {
+                LLAMA_LOG_DEBUG("%s: routed expert bundle layer %d remains statically unmanaged\n",
+                        __func__, layer_index);
                 continue;
             }
             static_expected_groups++;

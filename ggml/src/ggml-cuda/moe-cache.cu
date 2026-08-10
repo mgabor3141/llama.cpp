@@ -362,6 +362,7 @@ struct moe_cache_device {
     uint64_t dynamic_promotions = 0;
     uint64_t dynamic_exchanges = 0;
     uint64_t dynamic_failures = 0;
+    size_t dynamic_capacity_bytes = 0;
     bool worker_started = false;
     bool inflight = false;
     const void * inflight_source = nullptr;
@@ -421,6 +422,7 @@ struct moe_cache_session {
     std::vector<std::unique_ptr<moe_cache_device>> devices;
     std::unordered_map<int, int> layer_devices;
     std::unordered_map<const void *, int> tensor_devices;
+    bool dynamic_assignments_frozen = false;
 
     std::mutex mu;
     std::mutex fill_mu;
@@ -434,6 +436,8 @@ struct moe_cache_session {
     std::atomic<bool> row_bypass_announced{false};
     std::atomic<bool> test_source_hold_done{false};
     std::atomic<bool> static_capacity_failed{false};
+    std::atomic<int> dynamic_workers_exchanging{0};
+    std::atomic<int> dynamic_workers_peak{0};
     int active_scopes = 0;
     int active_nodes = 0;
     struct active_source {
@@ -589,12 +593,31 @@ static int moe_cache_static_model_validate(
 #else
     const char * no_pinned = getenv("GGML_CUDA_NO_PINNED");
     if (!model || !model->model || !model->parts || model->part_count == 0 ||
-        model->inventory_arch != GGML_MOE_EXPERT_INVENTORY_ARCH_OLMOE ||
         model->load_mode != 0 || !no_pinned || strcmp(no_pinned, "1") != 0 ||
-        model->expected_groups != 16 || model->registered_groups != 16 ||
-        model->expert_bundles != 1024 || model->rejected_groups != 0 ||
-        model->part_count != 48) {
-        MOE_CACHE_LOG("[moe-cache] static-exclusive rejected: require OLMoE inventory expected=16 registered=16 bundles=1024 parts=48 rejected=0, load-mode none, and GGML_CUDA_NO_PINNED=1\n");
+        model->expected_groups == 0 ||
+        model->expected_groups != model->registered_groups ||
+        model->rejected_groups != 0 ||
+        model->registered_groups > SIZE_MAX / 3 ||
+        model->part_count != model->registered_groups * 3) {
+        MOE_CACHE_LOG("[moe-cache] exclusive model rejected: require a complete managed host inventory, load-mode none, and GGML_CUDA_NO_PINNED=1\n");
+        return 0;
+    }
+    const bool olmoe_model =
+        model->inventory_arch == GGML_MOE_EXPERT_INVENTORY_ARCH_OLMOE;
+    const bool deepseek4_model =
+        model->inventory_arch == GGML_MOE_EXPERT_INVENTORY_ARCH_DEEPSEEK4;
+    const bool olmoe_census = olmoe_model &&
+        model->expected_groups == 16 && model->expert_bundles == 1024 &&
+        model->part_count == 48;
+    const bool deepseek4_census = deepseek4_model && dynamic_requested &&
+        model->expected_groups <= 43 &&
+        model->expected_groups <= SIZE_MAX / 256 &&
+        model->expert_bundles == model->expected_groups * 256;
+    if ((static_requested && !olmoe_census) ||
+        (dynamic_requested && !olmoe_census && !deepseek4_census)) {
+        MOE_CACHE_LOG("[moe-cache] exclusive model rejected: unsupported architecture/census arch=%d groups=%zu bundles=%zu parts=%zu\n",
+                model->inventory_arch, model->expected_groups,
+                model->expert_bundles, model->part_count);
         return 0;
     }
     uint64_t serial = 0;
@@ -602,25 +625,33 @@ static int moe_cache_static_model_validate(
     for (size_t index = 0; index < model->part_count; index++) {
         const ggml_moe_static_part_desc & part = model->parts[index];
         const int role = (int)(index % 3);
-        const bool type_ok = role < 2
+        const bool olmoe_type = role < 2
             ? part.type == GGML_TYPE_Q4_K
             : part.type == GGML_TYPE_Q4_K || part.type == GGML_TYPE_Q6_K;
-        const int expected_type = role < 2 ? GGML_TYPE_Q4_K : part.type;
+        const bool type_ok = olmoe_model ? olmoe_type
+            : deepseek4_model && part.type == GGML_TYPE_MXFP4;
         const bool mapping_ok =
             moe_cache_static_range_is_pageable(part.data, part.bytes);
         if (!part.pageable_cpu_buffer || !type_ok || !mapping_ok) {
-            MOE_CACHE_LOG("[moe-cache] static-exclusive rejected: part %zu buffer=%d type=%s expected=%s mapping=%d data=%p bytes=%zu\n",
+            MOE_CACHE_LOG("[moe-cache] exclusive model rejected: part=%zu buffer=%d type=%s mapping=%d data=%p bytes=%zu\n",
                     index, part.pageable_cpu_buffer,
-                    ggml_type_name((ggml_type)part.type),
-                    ggml_type_name((ggml_type)expected_type), mapping_ok,
+                    ggml_type_name((ggml_type)part.type), mapping_ok,
                     part.data, part.bytes);
             return 0;
         }
         struct ggml_moe_expert_inventory_lookup inventory = {};
         if (ggml_moe_expert_inventory_lookup(part.data, 0, &inventory) !=
                 GGML_MOE_EXPERT_STORE_OK ||
-            inventory.arch != GGML_MOE_EXPERT_INVENTORY_ARCH_OLMOE ||
+            inventory.arch != model->inventory_arch ||
+            inventory.type != part.type ||
+            (deepseek4_model &&
+             (inventory.n_expert != 256 ||
+              inventory.expert_size != 4456448 ||
+              inventory.part_types[0] != GGML_TYPE_MXFP4 ||
+              inventory.part_types[1] != GGML_TYPE_MXFP4 ||
+              inventory.part_types[2] != GGML_TYPE_MXFP4)) ||
             (serial != 0 && serial != inventory.model_serial)) {
+            MOE_CACHE_LOG("[moe-cache] exclusive model rejected: inventory mismatch part=%zu\n", index);
             return 0;
         }
         serial = inventory.model_serial;
@@ -629,8 +660,9 @@ static int moe_cache_static_model_validate(
         }
         static_pool_bytes += part.bytes;
     }
-    // V1 reserves 256 MiB of the required 4096 MiB fixed budget for bounded
-    // coordinator scratch and accepts only models whose complete pools fit.
+    // Static V1 reserves 256 MiB of the required 4096 MiB fixed budget for
+    // bounded coordinator scratch. Dynamic-exclusive never requires complete
+    // routed-layer residency.
     if (serial == 0 ||
         (static_requested && static_pool_bytes > (3840ull << 20))) {
         MOE_CACHE_LOG("[moe-cache] static-exclusive rejected: complete pools exceed the V1 3840 MiB limit\n");
@@ -683,8 +715,12 @@ static int moe_cache_static_model_validate(
     // subscribed across a context-before-model lifetime so serial-owned specs
     // cannot outlive inventory unregister.
     moe_cache_update_inventory_callback();
-    MOE_CACHE_LOG("[moe-cache] static-exclusive model validated: model=%llu parts=%zu page=%ld\n",
-            (unsigned long long)serial, model->part_count, sysconf(_SC_PAGESIZE));
+    MOE_CACHE_LOG("[moe-cache] %s-exclusive model validated: model=%llu arch=%s managed-layers=%zu bundles=%zu parts=%zu page=%ld\n",
+            static_requested ? "static" : "dynamic",
+            (unsigned long long)serial,
+            olmoe_model ? "olmoe" : "deepseek4",
+            model->registered_groups, model->expert_bundles,
+            model->part_count, sysconf(_SC_PAGESIZE));
     return 1;
 #endif
 }
@@ -1288,12 +1324,22 @@ static bool moe_cache_static_try_release(
         bundle.parts[0].pool->slots[bundle.parts[0].slot].key.expert;
     if (ggml_moe_expert_inventory_lookup(
             bundle.parts[0].pool->slots[bundle.parts[0].slot].key.tensor,
-            inventory_expert, &inventory) != GGML_MOE_EXPERT_STORE_OK ||
-        inventory.arch != GGML_MOE_EXPERT_INVENTORY_ARCH_OLMOE ||
-        inventory.part_types[0] != GGML_TYPE_Q4_K ||
-        inventory.part_types[1] != GGML_TYPE_Q4_K ||
-        (inventory.part_types[2] != GGML_TYPE_Q4_K &&
-         inventory.part_types[2] != GGML_TYPE_Q6_K)) {
+            inventory_expert, &inventory) != GGML_MOE_EXPERT_STORE_OK) {
+        shadow.static_failed = true;
+        return false;
+    }
+    const bool olmoe_types =
+        inventory.arch == GGML_MOE_EXPERT_INVENTORY_ARCH_OLMOE &&
+        inventory.part_types[0] == GGML_TYPE_Q4_K &&
+        inventory.part_types[1] == GGML_TYPE_Q4_K &&
+        (inventory.part_types[2] == GGML_TYPE_Q4_K ||
+         inventory.part_types[2] == GGML_TYPE_Q6_K);
+    const bool deepseek4_types = shadow.dynamic_exclusive &&
+        inventory.arch == GGML_MOE_EXPERT_INVENTORY_ARCH_DEEPSEEK4 &&
+        inventory.part_types[0] == GGML_TYPE_MXFP4 &&
+        inventory.part_types[1] == GGML_TYPE_MXFP4 &&
+        inventory.part_types[2] == GGML_TYPE_MXFP4;
+    if (!olmoe_types && !deepseek4_types) {
         shadow.static_failed = true;
         return false;
     }
@@ -2172,13 +2218,23 @@ static void moe_cache_dynamic_worker(
             device->dynamic_exchange_inflight = true;
         }
 
+        // The dispatch lock is the per-device authority boundary. It excludes
+        // planners on this device without serializing independent workers on
+        // other CUDA devices during D2H/checksum/H2D.
+        std::unique_lock<std::mutex> device_dispatch(device->dispatch_mu);
+        const int active_workers =
+            session->dynamic_workers_exchanging.fetch_add(1) + 1;
+        int observed_peak = session->dynamic_workers_peak.load();
+        while (observed_peak < active_workers &&
+               !session->dynamic_workers_peak.compare_exchange_weak(
+                   observed_peak, active_workers)) {
+        }
+
         bool ok = true;
         bool victim_restored = victim_key.owner == 0;
         if (!victim_restored) {
-            // Restore mutates bundle authority and tracker metadata. Keep the
-            // same lock used by planning for the entire transition, including
-            // D2H/checksum, so no planner can observe an unordered midpoint.
-            std::unique_lock<std::mutex> lock(session->mu);
+            // Per-device dispatch exclusion makes tracker/authority mutation
+            // private while allowing other devices to restore concurrently.
             auto found = device->shadow->bundles.find(victim_key);
             const bool inject = moe_cache_fail(*session, "dynamic-d2h");
             if (found != device->shadow->bundles.end()) {
@@ -2210,6 +2266,7 @@ static void moe_cache_dynamic_worker(
                 device->dynamic_exchange_inflight = false;
                 moe_cache_dynamic_fail_locked(
                         *session, *device, "d2h");
+                session->dynamic_workers_exchanging.fetch_sub(1);
                 session->idle_cv.notify_all();
                 continue;
             }
@@ -2271,15 +2328,17 @@ static void moe_cache_dynamic_worker(
             transfer = cudaStreamSynchronize(device->transfer_stream);
         }
         ok &= transfer == cudaSuccess;
+        session->dynamic_workers_exchanging.fetch_sub(1);
 
         {
             std::unique_lock<std::mutex> lock(session->mu);
             moe_cache_dynamic_slot & logical =
                 device->dynamic_slots[logical_index];
-            session->idle_cv.wait(lock, [&] {
-                return !moe_cache_dynamic_spec_active_locked(
-                    *session, candidate);
-            });
+            // Any begin that published a source reference after this worker
+            // acquired dispatch is itself blocked on this device's dispatch
+            // lock and has not planned a RAM row. Atomic commit may therefore
+            // release the candidate before that begin continues; its planner
+            // will observe the newly device-authoritative bundle.
             if (moe_cache_fail(*session, "dynamic-commit") ||
                 (victim_key.owner != 0 &&
                  moe_cache_fail(*session, "dynamic-exchange-commit"))) {
@@ -2530,7 +2589,7 @@ static bool moe_cache_dynamic_build_topology_locked(
     if (!session.config.dynamic_exclusive || device.dynamic_topology_ready) {
         return true;
     }
-    std::vector<moe_cache_dynamic_bundle_spec> specs;
+    std::vector<moe_cache_dynamic_bundle_spec> all_specs;
     {
         std::lock_guard<std::mutex> lock(g_static_models_mu);
         auto found = g_dynamic_models.find(device.dynamic_model_serial);
@@ -2538,67 +2597,117 @@ static bool moe_cache_dynamic_build_topology_locked(
             return false;
         }
         try {
-            specs = found->second;
+            all_specs = found->second;
         } catch (...) {
             return false;
         }
     }
-    int q4_pool = -1;
-    int q6_pool = -1;
-    for (int index = 0; index < (int)device.pools.size(); index++) {
-        if (device.pools[index]->wtype == GGML_TYPE_Q4_K) {
-            q4_pool = index;
-        } else if (device.pools[index]->wtype == GGML_TYPE_Q6_K) {
-            q6_pool = index;
+
+    // A model bundle belongs to the one device selected for its routed layer.
+    // Passive specs are not copied into another device's authority domain.
+    std::vector<moe_cache_dynamic_bundle_spec> specs;
+    try {
+        for (const auto & spec : all_specs) {
+            const int layer = (int)((uint64_t)spec.key.expert >> 32);
+            auto route = session.layer_devices.find(layer);
+            if (route != session.layer_devices.end() &&
+                route->second == device.physical) {
+                specs.push_back(spec);
+            }
         }
-    }
-    if (q4_pool < 0) {
-        return true; // Census/allocation is still in progress.
-    }
-    size_t count_q4 = 0;
-    size_t count_q6 = 0;
-    for (const auto & spec : specs) {
-        count_q4 += spec.type[2] == GGML_TYPE_Q4_K;
-        count_q6 += spec.type[2] == GGML_TYPE_Q6_K;
-    }
-    if (count_q6 > 0 && q6_pool < 0) {
-        return true;
-    }
-    const size_t n_q4 = device.pools[q4_pool]->free_slots.size();
-    const size_t n_q6 = q6_pool >= 0
-        ? device.pools[q6_pool]->free_slots.size() : 0;
-    size_t best_q4 = 0;
-    size_t best_q6 = 0;
-    long double best_balance = -1.0;
-    const size_t max_q6 = std::min({count_q6, n_q6, n_q4 / 2});
-    for (size_t c6 = 0; c6 <= max_q6; c6++) {
-        const size_t c4 = std::min(count_q4, (n_q4 - 2 * c6) / 3);
-        if ((count_q4 > 0 && c4 == 0) ||
-            (count_q6 > 0 && c6 == 0)) {
-            continue;
-        }
-        const long double q4_fraction = count_q4 > 0
-            ? (long double)c4 / count_q4 : 1.0;
-        const long double q6_fraction = count_q6 > 0
-            ? (long double)c6 / count_q6 : 1.0;
-        const long double balance = std::min(q4_fraction, q6_fraction);
-        if (balance > best_balance ||
-            (balance == best_balance &&
-             c4 + c6 > best_q4 + best_q6)) {
-            best_balance = balance;
-            best_q4 = c4;
-            best_q6 = c6;
-        }
-    }
-    if (best_q4 + best_q6 == 0 ||
-        (count_q4 > 0 && best_q4 == 0) ||
-        (count_q6 > 0 && best_q6 == 0)) {
-        session.static_capacity_failed.store(true);
-        MOE_CACHE_LOG("[moe-cache] dynamic-exclusive capacity failure: no complete heterogeneous bundle slots\n");
+    } catch (...) {
         return false;
     }
+    if (specs.empty()) {
+        return true; // This selected CUDA device has not received a managed layer.
+    }
+
+    struct layout_state {
+        int pool[3] = {-1, -1, -1};
+        size_t model_bundles = 0;
+        size_t slots = 0;
+    };
+    std::vector<layout_state> layouts;
+    for (const auto & spec : specs) {
+        int pools[3] = {-1, -1, -1};
+        for (int role = 0; role < 3; role++) {
+            pools[role] = moe_cache_find_pool(
+                    device, spec.bytes[role], spec.type[role]);
+            if (pools[role] < 0) {
+                return true; // Shape census/allocation is still in progress.
+            }
+        }
+        auto found = std::find_if(layouts.begin(), layouts.end(), [&](const auto & item) {
+            return item.pool[0] == pools[0] && item.pool[1] == pools[1] &&
+                item.pool[2] == pools[2];
+        });
+        if (found == layouts.end()) {
+            layout_state item;
+            std::copy(pools, pools + 3, item.pool);
+            layouts.push_back(item);
+            found = std::prev(layouts.end());
+        }
+        found->model_bundles++;
+    }
+    std::vector<size_t> available(device.pools.size());
+    for (size_t index = 0; index < device.pools.size(); index++) {
+        available[index] = device.pools[index]->free_slots.size();
+    }
+    auto fits = [&](const layout_state & layout) {
+        std::vector<size_t> need(device.pools.size());
+        for (int role = 0; role < 3; role++) {
+            need[(size_t)layout.pool[role]]++;
+        }
+        for (size_t index = 0; index < need.size(); index++) {
+            if (need[index] > available[index]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    auto consume = [&](const layout_state & layout) {
+        for (int role = 0; role < 3; role++) {
+            available[(size_t)layout.pool[role]]--;
+        }
+    };
+
+    // Every layout must receive one complete atomic slot. Remaining capacity
+    // is assigned by the lowest represented model fraction, preserving the V1
+    // heterogeneous OLMoE balance while also supporting one-pool MXFP4.
+    for (auto & layout : layouts) {
+        if (!fits(layout)) {
+            session.static_capacity_failed.store(true);
+            MOE_CACHE_LOG("[moe-cache] CUDA%d dynamic-exclusive capacity failure: incomplete bundle layout\n",
+                    device.physical);
+            return false;
+        }
+        consume(layout);
+        layout.slots = 1;
+    }
+    for (;;) {
+        int best = -1;
+        long double best_fraction = 2.0;
+        for (int index = 0; index < (int)layouts.size(); index++) {
+            const auto & layout = layouts[(size_t)index];
+            if (layout.slots >= layout.model_bundles || !fits(layout)) {
+                continue;
+            }
+            const long double fraction =
+                (long double)layout.slots / layout.model_bundles;
+            if (best < 0 || fraction < best_fraction) {
+                best = index;
+                best_fraction = fraction;
+            }
+        }
+        if (best < 0) {
+            break;
+        }
+        consume(layouts[(size_t)best]);
+        layouts[(size_t)best].slots++;
+    }
+
     auto take = [&](int pool_index) {
-        auto & free = device.pools[pool_index]->free_slots;
+        auto & free = device.pools[(size_t)pool_index]->free_slots;
         const int result = free.back();
         free.pop_back();
         return result;
@@ -2608,26 +2717,33 @@ static bool moe_cache_dynamic_build_topology_locked(
         for (const auto & spec : specs) {
             device.dynamic_specs.emplace(spec.key, spec);
         }
-        device.dynamic_slots.reserve(best_q4 + best_q6);
-        auto append = [&](bool q6) {
-            moe_cache_dynamic_slot slot;
-            slot.pool[0] = q4_pool;
-            slot.pool[1] = q4_pool;
-            slot.pool[2] = q6 ? q6_pool : q4_pool;
-            slot.slot[0] = take(q4_pool);
-            slot.slot[1] = take(q4_pool);
-            slot.slot[2] = take(slot.pool[2]);
-            device.dynamic_slots.push_back(slot);
-        };
-        for (size_t index = 0; index < best_q6; index++) append(true);
-        for (size_t index = 0; index < best_q4; index++) append(false);
+        size_t total_slots = 0;
+        for (const auto & layout : layouts) total_slots += layout.slots;
+        device.dynamic_slots.reserve(total_slots);
+        for (const auto & layout : layouts) {
+            for (size_t index = 0; index < layout.slots; index++) {
+                moe_cache_dynamic_slot slot;
+                for (int role = 0; role < 3; role++) {
+                    slot.pool[role] = layout.pool[role];
+                    slot.slot[role] = take(layout.pool[role]);
+                    const size_t bytes = device.pools[(size_t)layout.pool[role]]->expert_size;
+                    if (bytes > SIZE_MAX - device.dynamic_capacity_bytes) {
+                        throw std::bad_alloc();
+                    }
+                    device.dynamic_capacity_bytes += bytes;
+                }
+                device.dynamic_slots.push_back(slot);
+            }
+        }
     } catch (...) {
         session.static_capacity_failed.store(true);
         return false;
     }
+    session.dynamic_assignments_frozen = true;
     device.dynamic_topology_ready = true;
-    MOE_CACHE_LOG("[moe-cache] CUDA%d dynamic-exclusive bundle-capacity=%zu q4-down=%zu q6-down=%zu queue=%d\n",
-            device.physical, device.dynamic_slots.size(), best_q4, best_q6,
+    MOE_CACHE_LOG("[moe-cache] CUDA%d dynamic-exclusive bundle-capacity=%zu capacity-bytes=%zu assigned-bundles=%zu layouts=%zu queue=%d\n",
+            device.physical, device.dynamic_slots.size(),
+            device.dynamic_capacity_bytes, specs.size(), layouts.size(),
             session.config.queue_max);
     return true;
 }
@@ -2713,10 +2829,11 @@ static bool moe_cache_allocate_pool(
             break;
         }
         (void)cudaGetLastError();
-        if (session.config.static_exclusive) {
+        if (session.config.static_exclusive || session.config.dynamic_exclusive) {
             session.static_capacity_failed.store(true);
-            MOE_CACHE_LOG("[moe-cache] static-exclusive capacity failure: CUDA%d complete %zu KiB expert slab allocation failed\n",
-                    device.physical, shape.expert_size >> 10);
+            MOE_CACHE_LOG("[moe-cache] %s-exclusive capacity failure: CUDA%d requested %zu-slot %zu KiB expert slab allocation failed\n",
+                    session.config.static_exclusive ? "static" : "dynamic",
+                    device.physical, slot_count, shape.expert_size >> 10);
             return false;
         }
         slot_count /= 2;
@@ -3087,8 +3204,9 @@ static void moe_cache_log_shadow_stats(const moe_cache_device & device) {
                 released += part.released_bytes;
             }
         }
-        MOE_CACHE_LOG("[moe-cache] CUDA%d dynamic-exclusive capacity=%zu resident=%zu queued=%zu promotions=%llu exchanges=%llu failures=%llu logical-bytes=%zu released-bytes=%zu residual-bytes=%zu\n",
+        MOE_CACHE_LOG("[moe-cache] CUDA%d dynamic-exclusive capacity=%zu capacity-bytes=%zu resident=%zu queued=%zu promotions=%llu exchanges=%llu failures=%llu logical-bytes=%zu released-bytes=%zu residual-bytes=%zu\n",
                 device.physical, device.dynamic_slots.size(),
+                device.dynamic_capacity_bytes,
                 device.dynamic_map.size(), device.dynamic_queue.size(),
                 (unsigned long long)device.dynamic_promotions,
                 (unsigned long long)device.dynamic_exchanges,
@@ -3236,10 +3354,15 @@ static void * moe_cache_session_create(
             MOE_CACHE_LOG("[moe-cache] exclusive modes are mutually exclusive\n");
             return nullptr;
         }
-        if ((session->config.static_exclusive || session->config.dynamic_exclusive) &&
+        if (session->config.static_exclusive &&
             (session->config.automatic || session->config.budget_mb == 0 ||
              session->devices.size() != 1)) {
             MOE_CACHE_LOG("[moe-cache] static-exclusive rejected: require one device and a fixed cache budget\n");
+            return nullptr;
+        }
+        if (session->config.dynamic_exclusive &&
+            (session->config.automatic || session->config.budget_mb == 0)) {
+            MOE_CACHE_LOG("[moe-cache] dynamic-exclusive rejected: require a fixed per-device cache budget\n");
             return nullptr;
         }
         if (!session->config.min_expert_explicit) {
@@ -3452,6 +3575,10 @@ static void moe_cache_session_destroy(void * opaque) {
     }
     moe_cache_update_inventory_callback();
 
+    if (session->config.dynamic_exclusive) {
+        MOE_CACHE_LOG("[moe-cache] dynamic-exclusive worker-peak=%d devices=%zu\n",
+                session->dynamic_workers_peak.load(), session->devices.size());
+    }
     for (auto & device_ptr : session->devices) {
         if (device_ptr->nodes > 0 || device_ptr->dispatch_failures > 0 ||
             device_ptr->collect_failures > 0) {
@@ -3658,6 +3785,7 @@ static void * moe_cache_begin(
     moe_cache_device * selected = nullptr;
     int pool_index = -1;
     moe_cache_pool * pool = nullptr;
+    bool source_registered = false;
     {
         std::unique_lock<std::mutex> lock(session->mu);
         if (session->stopping) {
@@ -3726,6 +3854,11 @@ static void * moe_cache_begin(
             return available >= minimum_pool ? available : 0;
         };
 
+        if (session->config.dynamic_exclusive &&
+            (!managed || !has_layer || managed_inventory.layer != layer)) {
+            session->static_capacity_failed.store(true);
+            return nullptr;
+        }
         bool tensor_override = !has_layer;
         auto find_routed_device = [&](int physical) -> moe_cache_device * {
             for (const auto & device_ptr : session->devices) {
@@ -3756,6 +3889,10 @@ static void * moe_cache_begin(
                     session->layer_devices.erase(layer);
                     selected = nullptr;
                 } else if (route_weight(*selected) == 0) {
+                    if (session->config.dynamic_exclusive) {
+                        session->static_capacity_failed.store(true);
+                        return nullptr;
+                    }
                     selected = nullptr;
                     tensor_override = true;
                 }
@@ -3797,6 +3934,11 @@ static void * moe_cache_begin(
                 }
             }
             if (selected) {
+                if (session->config.dynamic_exclusive &&
+                    session->dynamic_assignments_frozen) {
+                    session->static_capacity_failed.store(true);
+                    return nullptr;
+                }
                 try {
                     session->layer_devices.emplace(layer, selected->physical);
                 } catch (...) {
@@ -3830,6 +3972,11 @@ static void * moe_cache_begin(
             if (!selected) {
                 return nullptr;
             }
+            if (session->config.dynamic_exclusive &&
+                (tensor_override || session->dynamic_assignments_frozen)) {
+                session->static_capacity_failed.store(true);
+                return nullptr;
+            }
             try {
                 if (tensor_override) {
                     session->tensor_devices.emplace(host_base, selected->physical);
@@ -3858,7 +4005,11 @@ static void * moe_cache_begin(
                 selected->scratch_reserve.out, scratch_requirements.out);
 
         if (session->config.dynamic_exclusive) {
+            const auto authority_route = session->layer_devices.find(
+                    managed_inventory.layer);
             if (!managed || managed_inventory.model_serial == 0 ||
+                authority_route == session->layer_devices.end() ||
+                authority_route->second != selected->physical ||
                 (selected->dynamic_model_serial != 0 &&
                  selected->dynamic_model_serial != managed_inventory.model_serial)) {
                 session->static_capacity_failed.store(true);
@@ -3881,18 +4032,18 @@ static void * moe_cache_begin(
             return nullptr;
         }
         pool = selected->pools[pool_index].get();
-        moe_cache_session::active_source * source = nullptr;
-        try {
-            source = &session->active_sources[host_base];
-        } catch (...) {
-            if (session->config.dynamic_exclusive) {
-                session->static_capacity_failed.store(true);
+        if (!session->config.dynamic_exclusive) {
+            moe_cache_session::active_source * source = nullptr;
+            try {
+                source = &session->active_sources[host_base];
+            } catch (...) {
+                return nullptr;
             }
-            return nullptr;
+            source->bytes = std::max(source->bytes, tensor_size);
+            source->references++;
+            session->active_nodes++;
+            source_registered = true;
         }
-        source->bytes = std::max(source->bytes, tensor_size);
-        source->references++;
-        session->active_nodes++;
     }
 
     moe_cache_device & device = *selected;
@@ -3901,11 +4052,13 @@ static void * moe_cache_begin(
         dispatch_lock = moe_cache_acquire_dispatch(*session, device);
     } catch (...) {
         std::lock_guard<std::mutex> lock(session->mu);
-        auto source = session->active_sources.find(host_base);
-        if (source != session->active_sources.end() && --source->second.references == 0) {
-            session->active_sources.erase(source);
+        if (source_registered) {
+            auto source = session->active_sources.find(host_base);
+            if (source != session->active_sources.end() && --source->second.references == 0) {
+                session->active_sources.erase(source);
+            }
+            session->active_nodes--;
         }
-        session->active_nodes--;
         if (session->config.dynamic_exclusive) {
             session->static_capacity_failed.store(true);
         }
@@ -3914,16 +4067,37 @@ static void * moe_cache_begin(
     }
     if (!dispatch_lock.owns_lock() || device.dead.load()) {
         std::lock_guard<std::mutex> lock(session->mu);
-        auto source = session->active_sources.find(host_base);
-        if (source != session->active_sources.end() && --source->second.references == 0) {
-            session->active_sources.erase(source);
+        if (source_registered) {
+            auto source = session->active_sources.find(host_base);
+            if (source != session->active_sources.end() && --source->second.references == 0) {
+                session->active_sources.erase(source);
+            }
+            session->active_nodes--;
         }
-        session->active_nodes--;
         if (session->config.dynamic_exclusive) {
             session->static_capacity_failed.store(true);
         }
         session->idle_cv.notify_all();
         return nullptr;
+    }
+
+    if (session->config.dynamic_exclusive) {
+        std::lock_guard<std::mutex> lock(session->mu);
+        if (session->stopping || session->dormant ||
+            session->static_capacity_failed.load()) {
+            return nullptr;
+        }
+        moe_cache_session::active_source * source = nullptr;
+        try {
+            source = &session->active_sources[host_base];
+        } catch (...) {
+            session->static_capacity_failed.store(true);
+            return nullptr;
+        }
+        source->bytes = std::max(source->bytes, tensor_size);
+        source->references++;
+        session->active_nodes++;
+        source_registered = true;
     }
 
     std::unique_ptr<moe_cache_node> node(new (std::nothrow) moe_cache_node());
@@ -4338,6 +4512,11 @@ static ggml_moe_provider_status moe_cache_dynamic_plan(
             ggml_moe_expert_inventory_lookup(
                 node.host_base, ids[index], &inventory) !=
                 GGML_MOE_EXPERT_STORE_OK) {
+            return GGML_MOE_PROVIDER_ERROR;
+        }
+        const auto authority_route = session.layer_devices.find(inventory.layer);
+        if (authority_route == session.layer_devices.end() ||
+            authority_route->second != device.physical) {
             return GGML_MOE_PROVIDER_ERROR;
         }
         auto resident = device.dynamic_map.find(inventory.key);
@@ -5525,6 +5704,42 @@ static void moe_cache_cleanup_model_session(
         if (removed && device.shadow->store) {
             device.shadow->model_cleanups++;
         }
+        if (session.config.dynamic_exclusive &&
+            device.dynamic_model_serial == model_serial) {
+            // Invalidation restored every only-copy bundle first. Return each
+            // topology-reserved physical slot exactly once, then erase this
+            // device's private specs/tracker routing so a later model cannot
+            // inherit stale cross-device authority.
+            for (const moe_cache_dynamic_slot & logical : device.dynamic_slots) {
+                for (int role = 0; role < 3; role++) {
+                    if (logical.pool[role] < 0 || logical.slot[role] < 0) {
+                        continue;
+                    }
+                    moe_cache_pool & pool =
+                        *device.pools[(size_t)logical.pool[role]];
+                    if (pool.slots[(size_t)logical.slot[role]].state !=
+                            moe_cache_slot_state::free) {
+                        session.static_capacity_failed.store(true);
+                        continue;
+                    }
+                    pool.free_slots.push_back(logical.slot[role]);
+                }
+            }
+            device.dynamic_slots.clear();
+            device.dynamic_map.clear();
+            device.dynamic_specs.clear();
+            device.dynamic_queue.clear();
+            device.dynamic_queued.clear();
+            device.dynamic_queued_bytes = 0;
+            device.dynamic_capacity_bytes = 0;
+            device.dynamic_model_serial = 0;
+            device.dynamic_topology_ready = false;
+        }
+    }
+    if (session.config.dynamic_exclusive) {
+        session.layer_devices.clear();
+        session.tensor_devices.clear();
+        session.dynamic_assignments_frozen = false;
     }
 }
 
