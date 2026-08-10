@@ -35,6 +35,7 @@ struct log_capture {
     std::string text;
     bool expert_store_shadow_seen = false;
     bool expert_store_shadow_failed = false;
+    bool cache_eviction_seen = false;
     std::string expert_store_shadow_stats;
 
     void clear() {
@@ -49,7 +50,8 @@ struct log_capture {
 
     bool expert_store_shadow_ok() {
         std::lock_guard<std::mutex> lock(mutex);
-        return expert_store_shadow_seen && !expert_store_shadow_failed;
+        return expert_store_shadow_seen && !expert_store_shadow_failed &&
+            cache_eviction_seen;
     }
 
     std::string get_expert_store_shadow_stats() {
@@ -81,6 +83,13 @@ static void log_callback(enum ggml_log_level level, const char * text, void * us
             strstr(text, "expert-store shadow validation unavailable") != nullptr;
         if (strstr(text, "expert-store-shadow pool=") != nullptr) {
             capture.expert_store_shadow_stats += text;
+        }
+        if (const char * marker = strstr(text, "evictions=")) {
+            char * end = nullptr;
+            const long long evictions = strtoll(
+                    marker + strlen("evictions="), &end, 10);
+            capture.cache_eviction_seen |=
+                end != marker + strlen("evictions=") && evictions > 0;
         }
     }
     capture.cv.notify_all();
