@@ -505,6 +505,8 @@ static bool run_capability_queries(
 struct test_graph {
     ggml_context * ctx = nullptr;
     ggml_tensor * out = nullptr;
+    ggml_tensor * provider_out = nullptr;
+    ggml_tensor * managed_stage_out = nullptr;
     ggml_cgraph * graph = nullptr;
     ggml_backend_buffer_t buffer = nullptr;
 };
@@ -524,11 +526,18 @@ static test_graph make_graph(
     if (!result.ctx) {
         return result;
     }
-    result.out = ggml_mul_mat_id(result.ctx, weights, activations, ids);
-    ggml_set_name(result.out, "moe_cache_test_out");
+    result.provider_out = ggml_mul_mat_id(
+            result.ctx, weights, activations, ids);
+    ggml_tensor * zero = ggml_dup_tensor(result.ctx, result.provider_out);
+    result.out = ggml_add(result.ctx, result.provider_out, zero);
+    ggml_set_name(result.provider_out, "moe_cache_test_provider_out");
+    ggml_set_name(result.out, "moe_cache_test_downstream_sentinel");
     result.graph = ggml_new_graph(result.ctx);
     ggml_build_forward_expand(result.graph, result.out);
     result.buffer = ggml_backend_alloc_ctx_tensors(result.ctx, cpu);
+    if (result.buffer) {
+        ggml_backend_tensor_memset(zero, 0, 0, ggml_nbytes(zero));
+    }
     return result;
 }
 
@@ -584,15 +593,22 @@ static test_graph make_atomic_bundle_graph(
     ggml_tensor * gate = ggml_mul_mat_id(
             result.ctx, gate_weights, activations, ids);
     ggml_tensor * hidden = ggml_swiglu_split(result.ctx, gate, up);
-    result.out = ggml_mul_mat_id(
+    result.managed_stage_out = hidden;
+    result.provider_out = ggml_mul_mat_id(
             result.ctx, down_weights, hidden, ids);
+    ggml_tensor * zero = ggml_dup_tensor(result.ctx, result.provider_out);
+    result.out = ggml_add(result.ctx, result.provider_out, zero);
     ggml_set_name(up, "moe_cache_atomic_up");
     ggml_set_name(gate, "moe_cache_atomic_gate");
     ggml_set_name(hidden, "moe_cache_atomic_hidden");
-    ggml_set_name(result.out, "moe_cache_atomic_down");
+    ggml_set_name(result.provider_out, "moe_cache_atomic_down");
+    ggml_set_name(result.out, "moe_cache_atomic_downstream_sentinel");
     result.graph = ggml_new_graph(result.ctx);
     ggml_build_forward_expand(result.graph, result.out);
     result.buffer = ggml_backend_alloc_ctx_tensors(result.ctx, cpu);
+    if (result.buffer) {
+        ggml_backend_tensor_memset(zero, 0, 0, ggml_nbytes(zero));
+    }
     return result;
 }
 
@@ -739,6 +755,9 @@ static bool run_managed_error_scenario(
         bool fused) {
     configure_cache(fail_stage);
     capture.clear();
+    if (fused && !graph.managed_stage_out) {
+        return false;
+    }
     ggml_backend_t backends[] = {cuda, cpu};
     ggml_backend_sched_t scheduler = ggml_backend_sched_new(
             backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
@@ -748,20 +767,46 @@ static bool run_managed_error_scenario(
         ok &= ggml_backend_sched_get_tensor_backend(scheduler, managed_weight) == cpu;
     }
     std::vector<float> sentinel(ggml_nelements(graph.out), 1234.5f);
+    std::vector<float> provider_sentinel(
+            graph.provider_out ? ggml_nelements(graph.provider_out) : 0, 2345.5f);
+    std::vector<float> stage_sentinel(
+            graph.managed_stage_out ? ggml_nelements(graph.managed_stage_out) : 0,
+            3456.5f);
     bool failed = false;
     for (int step = 0; ok && step < max_steps; step++) {
         ggml_backend_tensor_set(graph.out, sentinel.data(), 0,
                 sentinel.size() * sizeof(float));
+        if (graph.provider_out) {
+            ggml_backend_tensor_set(graph.provider_out,
+                    provider_sentinel.data(), 0,
+                    provider_sentinel.size() * sizeof(float));
+        }
+        if (graph.managed_stage_out) {
+            ggml_backend_tensor_set(graph.managed_stage_out,
+                    stage_sentinel.data(), 0,
+                    stage_sentinel.size() * sizeof(float));
+        }
         const ggml_status status =
             ggml_backend_sched_graph_compute(scheduler, graph.graph);
         if (status != GGML_STATUS_SUCCESS) {
             failed = true;
-            if (!fused && (strcmp(fail_stage, "prepare") == 0 ||
-                strstr(fail_stage, "dispatch") != nullptr)) {
-                std::vector<float> actual(sentinel.size());
-                ggml_backend_tensor_get(graph.out, actual.data(), 0,
-                        actual.size() * sizeof(float));
-                ok &= actual == sentinel;
+            std::vector<float> actual(sentinel.size());
+            ggml_backend_tensor_get(graph.out, actual.data(), 0,
+                    actual.size() * sizeof(float));
+            ok &= actual == sentinel;
+            if (graph.provider_out) {
+                std::vector<float> provider_actual(provider_sentinel.size());
+                ggml_backend_tensor_get(graph.provider_out,
+                        provider_actual.data(), 0,
+                        provider_actual.size() * sizeof(float));
+                ok &= provider_actual == provider_sentinel;
+            }
+            if (graph.managed_stage_out) {
+                std::vector<float> stage_actual(stage_sentinel.size());
+                ggml_backend_tensor_get(graph.managed_stage_out,
+                        stage_actual.data(), 0,
+                        stage_actual.size() * sizeof(float));
+                ok &= stage_actual == stage_sentinel;
             }
             break;
         }
@@ -771,16 +816,125 @@ static bool run_managed_error_scenario(
         ggml_backend_sched_free(scheduler);
     }
     const std::string log = capture.get();
-    bool stage_seen = strcmp(fail_stage, "prepare") == 0;
+    bool stage_seen = strcmp(fail_stage, "prepare") == 0 ||
+        strcmp(fail_stage, "managed-begin") == 0 ||
+        strcmp(fail_stage, "dormant") == 0;
     if (strstr(fail_stage, "dispatch") != nullptr) {
         stage_seen = has_positive_field(log, "dispatch-fail=");
     } else if (strstr(fail_stage, "collect") != nullptr) {
         stage_seen = has_positive_field(log, "collect-fail=");
+    } else if (strcmp(fail_stage, "insert") == 0) {
+        stage_seen = has_positive_field(log, "fill-fail=");
     }
     ok &= failed && stage_seen;
     printf("%s: %s\n", name, ok ? "OK" : "FAIL");
     if (!ok) {
         fprintf(stderr, "%s did not fail closed\n%s", name, log.c_str());
+    }
+    return ok;
+}
+
+static bool run_managed_unregister_lifetime(
+        const char * name,
+        const char * hold_stage,
+        bool warm_mixed,
+        ggml_backend_t cuda,
+        ggml_backend_t cpu,
+        test_graph & graph,
+        ggml_tensor * weights,
+        ggml_tensor * ids,
+        void * inventory_owner,
+        const ggml_moe_expert_inventory_group & inventory_group,
+        log_capture & capture) {
+    configure_cache(hold_stage);
+    capture.clear();
+    ggml_backend_t backends[] = {cuda, cpu};
+    ggml_backend_sched_t scheduler = ggml_backend_sched_new(
+            backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
+    bool ok = scheduler && ggml_backend_sched_alloc_graph(scheduler, graph.graph);
+    ok &= scheduler &&
+        ggml_backend_sched_get_tensor_backend(scheduler, weights) == cpu;
+
+    const int32_t warm_ids[n_used] = {0, 0};
+    const int32_t mixed_ids[n_used] = {0, (int32_t)n_expert - 1};
+    if (ok && warm_mixed) {
+        ggml_backend_tensor_set(ids, warm_ids, 0, sizeof(warm_ids));
+        for (int step = 0; step < 48; step++) {
+            if (ggml_backend_sched_graph_compute(scheduler, graph.graph) !=
+                    GGML_STATUS_SUCCESS) {
+                ok = false;
+                break;
+            }
+            if (has_positive_field(capture.get(), "managed-gpu=")) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ok &= has_positive_field(capture.get(), "managed-gpu=");
+    }
+
+    const int32_t * route = warm_mixed ? mixed_ids : warm_ids;
+    ggml_backend_tensor_set(ids, route, 0, sizeof(warm_ids));
+    set_env("GGML_CUDA_MOE_CACHE", "0");
+    std::vector<float> reference(ggml_nelements(graph.out));
+    if (ok) {
+        ok &= ggml_backend_graph_compute(cpu, graph.graph) ==
+            GGML_STATUS_SUCCESS;
+        if (ok) {
+            ggml_backend_tensor_get(graph.out, reference.data(), 0,
+                    reference.size() * sizeof(float));
+        }
+    }
+    set_env("GGML_CUDA_MOE_CACHE", "1");
+    capture.clear();
+
+    set_env("GGML_MOE_PROVIDER_TEST_HOLD_RAM_WORKER", "1");
+    std::atomic<int> compute_status{GGML_STATUS_FAILED};
+    std::atomic<bool> compute_done{false};
+    std::thread compute_thread([&] {
+        compute_status.store(ggml_backend_sched_graph_compute(
+                scheduler, graph.graph));
+        compute_done.store(true);
+    });
+    const char * marker = warm_mixed
+        ? "test source hold active: mixed"
+        : "test source hold active: all-host";
+    ok &= capture.wait_for(
+            marker, compute_done, std::chrono::milliseconds(5000));
+
+    std::atomic<bool> unregister_done{false};
+    ggml_moe_expert_store_status unregister_status =
+        GGML_MOE_EXPERT_STORE_INVALID_ARGUMENT;
+    std::thread unregister_thread([&] {
+        unregister_status =
+            ggml_moe_expert_inventory_unregister_model(inventory_owner);
+        unregister_done.store(true);
+    });
+    ok &= capture.wait_for(
+            "CPU test RAM worker hold active", unregister_done,
+            std::chrono::milliseconds(5000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    ok &= !unregister_done.load();
+    compute_thread.join();
+    unregister_thread.join();
+    set_env("GGML_MOE_PROVIDER_TEST_HOLD_RAM_WORKER", nullptr);
+    ok &= compute_status.load() == GGML_STATUS_SUCCESS;
+    ok &= unregister_status == GGML_MOE_EXPERT_STORE_OK;
+    std::vector<float> actual(reference.size());
+    ggml_backend_tensor_get(graph.out, actual.data(), 0,
+            actual.size() * sizeof(float));
+    ok &= compare_output(reference, actual, 5e-4);
+    if (scheduler) {
+        ggml_backend_sched_free(scheduler);
+    }
+    ok &= ggml_moe_expert_inventory_register(&inventory_group) ==
+        GGML_MOE_EXPERT_STORE_OK;
+    const int32_t initial_ids[n_used] = {0, 1};
+    ggml_backend_tensor_set(ids, initial_ids, 0, sizeof(initial_ids));
+    printf("%s: %s\n", name, ok ? "OK" : "FAIL");
+    if (!ok) {
+        fprintf(stderr, "%s did not retain managed sources\n%s",
+                name, capture.get().c_str());
     }
     return ok;
 }
@@ -3497,18 +3651,63 @@ int main() {
     ok &= run_scenario("collect-fallback", "collect", cuda, cpu, graph, reference, capture);
     ok &= ggml_moe_expert_inventory_register(&inventory_group) ==
         GGML_MOE_EXPERT_STORE_OK;
-    const bool managed_provider_ok = ggml_moe_cache.classify &&
+    const bool disabled_provider_ok = ggml_moe_cache.classify &&
+        ggml_moe_cache.classify(&unmanaged_desc) == GGML_MOE_PROVIDER_UNMANAGED;
+    printf("cache-provider-managed-disabled: %s\n",
+            disabled_provider_ok ? "OK" : "FAIL");
+    ok &= disabled_provider_ok;
+    configure_cache(nullptr);
+    ggml_moe_cache_config provider_config = {};
+    ggml_backend_t provider_backends[] = {cuda, cpu};
+    void * provider_session = nullptr;
+    if (ggml_moe_cache.query_config(0, 4, &provider_config) &&
+        ggml_moe_cache.session_create && ggml_moe_cache.session_enter &&
+        ggml_moe_cache.session_leave && ggml_moe_cache.session_destroy) {
+        provider_session = ggml_moe_cache.session_create(
+                (void * const *)provider_backends, 2, &provider_config);
+    }
+    if (provider_session) {
+        ggml_moe_cache.session_enter(provider_session);
+    }
+    const bool managed_provider_ok = provider_session &&
         ggml_moe_cache.classify(&unmanaged_desc) == GGML_MOE_PROVIDER_READY;
-    printf("cache-provider-managed: %s\n",
+    if (provider_session) {
+        ggml_moe_cache.session_leave(provider_session);
+        ggml_moe_cache.session_destroy(provider_session);
+    }
+    printf("cache-provider-managed-enabled: %s\n",
             managed_provider_ok ? "OK" : "FAIL");
     ok &= managed_provider_ok;
+
+
+    ok &= ggml_moe_expert_inventory_unregister_model(&inventory_owner) ==
+        GGML_MOE_EXPERT_STORE_OK;
     ok &= run_scenario("insert-fallback", "insert", cuda, cpu, graph, reference, capture);
     ok &= run_scenario("slab-fallback", "slab", cuda, cpu, graph, reference, capture);
+    ok &= ggml_moe_expert_inventory_register(&inventory_group) ==
+        GGML_MOE_EXPERT_STORE_OK;
     for (const int64_t boundary : {INT64_C(8), INT64_C(9), INT64_C(32),
-                                  INT64_C(64), INT64_C(129)}) {
+                                  INT64_C(64), INT64_C(128), INT64_C(129)}) {
         ok &= run_managed_prefill_boundary(
                 boundary, cuda, cpu, weights, capture);
     }
+    ok &= run_managed_unregister_lifetime(
+            "cache-managed-unregister-all-host", "hold-source", false,
+            cuda, cpu, graph, weights, ids,
+            &inventory_owner, inventory_group, capture);
+    ok &= run_managed_unregister_lifetime(
+            "cache-managed-unregister-mixed", "hold-source-after-hit", true,
+            cuda, cpu, graph, weights, ids,
+            &inventory_owner, inventory_group, capture);
+    ok &= run_managed_error_scenario(
+            "cache-provider-managed-dormant-error", "dormant",
+            cuda, cpu, graph, weights, capture, false);
+    ok &= run_managed_error_scenario(
+            "cache-provider-managed-begin-error", "managed-begin",
+            cuda, cpu, graph, weights, capture, false);
+    ok &= run_managed_error_scenario(
+            "cache-managed-insert-error", "insert",
+            cuda, cpu, graph, weights, capture, false);
     ok &= run_managed_error_scenario(
             "cache-managed-unfused-prepare-error", "prepare",
             cuda, cpu, graph, weights, capture, false);

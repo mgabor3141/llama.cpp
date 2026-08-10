@@ -1628,10 +1628,11 @@ static void ggml_compute_forward_mul_mat_id_impl(
             if (provider_shared->status == GGML_MOE_PROVIDER_READY) {
                 ggml_backend_buffer_t src0_buffer = src0->view_src
                     ? src0->view_src->buffer : src0->buffer;
-                if (!ggml_moe_cache.managed_plan ||
+                if (!ggml_moe_cache.managed_begin ||
+                    !ggml_moe_cache.managed_plan ||
                     !ggml_moe_cache.managed_dispatch ||
                     !ggml_moe_cache.managed_collect ||
-                    !ggml_moe_cache.begin || !ggml_moe_cache.end ||
+                    !ggml_moe_cache.end ||
                     src0->op != GGML_OP_NONE || !src0_buffer ||
                     !ggml_backend_buffer_is_host(src0_buffer) ||
                     ggml_backend_buffer_get_usage(src0_buffer) !=
@@ -1699,7 +1700,19 @@ static void ggml_compute_forward_mul_mat_id_impl(
             ggml_backend_buffer_is_host(src0_buffer) &&
             ggml_backend_buffer_get_usage(src0_buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
             src1->type == GGML_TYPE_F32;
-        if (cache_eligible) {
+        if (moe_provider_managed) {
+            const struct ggml_moe_cache_tensor_desc desc = {
+                src0->name, src0->data, nb02,
+                ne00, ne01, ne02, (int32_t)type,
+            };
+            if (ggml_moe_cache.managed_begin(
+                    &desc, ids->ne[1], moe_cache_n_rows,
+                    &moe_cache_node) != GGML_MOE_PROVIDER_READY ||
+                !moe_cache_node) {
+                provider_shared->status = GGML_MOE_PROVIDER_ERROR;
+                params->threadpool->ec = GGML_STATUS_FAILED;
+            }
+        } else if (cache_eligible) {
             moe_cache_node = ggml_moe_cache.begin(src0->name, src0->data, nb02,
                                                   ne00, ne01, (int) type, ne02,
                                                   ids->ne[1], moe_cache_n_rows);
@@ -1777,7 +1790,8 @@ static void ggml_compute_forward_mul_mat_id_impl(
                 ggml_moe_cache.end(moe_cache_node);
                 moe_cache_node = NULL;
             }
-        } else if (moe_cache_node) {
+        } else if (moe_cache_node &&
+                   provider_shared->status == GGML_MOE_PROVIDER_ERROR) {
             ggml_moe_cache.end(moe_cache_node);
             moe_cache_node = NULL;
         }
@@ -1785,6 +1799,27 @@ static void ggml_compute_forward_mul_mat_id_impl(
 
     ggml_barrier(params->threadpool);
     if (provider_shared->status == GGML_MOE_PROVIDER_ERROR) {
+        return;
+    }
+
+    // Managed output is transactional with respect to provider failure: finish
+    // GPU collection before any worker mutates RAM rows. The operation/source
+    // token remains live through both phases.
+    if (ith == 0 && moe_provider_managed &&
+        moe_cache_node && moe_cache_n_hits > 0) {
+        if (ggml_moe_cache.managed_collect(
+                moe_cache_node, moe_cache_n_hits,
+                moe_cache_rows, ne0) != GGML_MOE_PROVIDER_READY) {
+            provider_shared->status = GGML_MOE_PROVIDER_ERROR;
+            params->threadpool->ec = GGML_STATUS_FAILED;
+        }
+    }
+    ggml_barrier(params->threadpool);
+    if (provider_shared->status == GGML_MOE_PROVIDER_ERROR) {
+        if (ith == 0 && moe_cache_node) {
+            ggml_moe_cache.end(moe_cache_node);
+        }
+        ggml_barrier(params->threadpool);
         return;
     }
 
@@ -1893,33 +1928,46 @@ static void ggml_compute_forward_mul_mat_id_impl(
         }
     }
 
+    // Deterministic lifetime probe: hold a nonzero worker after its canonical
+    // RAM reads but before the release barrier. Inventory unregister must still
+    // be blocked throughout this interval.
+    if (moe_provider_managed && nth > 1 && ith == nth - 1 &&
+        getenv("GGML_MOE_PROVIDER_TEST_HOLD_RAM_WORKER")) {
+        GGML_LOG_INFO("[moe-cache] CPU test RAM worker hold active\n");
+        const int64_t until = ggml_time_us() + 200000;
+        while (ggml_time_us() < until) {
+            sched_yield();
+        }
+    }
+
+    // Every RAM worker must stop reading canonical expert bytes before thread 0
+    // releases the operation/source token. Other threads then wait until GPU
+    // collection/fallback and end are complete.
+    ggml_barrier(params->threadpool);
     if (ith == 0 && moe_cache_node) {
-        const bool collected = moe_provider_managed
-            ? ggml_moe_cache.managed_collect(
-                moe_cache_node, moe_cache_n_hits, moe_cache_rows, ne0) ==
-                    GGML_MOE_PROVIDER_READY
-            : ggml_moe_cache.collect(
-                moe_cache_node, moe_cache_n_hits, moe_cache_rows, ne0) != 0;
-        if (!collected && moe_provider_managed) {
-            provider_shared->status = GGML_MOE_PROVIDER_ERROR;
-            params->threadpool->ec = GGML_STATUS_FAILED;
-        } else if (!collected) {
-            const void * wdata = (src1->type == vec_dot_type) ? src1->data : src1_wdata;
-            const size_t row_size = ggml_row_size(vec_dot_type, ne10);
-            for (int i = 0; i < moe_cache_n_hits; i++) {
-                const int expert = moe_cache_experts[i];
-                const int64_t row = matrix_row_counts[expert];
-                MMID_MATRIX_ROW(expert, row) =
-                    (struct mmid_row_mapping) {moe_cache_ids[i], moe_cache_tokens[i]};
-                ggml_compute_forward_mul_mat_id_one_chunk(
-                    dst, src0, src1, ids, expert,
-                    0, ne01, row, row + 1,
-                    (const char *) src0->data + expert * nb02,
-                    matrix_rows, row_size, src1_cont, wdata);
+        if (!moe_provider_managed && moe_cache_n_hits > 0) {
+            const bool collected = ggml_moe_cache.collect(
+                    moe_cache_node, moe_cache_n_hits,
+                    moe_cache_rows, ne0) != 0;
+            if (!collected) {
+                const void * wdata = (src1->type == vec_dot_type) ? src1->data : src1_wdata;
+                const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+                for (int i = 0; i < moe_cache_n_hits; i++) {
+                    const int expert = moe_cache_experts[i];
+                    const int64_t row = matrix_row_counts[expert];
+                    MMID_MATRIX_ROW(expert, row) =
+                        (struct mmid_row_mapping) {moe_cache_ids[i], moe_cache_tokens[i]};
+                    ggml_compute_forward_mul_mat_id_one_chunk(
+                        dst, src0, src1, ids, expert,
+                        0, ne01, row, row + 1,
+                        (const char *) src0->data + expert * nb02,
+                        matrix_rows, row_size, src1_cont, wdata);
+                }
             }
         }
         ggml_moe_cache.end(moe_cache_node);
     }
+    ggml_barrier(params->threadpool);
 }
 
 static void ggml_compute_forward_mul_mat_id(
@@ -3522,16 +3570,24 @@ static int ggml_cpu_try_fuse_moe_cache(
         if (state->provider_status == GGML_MOE_PROVIDER_ERROR) {
             params->threadpool->ec = GGML_STATUS_FAILED;
         } else if (state->managed) {
-            if (!ggml_moe_cache.managed_fused_begin ||
-                ggml_moe_cache.managed_fused_begin(
-                    &up_desc, &gate_desc, (int)GGML_GLU_OP_SWIGLU,
-                    fusion.up_min, fusion.up_max,
-                    fusion.gate_min, fusion.gate_max,
-                    state->ids, n_rows, n_tokens,
-                    state->acts, &state->hit_mask, &state->node) !=
-                        GGML_MOE_PROVIDER_READY) {
+            if (!ggml_moe_cache.managed_fused_begin) {
                 state->provider_status = GGML_MOE_PROVIDER_ERROR;
                 params->threadpool->ec = GGML_STATUS_FAILED;
+            } else {
+                state->provider_status = ggml_moe_cache.managed_fused_begin(
+                        &up_desc, &gate_desc, (int)GGML_GLU_OP_SWIGLU,
+                        fusion.up_min, fusion.up_max,
+                        fusion.gate_min, fusion.gate_max,
+                        state->ids, n_rows, n_tokens,
+                        state->acts, &state->hit_mask, &state->node);
+                if (state->provider_status == GGML_MOE_PROVIDER_ERROR ||
+                    (state->provider_status == GGML_MOE_PROVIDER_READY &&
+                     !state->node) ||
+                    (state->provider_status != GGML_MOE_PROVIDER_READY &&
+                     state->provider_status != GGML_MOE_PROVIDER_NOT_APPLICABLE)) {
+                    state->provider_status = GGML_MOE_PROVIDER_ERROR;
+                    params->threadpool->ec = GGML_STATUS_FAILED;
+                }
             }
         } else {
             state->node = ggml_moe_cache.fused_begin(
@@ -3555,10 +3611,33 @@ static int ggml_cpu_try_fuse_moe_cache(
     if (state->provider_status == GGML_MOE_PROVIDER_ERROR) {
         return fusion.skipped;
     }
+    if (state->provider_status == GGML_MOE_PROVIDER_NOT_APPLICABLE) {
+        return 0;
+    }
     const bool fusion_active = state->node != NULL;
     ggml_barrier(params->threadpool);
     if (!fusion_active) {
         return 0;
+    }
+
+    // Do not mutate any RAM output before an authoritative managed collect can
+    // fail. A successful collect is the commit point for GPU rows; RAM rows
+    // follow while the operation/source token remains held.
+    if (params->ith == 0 && state->managed) {
+        state->collect_ok =
+            ggml_moe_cache.managed_collect(
+                state->node, state->n_hits, state->rows, glu->ne[0]) ==
+                    GGML_MOE_PROVIDER_READY;
+        if (!state->collect_ok) {
+            state->provider_status = GGML_MOE_PROVIDER_ERROR;
+            params->threadpool->ec = GGML_STATUS_FAILED;
+            ggml_moe_cache.end(state->node);
+            state->node = NULL;
+        }
+    }
+    ggml_barrier(params->threadpool);
+    if (state->provider_status == GGML_MOE_PROVIDER_ERROR) {
+        return fusion.skipped;
     }
 
     struct ggml_compute_params sub_params = *params;
@@ -3579,24 +3658,18 @@ static int ggml_cpu_try_fuse_moe_cache(
             params, gate, up, glu, miss_mask, true,
             fusion.clamped, fusion.up_min, fusion.up_max,
             fusion.gate_min, fusion.gate_max);
+    ggml_barrier(params->threadpool);
     if (params->ith == 0) {
-        state->collect_ok = state->managed
-            ? ggml_moe_cache.managed_collect(
-                state->node, state->n_hits, state->rows, glu->ne[0]) ==
-                    GGML_MOE_PROVIDER_READY
-            : ggml_moe_cache.collect(
-                state->node, state->n_hits, state->rows, glu->ne[0]);
+        if (!state->managed) {
+            state->collect_ok = ggml_moe_cache.collect(
+                    state->node, state->n_hits,
+                    state->rows, glu->ne[0]);
+        }
         ggml_moe_cache.end(state->node);
         state->node = NULL;
     }
     ggml_barrier(params->threadpool);
 
-    if (!state->collect_ok && state->managed) {
-        if (params->ith == 0) {
-            params->threadpool->ec = GGML_STATUS_FAILED;
-        }
-        return fusion.skipped;
-    }
     if (!state->collect_ok) {
         ggml_compute_forward_mul_mat_id_impl(
                 &sub_params, up, state->hit_mask, true, false);
@@ -3703,10 +3776,19 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             ggml_compute_forward(&params, node);
         }
 
-        if (state->ith == 0 && cplan->abort_callback &&
-                cplan->abort_callback(cplan->abort_callback_data)) {
-            atomic_store_explicit(&tp->abort, node_n + 1, memory_order_relaxed);
-            tp->ec    = GGML_STATUS_ABORTED;
+        if (state->ith == 0) {
+            // A compute failure is graph-fatal. In particular, managed
+            // provider ERROR must prevent every dependent/stateful node from
+            // observing partial output or executing at all.
+            if (tp->ec != GGML_STATUS_SUCCESS) {
+                atomic_store_explicit(
+                        &tp->abort, node_n + 1, memory_order_relaxed);
+            } else if (cplan->abort_callback &&
+                    cplan->abort_callback(cplan->abort_callback_data)) {
+                atomic_store_explicit(
+                        &tp->abort, node_n + 1, memory_order_relaxed);
+                tp->ec = GGML_STATUS_ABORTED;
+            }
         }
 
         if (node_n + 1 < cgraph->n_nodes) {

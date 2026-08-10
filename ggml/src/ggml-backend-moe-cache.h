@@ -61,6 +61,9 @@ enum ggml_moe_provider_status {
     GGML_MOE_PROVIDER_UNMANAGED = 0,
     GGML_MOE_PROVIDER_READY = 1,
     GGML_MOE_PROVIDER_ERROR = 2,
+    // Valid only for an optional fused optimization. The caller must retry
+    // through the authoritative managed, unfused coordinator.
+    GGML_MOE_PROVIDER_NOT_APPLICABLE = 3,
 };
 
 enum ggml_moe_provider_row_location {
@@ -85,6 +88,12 @@ struct ggml_moe_cache_api {
     enum ggml_moe_provider_status (*classify)(
             const struct ggml_moe_cache_tensor_desc * weight);
 
+    // Acquire the authoritative operation/source token for a managed node.
+    // READY always returns a non-NULL node; any inability to do so is ERROR.
+    enum ggml_moe_provider_status (*managed_begin)(
+            const struct ggml_moe_cache_tensor_desc * weight,
+            int64_t n_tokens, int64_t n_rows, void ** node);
+
     // Tri-state wrappers for managed rows. plan reports an explicit RAM/GPU
     // location for every row. dispatch/collect ERROR is graph-fatal.
     enum ggml_moe_provider_status (*managed_plan)(
@@ -95,6 +104,8 @@ struct ggml_moe_cache_api {
             const int32_t * slot_idx, const float * const * act_rows);
     enum ggml_moe_provider_status (*managed_collect)(
             void * node, int n_hits, float * const * dst_rows, int64_t n_out);
+    // READY returns a non-NULL node. NOT_APPLICABLE requests the managed
+    // unfused coordinator. ERROR is graph-fatal and never falls back.
     enum ggml_moe_provider_status (*managed_fused_begin)(
             const struct ggml_moe_cache_tensor_desc * up,
             const struct ggml_moe_cache_tensor_desc * gate,

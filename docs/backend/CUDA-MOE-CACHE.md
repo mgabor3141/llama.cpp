@@ -255,9 +255,11 @@ An `off` versus `on` comparison without `--repack off` includes the intended rep
 
 ## Managed provider contract
 
-Inventory-managed host expert tensors are scheduler-pinned to the CPU backend and may only be consumed as `MUL_MAT_ID` weights; generic scheduler offload and copies are rejected. The provider returns `UNMANAGED`, `READY`, or `ERROR`. `UNMANAGED` preserves the existing raw tensor and duplicate-cache behavior. `READY` supplies an explicit RAM/GPU location for every routed row. In this shadow slice RAM locations still use canonical host bytes and GPU locations use current cache slots. `ERROR` sets graph status to failure in prepare, dispatch, and collect paths, including fused execution, and never retries through the raw pointer.
+Inventory-managed host expert tensors are scheduler-pinned to the CPU backend and may only be consumed as `MUL_MAT_ID` weights; generic scheduler offload and copies are rejected. A disabled provider classifies inventory tensors as `UNMANAGED`, preserving the stock raw path. An enabled provider returns `READY` only when it is authoritative. It must then acquire an explicit non-null operation/source token and classify every routed row as RAM or GPU. Pool census, insufficient residency, or unsupported cache acceleration may produce an explicit all-RAM plan, but cannot escape around the provider. Session shutdown, dormancy, malformed metadata, token-allocation failure, and provider operation failures return `ERROR`.
 
-Trace teardown includes `prefill-probes`, `prefill-admit`, `prefill-hits`, `prefill-chunks`, `managed-ram`, and `managed-gpu`. The OLMoE validation harness requires nonzero prefill activity, compares prompt throughput with a cache-off arm, and treats correctness, bounded RSS, and zero post-readiness reads/faults as gates.
+The source token remains held until every RAM worker has crossed a barrier and GPU collection has finished. Managed GPU collection precedes RAM output mutation, so collect failure leaves the output unmodified. `ERROR` sets failure status and the CPU graph abort boundary; dependent and stateful nodes do not execute. Prepare, begin, dispatch, and collect never retry through the raw pointer. Optional fused begin additionally returns `NOT_APPLICABLE` when the graph should retry through the authoritative unfused coordinator; operational fused failure remains `ERROR`.
+
+Trace teardown includes `prefill-probes`, `prefill-admit`, `prefill-hits`, `prefill-chunks`, `managed-ram`, and `managed-gpu`. The OLMoE validation harness runs cache-off, 256 MiB pressure, and 4096 MiB coverage arms. It requires the final pressure counters to show causal prefill probing/admission with zero prefill hits, the full arm to show positive prefill GPU hits, and generated UTF-8 bytes and token IDs to match cache-off exactly. Bounded RSS, zero swap, and unchanged post-readiness reads/faults are gates for every arm.
 
 ## Current limitations
 
@@ -270,5 +272,5 @@ Trace teardown includes `prefill-probes`, `prefill-admit`, `prefill-hits`, `pref
 - No runtime performance bail-out. An eligible but unprofitable cache remains active unless it fails, is trimmed, or is disabled by configuration.
 - Every scheduler owns independent residency state. Process-wide physical-device coordination prevents those sessions from claiming the same free VRAM, but it does not share expert slots between them.
 - Unloading a dynamic CUDA backend while a scheduler or cache session created by it is still alive is unsupported. Destroy those objects before unloading the backend module.
-- Generic operation offload can bypass the cache if `GGML_OP_OFFLOAD_MIN_BATCH` is set low enough to offload decode nodes.
+- Generic operation offload can bypass the duplicate cache for unmanaged tensors if `GGML_OP_OFFLOAD_MIN_BATCH` is set low enough. Inventory-managed weights and their `MUL_MAT_ID` nodes remain CPU-pinned.
 - Performance depends strongly on model shape, quantization, CPU memory bandwidth, PCIe link, CUDA device, spare VRAM, and routing locality.

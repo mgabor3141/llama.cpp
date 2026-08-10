@@ -322,6 +322,7 @@ struct moe_cache_session {
     std::atomic<bool> enabled_announced{false};
     std::atomic<bool> batch_bypass_announced{false};
     std::atomic<bool> row_bypass_announced{false};
+    std::atomic<bool> test_source_hold_done{false};
     int active_scopes = 0;
     int active_nodes = 0;
     struct active_source {
@@ -2234,11 +2235,19 @@ static ggml_moe_provider_status moe_cache_classify(
         inventory.type != weight->type) {
         return GGML_MOE_PROVIDER_ERROR;
     }
-    if (g_session_suppressed == 0 && !g_session_stack.empty()) {
-        moe_cache_session * session = g_session_stack.back().active;
-        if (session && moe_cache_fail(*session, "prepare")) {
-            return GGML_MOE_PROVIDER_ERROR;
-        }
+    // A disabled cache installs a suppressing scope. Inventory ownership does
+    // not by itself activate the provider in shadow mode.
+    if (g_session_suppressed > 0 || g_session_stack.empty() ||
+        !g_session_stack.back().active) {
+        return GGML_MOE_PROVIDER_UNMANAGED;
+    }
+    moe_cache_session * session = g_session_stack.back().active;
+    if (moe_cache_fail(*session, "dormant")) {
+        session->dormant.store(true);
+    }
+    if (session->stopping || session->dormant ||
+        moe_cache_fail(*session, "prepare")) {
+        return GGML_MOE_PROVIDER_ERROR;
     }
     return GGML_MOE_PROVIDER_READY;
 }
@@ -2703,6 +2712,77 @@ static int moe_cache_lookup_or_queue_locked(
     return -1;
 }
 
+static ggml_moe_provider_status moe_cache_managed_begin(
+        const ggml_moe_cache_tensor_desc * weight,
+        int64_t n_tokens, int64_t n_rows, void ** result) {
+    if (!result) {
+        return GGML_MOE_PROVIDER_ERROR;
+    }
+    *result = nullptr;
+    if (!weight || !weight->name || !weight->data ||
+        weight->expert_size == 0 || weight->n_in <= 0 ||
+        weight->n_out <= 0 || weight->n_expert <= 0 || weight->type < 0 ||
+        n_tokens <= 0 || n_rows < n_tokens || n_rows % n_tokens != 0) {
+        return GGML_MOE_PROVIDER_ERROR;
+    }
+    if (g_session_suppressed == 0 && !g_session_stack.empty() &&
+        g_session_stack.back().active &&
+        moe_cache_fail(*g_session_stack.back().active, "managed-begin")) {
+        *result = nullptr;
+        return GGML_MOE_PROVIDER_ERROR;
+    }
+    *result = moe_cache_begin(
+            weight->name, weight->data, weight->expert_size,
+            weight->n_in, weight->n_out, weight->type, weight->n_expert,
+            n_tokens, n_rows);
+    if (*result) {
+        return GGML_MOE_PROVIDER_READY;
+    }
+
+    // Pool census/allocation may intentionally need more visits. Managed
+    // authority cannot fall back around the provider, so retain an explicit
+    // host-only operation and classify every row as RAM instead.
+    if (g_session_suppressed > 0 || g_session_stack.empty() ||
+        !g_session_stack.back().active) {
+        return GGML_MOE_PROVIDER_ERROR;
+    }
+    moe_cache_session * session = g_session_stack.back().active;
+    if (session->stopping || session->dormant ||
+        weight->n_expert > (int64_t)(SIZE_MAX / weight->expert_size)) {
+        return GGML_MOE_PROVIDER_ERROR;
+    }
+    std::unique_ptr<moe_cache_node> node(new (std::nothrow) moe_cache_node());
+    if (!node) {
+        return GGML_MOE_PROVIDER_ERROR;
+    }
+    {
+        std::lock_guard<std::mutex> lock(session->mu);
+        if (session->stopping || session->dormant) {
+            return GGML_MOE_PROVIDER_ERROR;
+        }
+        try {
+            moe_cache_session::active_source & source =
+                session->active_sources[weight->data];
+            source.bytes = std::max(
+                source.bytes, (size_t)weight->n_expert * weight->expert_size);
+            source.references++;
+        } catch (...) {
+            return GGML_MOE_PROVIDER_ERROR;
+        }
+        session->active_nodes++;
+    }
+    node->session = session;
+    node->host_base = weight->data;
+    node->expert_size = weight->expert_size;
+    node->n_in = weight->n_in;
+    node->n_out = weight->n_out;
+    node->n_expert = weight->n_expert;
+    node->n_tokens = n_tokens;
+    node->wtype = weight->type;
+    *result = node.release();
+    return GGML_MOE_PROVIDER_READY;
+}
+
 static int moe_cache_plan(
         void * opaque, const int32_t * ids, int n_ids, int32_t * slot_indices) {
     moe_cache_node * node = (moe_cache_node *)opaque;
@@ -2807,8 +2887,13 @@ static ggml_moe_provider_status moe_cache_managed_plan(
         return GGML_MOE_PROVIDER_ERROR;
     }
     int32_t slots[moe_cache_node_rows_max];
-    (void) moe_cache_plan(opaque, ids, n_ids, slots);
     moe_cache_node * node = (moe_cache_node *)opaque;
+    if (node->device) {
+        (void) moe_cache_plan(opaque, ids, n_ids, slots);
+    } else {
+        std::fill(slots, slots + n_ids, -1);
+        node->planned = true;
+    }
     long long ram_rows = 0;
     long long gpu_rows = 0;
     for (int index = 0; index < n_ids; index++) {
@@ -2818,10 +2903,24 @@ static ggml_moe_provider_status moe_cache_managed_plan(
         ram_rows += rows[index].location == GGML_MOE_PROVIDER_ROW_RAM;
         gpu_rows += rows[index].location == GGML_MOE_PROVIDER_ROW_GPU;
     }
+    const bool hold_all_host = gpu_rows == 0 &&
+        moe_cache_fail(*node->session, "hold-source");
+    const bool hold_mixed = gpu_rows > 0 && ram_rows > 0 &&
+        moe_cache_fail(*node->session, "hold-source-after-hit");
+    bool expected_hold = false;
+    if ((hold_all_host || hold_mixed) &&
+        node->session->test_source_hold_done.compare_exchange_strong(
+                expected_hold, true)) {
+        MOE_CACHE_LOG("[moe-cache] test source hold active: %s\n",
+                hold_mixed ? "mixed" : "all-host");
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
     {
         std::lock_guard<std::mutex> lock(node->session->mu);
-        node->device->managed_ram_rows += ram_rows;
-        node->device->managed_gpu_rows += gpu_rows;
+        if (node->device) {
+            node->device->managed_ram_rows += ram_rows;
+            node->device->managed_gpu_rows += gpu_rows;
+        }
         node->managed_planned = true;
         node->managed_ram_rows += ram_rows;
         node->managed_gpu_rows += gpu_rows;
@@ -3133,6 +3232,7 @@ static void moe_cache_end(void * opaque) {
     }
 
     if (node->dispatched) {
+        GGML_ASSERT(node->device);
         ggml_cuda_set_device(node->device->logical);
         moe_cache_cuda_ok(
                 *node->device, cudaStreamSynchronize(node->device->compute_stream),
@@ -3141,10 +3241,10 @@ static void moe_cache_end(void * opaque) {
     }
 
     moe_cache_session & session = *node->session;
-    const bool trim = node->device->dead.load();
+    const bool trim = node->device && node->device->dead.load();
     {
         std::lock_guard<std::mutex> lock(session.mu);
-        if (node->managed_planned) {
+        if (node->managed_planned && node->device) {
             if (node->managed_gpu_rows == 0) {
                 node->device->managed_all_host_nodes++;
             } else if (node->managed_ram_rows == 0) {
@@ -3179,6 +3279,9 @@ static void moe_cache_end(void * opaque) {
     }
 }
 
+static thread_local ggml_moe_provider_status g_fused_begin_status =
+    GGML_MOE_PROVIDER_NOT_APPLICABLE;
+
 static void * moe_cache_fused_begin(
         const ggml_moe_cache_tensor_desc * up,
         const ggml_moe_cache_tensor_desc * gate,
@@ -3186,6 +3289,7 @@ static void * moe_cache_fused_begin(
         float gate_min, float gate_max,
         const int32_t * ids, int n_ids, int64_t n_tokens,
         const float * const * act_rows, uint64_t * hit_mask) {
+    g_fused_begin_status = GGML_MOE_PROVIDER_NOT_APPLICABLE;
     if (hit_mask) {
         *hit_mask = 0;
     }
@@ -3218,6 +3322,7 @@ static void * moe_cache_fused_begin(
 
     moe_cache_session * session = g_session_stack.back().active;
     if (!session || session->stopping || session->dormant) {
+        g_fused_begin_status = GGML_MOE_PROVIDER_ERROR;
         return nullptr;
     }
     moe_cache_log_configuration(*session);
@@ -3251,6 +3356,7 @@ static void * moe_cache_fused_begin(
 
     std::unique_ptr<moe_cache_node> node(new (std::nothrow) moe_cache_node());
     if (!node) {
+        g_fused_begin_status = GGML_MOE_PROVIDER_ERROR;
         return nullptr;
     }
 
@@ -3308,6 +3414,7 @@ static void * moe_cache_fused_begin(
             }
         };
         if (!acquire_source(up->data)) {
+            g_fused_begin_status = GGML_MOE_PROVIDER_ERROR;
             return nullptr;
         }
         if (!acquire_source(gate->data)) {
@@ -3316,6 +3423,7 @@ static void * moe_cache_fused_begin(
                 --source->second.references == 0) {
                 session->active_sources.erase(source);
             }
+            g_fused_begin_status = GGML_MOE_PROVIDER_ERROR;
             return nullptr;
         }
         session->active_nodes++;
@@ -3340,10 +3448,14 @@ static void * moe_cache_fused_begin(
                 selected->dispatch_mu, std::try_to_lock);
     } catch (...) {
         release_active();
+        g_fused_begin_status = GGML_MOE_PROVIDER_ERROR;
         return nullptr;
     }
     if (!dispatch_lock.owns_lock() || selected->dead.load()) {
         release_active();
+        if (selected->dead.load()) {
+            g_fused_begin_status = GGML_MOE_PROVIDER_ERROR;
+        }
         return nullptr;
     }
 
@@ -3479,11 +3591,16 @@ static void * moe_cache_fused_begin(
         session->cv.notify_all();
     }
 
-    if (hits == 0 || !moe_cache_dispatch_internal(
+    if (hits == 0) {
+        moe_cache_end(node.release());
+        return nullptr;
+    }
+    if (!moe_cache_dispatch_internal(
             node.get(), up->type, up->n_in, up->n_out, hits,
             up_slots, hit_acts, pool, gate_slots, glu_op,
             up_min, up_max, gate_min, gate_max)) {
         moe_cache_end(node.release());
+        g_fused_begin_status = GGML_MOE_PROVIDER_ERROR;
         return nullptr;
     }
 
@@ -3495,6 +3612,7 @@ static void * moe_cache_fused_begin(
     }
 
     *hit_mask = mask;
+    g_fused_begin_status = GGML_MOE_PROVIDER_READY;
     return node.release();
 }
 
@@ -3523,7 +3641,7 @@ static ggml_moe_provider_status moe_cache_managed_fused_begin(
     *result = moe_cache_fused_begin(
             up, gate, glu_op, up_min, up_max, gate_min, gate_max,
             ids, n_rows, n_tokens, act_rows, hit_mask);
-    return GGML_MOE_PROVIDER_READY;
+    return *result ? GGML_MOE_PROVIDER_READY : g_fused_begin_status;
 }
 
 static void moe_cache_invalidate_session(
@@ -3851,6 +3969,7 @@ void ggml_moe_cache_register(const void * owner) {
     ggml_moe_cache.query_device = moe_cache_query_device;
     ggml_moe_cache.query_shape = moe_cache_query_shape;
     ggml_moe_cache.classify = moe_cache_classify;
+    ggml_moe_cache.managed_begin = moe_cache_managed_begin;
     ggml_moe_cache.managed_plan = moe_cache_managed_plan;
     ggml_moe_cache.managed_dispatch = moe_cache_managed_dispatch;
     ggml_moe_cache.managed_collect = moe_cache_managed_collect;
