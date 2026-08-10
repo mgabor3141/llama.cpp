@@ -19,6 +19,7 @@ void ggml_moe_cache_register(const void * owner) {
 #include "ggml-backend-impl.h"
 #include "ggml-cuda.h"
 #include "../ggml-backend-moe-cache.h"
+#include "../ggml-moe-expert-store.h"
 
 #include <algorithm>
 #include <atomic>
@@ -88,9 +89,14 @@ struct moe_cache_slot {
     int next = -1;
     int readers = 0;
     moe_cache_slot_state state = moe_cache_slot_state::free;
+    ggml_moe_expert_store_ticket shadow_ticket = {};
 };
 
 struct moe_cache_pool {
+    ~moe_cache_pool() {
+        ggml_moe_expert_store_destroy(shadow_store);
+    }
+
     size_t expert_size = 0;
     int wtype = -1;
     char * slab = nullptr;
@@ -100,6 +106,7 @@ struct moe_cache_pool {
     std::vector<moe_cache_slot> slots;
     std::vector<int> free_slots;
     std::unordered_map<moe_cache_key, int, moe_cache_key_hash> map;
+    ggml_moe_expert_store * shadow_store = nullptr;
     int lru_head = -1;
     int lru_tail = -1;
 };
@@ -156,6 +163,7 @@ struct moe_cache_config {
     bool serial_fill = true;
     bool serial_fill_explicit = false;
     bool force_dedicated_mmv = false;
+    bool expert_store_shadow = false;
     int overlap_cpu_rows = -1;
     bool overlap_cpu_rows_explicit = false;
     std::string fail_stage;
@@ -595,6 +603,9 @@ static moe_cache_config moe_cache_read_config() {
     if (moe_cache_env_i64("GGML_CUDA_MOE_CACHE_DEDICATED_MMV", 0, 1, value)) {
         config.force_dedicated_mmv = value != 0;
     }
+    if (moe_cache_env_i64("GGML_CUDA_MOE_EXPERT_STORE_SHADOW", 0, 1, value)) {
+        config.expert_store_shadow = value != 0;
+    }
     if (moe_cache_env_i64("GGML_CUDA_MOE_CACHE_OVERLAP_CPU_ROWS", 0, 8, value)) {
         config.overlap_cpu_rows = (int)value;
         config.overlap_cpu_rows_explicit = true;
@@ -741,8 +752,49 @@ static void moe_cache_map_erase(moe_cache_pool & pool, int index) {
     }
 }
 
+static ggml_moe_expert_key moe_cache_shadow_key(const moe_cache_key & key) {
+    return {(uint64_t)(uintptr_t)key.tensor, key.expert};
+}
+
+static void moe_cache_shadow_disable(
+        moe_cache_pool & pool, const char * operation,
+        ggml_moe_expert_store_status status) {
+    if (!pool.shadow_store) {
+        return;
+    }
+    MOE_CACHE_LOG("[moe-cache] expert-store shadow validation disabled during %s: %s\n",
+            operation, ggml_moe_expert_store_status_name(status));
+    ggml_moe_expert_store_destroy(pool.shadow_store);
+    pool.shadow_store = nullptr;
+}
+
+static void moe_cache_shadow_reset_slot(
+        moe_cache_pool & pool, moe_cache_slot & slot) {
+    if (!pool.shadow_store || slot.state == moe_cache_slot_state::free) {
+        return;
+    }
+
+    ggml_moe_expert_store_status status = GGML_MOE_EXPERT_STORE_OK;
+    if (slot.state == moe_cache_slot_state::copying) {
+        status = ggml_moe_expert_store_fail(
+                pool.shadow_store, &slot.shadow_ticket);
+    } else {
+        ggml_moe_expert_store_ticket release = {};
+        status = ggml_moe_expert_store_begin_device_release(
+                pool.shadow_store, moe_cache_shadow_key(slot.key), &release);
+        if (status == GGML_MOE_EXPERT_STORE_OK) {
+            status = ggml_moe_expert_store_complete(
+                    pool.shadow_store, &release);
+        }
+    }
+    if (status != GGML_MOE_EXPERT_STORE_OK) {
+        moe_cache_shadow_disable(pool, "slot reset", status);
+    }
+}
+
 static void moe_cache_slot_reset(moe_cache_pool & pool, int index, bool add_to_free) {
     moe_cache_slot & slot = pool.slots[index];
+    moe_cache_shadow_reset_slot(pool, slot);
     if (slot.state == moe_cache_slot_state::valid) {
         moe_cache_lru_remove(pool, index);
     }
@@ -751,6 +803,7 @@ static void moe_cache_slot_reset(moe_cache_pool & pool, int index, bool add_to_f
     slot.generation++;
     slot.readers = 0;
     slot.state = moe_cache_slot_state::free;
+    slot.shadow_ticket = {};
     slot.prev = -1;
     slot.next = -1;
     if (add_to_free) {
@@ -1115,6 +1168,15 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
                 if (slot.state == moe_cache_slot_state::copying &&
                     slot.generation == job.generation && slot.key == job.key) {
                     if (error == cudaSuccess) {
+                        if (pool->shadow_store) {
+                            const ggml_moe_expert_store_status status =
+                                ggml_moe_expert_store_complete(
+                                        pool->shadow_store, &slot.shadow_ticket);
+                            if (status != GGML_MOE_EXPERT_STORE_OK) {
+                                moe_cache_shadow_disable(
+                                        *pool, "upload completion", status);
+                            }
+                        }
                         slot.state = moe_cache_slot_state::valid;
                         moe_cache_lru_push_back(*pool, job.slot);
                         device->demand_count.erase(job.key);
@@ -1271,6 +1333,16 @@ static bool moe_cache_allocate_pool(
         pool->map.reserve(slot_count);
         for (int index = (int)slot_count - 1; index >= 0; index--) {
             pool->free_slots.push_back(index);
+        }
+        if (session.config.expert_store_shadow) {
+            const ggml_moe_expert_store_config store_config = {
+                slot_count, shape.expert_size, 0,
+            };
+            pool->shadow_store = ggml_moe_expert_store_create(&store_config);
+            if (!pool->shadow_store) {
+                MOE_CACHE_LOG("[moe-cache] CUDA%d expert-store shadow validation unavailable for pool[%zu]\n",
+                        device.physical, device.pools.size());
+            }
         }
         device.pools.push_back(std::move(pool));
     } catch (...) {
@@ -1482,7 +1554,7 @@ static void moe_cache_log_configuration(moe_cache_session & session) {
             std::to_string(session.config.readmit_after) + "-replace"
         : "1-complete/" + std::to_string(session.config.admit_after) +
             "-partial/" + std::to_string(session.config.readmit_after) + "-replace";
-    MOE_CACHE_LOG("[moe-cache] configured: mode=%s devices=%zu budget=%s reserve=%zu MiB min-slab=%zu MiB min-expert=%zu KiB max-batch=%d admit=%s cpu-overlap=%s fills=%s\n",
+    MOE_CACHE_LOG("[moe-cache] configured: mode=%s devices=%zu budget=%s reserve=%zu MiB min-slab=%zu MiB min-expert=%zu KiB max-batch=%d admit=%s cpu-overlap=%s fills=%s expert-store=%s\n",
             session.config.automatic ? "auto" : "on",
             session.devices.size(), budget.c_str(),
             session.config.reserve_mb,
@@ -1491,7 +1563,8 @@ static void moe_cache_log_configuration(moe_cache_session & session) {
             session.config.max_batch,
             admission.c_str(),
             overlap_cpu_rows.c_str(),
-            session.config.serial_fill ? "serial" : "parallel");
+            session.config.serial_fill ? "serial" : "parallel",
+            session.config.expert_store_shadow ? "shadow" : "off");
 }
 
 static void * moe_cache_session_create(
@@ -2222,6 +2295,24 @@ static int moe_cache_lookup_or_queue_locked(
     slot.generation++;
     slot.readers = 0;
     slot.state = moe_cache_slot_state::copying;
+    if (pool.shadow_store) {
+        const ggml_moe_expert_part part = {
+            GGML_MOE_EXPERT_PART_OTHER, expert_size,
+        };
+        ggml_moe_expert_store_status status = ggml_moe_expert_store_register(
+                pool.shadow_store, moe_cache_shadow_key(key), &part, 1);
+        if (status == GGML_MOE_EXPERT_STORE_ALREADY_EXISTS) {
+            status = GGML_MOE_EXPERT_STORE_OK;
+        }
+        if (status == GGML_MOE_EXPERT_STORE_OK) {
+            status = ggml_moe_expert_store_begin_upload(
+                    pool.shadow_store, moe_cache_shadow_key(key),
+                    slot_index, &slot.shadow_ticket);
+        }
+        if (status != GGML_MOE_EXPERT_STORE_OK) {
+            moe_cache_shadow_disable(pool, "upload begin", status);
+        }
+    }
     try {
         const auto inserted = pool.map.emplace(key, slot_index);
         if (!inserted.second) {

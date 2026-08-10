@@ -51,6 +51,8 @@ Common applications report an explicit or cache-aware-fit-selected mode at norma
 
 The cache never transfers a missing expert synchronously for the current matvec. The miss stays on the CPU, and a bounded background request may populate the expert for a later use.
 
+An experimental expert-store state machine can shadow the current per-projection cache by setting `GGML_CUDA_MOE_EXPERT_STORE_SHADOW=1`. It validates fixed-slot upload, completion, failure rollback, generation, and eviction transitions while host weights remain authoritative. This mode deliberately does not release, decommit, or unmap host expert bytes. The state machine also defines atomic gate/up/down bundle accounting and exclusive host/device transitions for model-free testing, but the CUDA provider uses one-part shadow bundles until graph routing and every prefill, decode, and fallback path can consume atomic bundles safely.
+
 By default:
 
 - A pool that can hold every discovered entry admits an expert after its first miss. A capacity-constrained pool admits after the second miss.
@@ -202,6 +204,7 @@ The following environment variables are implementation controls, not a stable co
 | `GGML_CUDA_MOE_CACHE_NDEV` | all | Maximum selected CUDA devices used by a session |
 | `GGML_CUDA_MOE_CACHE_SERIAL_FILL` | hardware dependent | Serialize fills across devices; defaults to `0` with at least two compute capability 8.0 or newer devices and `1` otherwise |
 | `GGML_CUDA_MOE_CACHE_DEDICATED_MMV` | `0` | Force the cache-specific activation-map matvec; compatible routing uses the existing modulo-index MMV path by default |
+| `GGML_CUDA_MOE_EXPERT_STORE_SHADOW` | `0` | Mirror cache slot transitions through the experimental expert-store state machine without releasing host bytes |
 | `GGML_CUDA_MOE_CACHE_OVERLAP_CPU_ROWS` | automatic | Rows retained on CPU only when every row is resident; an explicit value from `0` through `8` overrides the size-aware policy |
 | `GGML_CUDA_MOE_CACHE_MIN_CC` | mode dependent | Override the minimum compute capability encoded as `major * 100 + minor * 10` |
 
@@ -252,6 +255,7 @@ An `off` versus `on` comparison without `--repack off` includes the intended rep
 - CUDA only. HIP, MUSA, Metal, Vulkan, and other backends do not register an implementation.
 - CPU-resident expert `MUL_MAT_ID` only. Exact gate/up/SwiGLU graphs, including DeepSeek's per-input clamps, can fuse for up to the configured token batch and 64 flattened routed rows. Other GLU graphs use the stock path. There is no GPU-resident output handoff.
 - Demand fill only. There is no predictive prefetch or separate prompt-time population path.
+- The experimental expert store is shadow validation only in the CUDA provider. Gate/up/down are still independent cache entries, host expert bytes remain allocated, and exclusive dispatch/fallback integration is not implemented.
 - No hot-set file or persistence across scheduler sessions or process restarts.
 - Direct writes through a raw host pointer bypass invalidation. Mutate cached weight buffers through the backend tensor and buffer APIs.
 - No runtime performance bail-out. An eligible but unprofitable cache remains active unless it fails, is trimmed, or is disabled by configuration.

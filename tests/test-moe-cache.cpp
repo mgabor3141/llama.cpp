@@ -33,6 +33,8 @@ struct log_capture {
     std::mutex mutex;
     std::condition_variable cv;
     std::string text;
+    bool expert_store_shadow_seen = false;
+    bool expert_store_shadow_failed = false;
 
     void clear() {
         std::lock_guard<std::mutex> lock(mutex);
@@ -42,6 +44,11 @@ struct log_capture {
     std::string get() {
         std::lock_guard<std::mutex> lock(mutex);
         return text;
+    }
+
+    bool expert_store_shadow_ok() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return expert_store_shadow_seen && !expert_store_shadow_failed;
     }
 
     bool wait_for(
@@ -61,6 +68,11 @@ static void log_callback(enum ggml_log_level level, const char * text, void * us
     {
         std::lock_guard<std::mutex> lock(capture.mutex);
         capture.text += text;
+        capture.expert_store_shadow_seen |=
+            strstr(text, "expert-store=shadow") != nullptr;
+        capture.expert_store_shadow_failed |=
+            strstr(text, "expert-store shadow validation disabled") != nullptr ||
+            strstr(text, "expert-store shadow validation unavailable") != nullptr;
     }
     capture.cv.notify_all();
 }
@@ -3149,6 +3161,13 @@ int main() {
     ggml_free(static_ctx);
     ggml_quantize_free();
     ggml_backend_free(cpu);
+    if (const char * shadow = getenv("GGML_CUDA_MOE_EXPERT_STORE_SHADOW")) {
+        if (strcmp(shadow, "1") == 0) {
+            const bool shadow_ok = capture.expert_store_shadow_ok();
+            printf("cache-expert-store-shadow: %s\n", shadow_ok ? "OK" : "FAIL");
+            ok &= shadow_ok;
+        }
+    }
     ggml_log_set(nullptr, nullptr);
     return ok ? 0 : 1;
 }
