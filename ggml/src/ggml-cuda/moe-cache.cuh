@@ -22,6 +22,11 @@ int ggml_moe_cache_test_static_slab_failure(void);
 int ggml_moe_cache_test_static_authorize_model(const void * tensor_data);
 int ggml_moe_cache_test_static_reader_barrier(void);
 int ggml_moe_cache_test_static_partial_madvise(void);
+int ggml_moe_cache_test_dynamic_contention_guard(void);
+int ggml_moe_cache_test_dynamic_tracker_stress(void);
+int ggml_moe_cache_test_dynamic_lru_order(void);
+int ggml_moe_cache_test_dynamic_wave_cap(void);
+size_t ggml_moe_cache_test_validated_model_count(void);
 
 #ifdef __cplusplus
 }

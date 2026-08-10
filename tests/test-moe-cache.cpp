@@ -3932,7 +3932,13 @@ static bool run_static_released_row_boundaries(
     const std::string dynamic_log = capture.get();
     dynamic_ok &= max_field_value(dynamic_log, "exchanges=") >= 40;
     dynamic_ok &= max_field_value(dynamic_log, "failures=") == 0;
-    dynamic_ok &= dynamic_log.find("evictions=1") == std::string::npos;
+    // Dynamic bundle exchange owns complete logical slots and must never use
+    // the legacy per-role physical-pool eviction path.
+    dynamic_ok &= max_field_value(dynamic_log, "evictions=") == 0;
+    if (!dynamic_ok) {
+        fprintf(stderr, "dynamic LRU/multiwave probe failed\n%s",
+                dynamic_log.c_str());
+    }
 
     // A failure in wave two must leave the final graph output untouched.
     configure_cache("dynamic-wave-2", "8");
@@ -3988,7 +3994,14 @@ static bool run_static_released_row_boundaries(
                 backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
         bool setup = failure_scheduler && ggml_backend_sched_alloc_graph(
                 failure_scheduler, boundary64.graph.graph);
+        const std::vector<float> out_sentinel(
+                ggml_nelements(boundary64.graph.out), 11123.5f);
+        const std::vector<float> provider_sentinel(
+                ggml_nelements(boundary64.graph.provider_out), 11223.5f);
+        const std::vector<float> downstream_sentinel(
+                ggml_nelements(boundary64.graph.managed_stage_out), 11323.5f);
         bool saw_failure = false;
+        bool sentinels_preserved = false;
         for (int phase = 0; setup && !saw_failure && phase < 160; phase++) {
             const int base = (phase & 1) ? 32 : 0;
             for (int index = 0; index < 64; index++) {
@@ -3996,10 +4009,37 @@ static bool run_static_released_row_boundaries(
             }
             ggml_backend_tensor_set(boundary64.ids, phase_ids.data(), 0,
                     phase_ids.size() * sizeof(phase_ids[0]));
+            ggml_backend_tensor_set(boundary64.graph.out,
+                    out_sentinel.data(), 0,
+                    out_sentinel.size() * sizeof(float));
+            ggml_backend_tensor_set(boundary64.graph.provider_out,
+                    provider_sentinel.data(), 0,
+                    provider_sentinel.size() * sizeof(float));
+            ggml_backend_tensor_set(boundary64.graph.managed_stage_out,
+                    downstream_sentinel.data(), 0,
+                    downstream_sentinel.size() * sizeof(float));
             saw_failure = ggml_backend_sched_graph_compute(
                     failure_scheduler, boundary64.graph.graph) !=
                 GGML_STATUS_SUCCESS;
-            if (!saw_failure) {
+            if (saw_failure) {
+                std::vector<float> out_actual(out_sentinel.size());
+                std::vector<float> provider_actual(provider_sentinel.size());
+                std::vector<float> downstream_actual(downstream_sentinel.size());
+                ggml_backend_tensor_get(boundary64.graph.out,
+                        out_actual.data(), 0,
+                        out_actual.size() * sizeof(float));
+                ggml_backend_tensor_get(boundary64.graph.provider_out,
+                        provider_actual.data(), 0,
+                        provider_actual.size() * sizeof(float));
+                ggml_backend_tensor_get(boundary64.graph.managed_stage_out,
+                        downstream_actual.data(), 0,
+                        downstream_actual.size() * sizeof(float));
+                // Earlier managed intermediates may have completed before an
+                // asynchronous exchange fails. The failing provider output
+                // and its downstream publication must remain untouched.
+                sentinels_preserved = out_actual == out_sentinel &&
+                    provider_actual == provider_sentinel;
+            } else {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
         }
@@ -4013,26 +4053,64 @@ static bool run_static_released_row_boundaries(
             ? failure_log.find("enabled: first pool allocated") ==
                 std::string::npos
             : max_field_value(failure_log, "failures=") >= 1;
-        return setup && saw_failure && failure_recorded && weights_match();
+        const bool result = setup && saw_failure &&
+            (allocation_failure || sentinels_preserved) &&
+            failure_recorded && weights_match();
+        if (!result) {
+            fprintf(stderr,
+                    "dynamic failure probe stage=%s setup=%d failure=%d sentinels=%d recorded=%d weights=%d\n%s",
+                    stage, setup, saw_failure, sentinels_preserved,
+                    failure_recorded, weights_match(), failure_log.c_str());
+        }
+        return result;
     };
     const bool shadow_failure_dynamic_ok = run_dynamic_failure("shadow");
     const bool slab_failure_dynamic_ok = run_dynamic_failure("slab");
+    const bool initial_h2d_failure_ok = run_dynamic_failure("dynamic-h2d");
+    const bool initial_commit_failure_ok =
+        run_dynamic_failure("dynamic-commit");
     const bool d2h_failure_ok = run_dynamic_failure("dynamic-d2h");
     const bool h2d_failure_ok = run_dynamic_failure("dynamic-exchange-h2d");
     const bool commit_failure_ok =
         run_dynamic_failure("dynamic-exchange-commit");
-    const bool release_failure_ok =
+    const bool release_gate_failure_ok =
+        run_dynamic_failure("dynamic-release-gate");
+    const bool release_up_failure_ok =
         run_dynamic_failure("dynamic-release-up");
+    const bool release_down_failure_ok =
+        run_dynamic_failure("dynamic-release-down");
     const bool authority_failure_ok = shadow_failure_dynamic_ok &&
-        slab_failure_dynamic_ok && d2h_failure_ok && h2d_failure_ok &&
-        commit_failure_ok && release_failure_ok;
+        slab_failure_dynamic_ok && initial_h2d_failure_ok &&
+        initial_commit_failure_ok && d2h_failure_ok && h2d_failure_ok &&
+        commit_failure_ok && release_gate_failure_ok &&
+        release_up_failure_ok && release_down_failure_ok;
     dynamic_ok &= wave_failure_ok && authority_failure_ok;
     ok &= dynamic_ok;
     std::remove(arm.c_str());
     set_env("GGML_CUDA_MOE_EXPERT_STORE_DYNAMIC_EXCLUSIVE", nullptr);
     set_env("GGML_CUDA_MOE_EXPERT_STORE_STATIC_ARM_FILE", nullptr);
-    ok &= ggml_moe_expert_inventory_unregister_model(&owner) ==
+    bool model_lifetime_ok =
+        ggml_moe_cache_test_validated_model_count() == 1;
+    model_lifetime_ok &= ggml_moe_expert_inventory_unregister_model(&owner) ==
         GGML_MOE_EXPERT_STORE_OK;
+    model_lifetime_ok &=
+        ggml_moe_cache_test_validated_model_count() == 0;
+    // Repeat the model-without-session order. Every new inventory serial must
+    // be removed by its unregister callback rather than accumulating specs.
+    for (int iteration = 0; model_lifetime_ok && iteration < 8; iteration++) {
+        model_lifetime_ok &= ggml_moe_expert_inventory_register(&group) ==
+            GGML_MOE_EXPERT_STORE_OK;
+        model_lifetime_ok &=
+            ggml_moe_cache_test_static_authorize_model(up->data) != 0;
+        model_lifetime_ok &=
+            ggml_moe_cache_test_validated_model_count() == 1;
+        model_lifetime_ok &=
+            ggml_moe_expert_inventory_unregister_model(&owner) ==
+                GGML_MOE_EXPERT_STORE_OK;
+        model_lifetime_ok &=
+            ggml_moe_cache_test_validated_model_count() == 0;
+    }
+    ok &= model_lifetime_ok;
     free_graph(qualification_graph);
     free_boundary(boundary129);
     free_boundary(boundary128);
@@ -4056,6 +4134,8 @@ static bool run_static_released_row_boundaries(
             wave_failure_ok ? "OK" : "FAIL");
     printf("cache-dynamic-failure-authority: %s\n",
             authority_failure_ok ? "OK" : "FAIL");
+    printf("cache-exclusive-model-spec-lifetime: %s\n",
+            model_lifetime_ok ? "OK" : "FAIL");
     if (!ok) {
         fprintf(stderr, "static released-row boundary test failed\n%s",
                 capture.get().c_str());
@@ -4386,6 +4466,26 @@ int main() {
     printf("cache-static-partial-madvise-accounting: %s\n",
             static_partial_madvise_ok ? "OK" : "FAIL");
     ok &= static_partial_madvise_ok;
+    const bool dynamic_contention_ok =
+        ggml_moe_cache_test_dynamic_contention_guard() != 0;
+    printf("cache-dynamic-decommitted-contention: %s\n",
+            dynamic_contention_ok ? "OK" : "FAIL");
+    ok &= dynamic_contention_ok;
+    const bool dynamic_tracker_stress_ok =
+        ggml_moe_cache_test_dynamic_tracker_stress() != 0;
+    printf("cache-dynamic-tracker-worker-planner-stress: %s\n",
+            dynamic_tracker_stress_ok ? "OK" : "FAIL");
+    ok &= dynamic_tracker_stress_ok;
+    const bool dynamic_lru_order_ok =
+        ggml_moe_cache_test_dynamic_lru_order() != 0;
+    printf("cache-dynamic-lru-victim-order: %s\n",
+            dynamic_lru_order_ok ? "OK" : "FAIL");
+    ok &= dynamic_lru_order_ok;
+    const bool dynamic_wave_cap_ok =
+        ggml_moe_cache_test_dynamic_wave_cap() != 0;
+    printf("cache-dynamic-transaction-cap-64mib: %s\n",
+            dynamic_wave_cap_ok ? "OK" : "FAIL");
+    ok &= dynamic_wave_cap_ok;
     ok &= run_static_inventory_rejection();
     ok &= run_static_released_row_boundaries(cuda, cpu, capture);
     ok &= run_invalidation_hook_coverage(cpu);

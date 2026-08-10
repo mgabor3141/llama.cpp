@@ -20,6 +20,9 @@ struct ggml_moe_cache_api ggml_moe_cache = {};
 
 void ggml_moe_cache_unregister(const void * owner) {
     if (ggml_moe_cache.owner == owner) {
+        if (ggml_moe_cache.shutdown) {
+            ggml_moe_cache.shutdown();
+        }
         ggml_moe_cache = {};
     }
 }

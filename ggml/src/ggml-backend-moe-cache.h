@@ -97,6 +97,9 @@ struct ggml_moe_static_model_desc {
 
 struct ggml_moe_cache_api {
     const void * owner;
+    // Called before a dynamic provider is unloaded. Implementations remove
+    // process-global callbacks after all sessions have been destroyed.
+    void (*shutdown)(void);
 
     int (*query_config)(int automatic, size_t budget_mib, struct ggml_moe_cache_config * config);
     int (*query_device)(void * device, const struct ggml_moe_cache_config * config, struct ggml_moe_cache_device_caps * caps);
@@ -128,8 +131,9 @@ struct ggml_moe_cache_api {
             const int32_t * slot_idx, const float * const * act_rows);
     enum ggml_moe_provider_status (*managed_collect)(
             void * node, int n_hits, float * const * dst_rows, int64_t n_out);
-    // Dynamic-exclusive nodes process arbitrarily large managed prompts as
-    // bounded waves. Wave outputs remain provider-private until commit.
+    // Dynamic-exclusive nodes process managed prompts in 64-row waves. All
+    // unpublished wave outputs share a cumulative 64 MiB transactional cap;
+    // exceeding it is graph-fatal. Outputs remain private until commit.
     int (*managed_multiwave)(void * node);
     enum ggml_moe_provider_status (*managed_wave)(
             void * node, int wtype, int64_t n_in, int64_t n_out,
