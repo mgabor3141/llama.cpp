@@ -29,7 +29,7 @@ With default settings, a node must satisfy all of these conditions:
 - The weight tensor name contains `_exps`.
 - The weight type is supported by the CUDA quantized matvec kernel.
 - One expert meets the selected devices' effective size floor. The default is 512 KiB when every selected device is compute capability 8.0 or newer and 1 MiB otherwise. An explicit threshold remains authoritative.
-- The graph node contains no more than the configured maximum token batch and no more than 64 routed rows. The default maximum is eight tokens in every active mode.
+- Unmanaged graph nodes contain no more than the configured maximum token batch and no more than 64 routed rows. Inventory-managed OLMoE/DeepSeek nodes use bounded 64-row coordinator chunks instead and retain fixed dispatch scratch.
 - The selected device can hold a pool of at least 64 experts of that shape. Entries are aggregated across same-shape tensors, so an individual tensor may contain fewer than 64 experts.
 - In `auto`, each selected device has at least 1 GiB available for aggregate cache slabs after dispatch scratch. Forced modes retain the 64-slot floor for explicit capacity experiments.
 
@@ -51,7 +51,7 @@ Common applications report an explicit or cache-aware-fit-selected mode at norma
 
 The cache never transfers a missing expert synchronously for the current matvec. The miss stays on the CPU, and a bounded background request may populate the expert for a later use.
 
-An experimental expert-store state machine can shadow the current cache by setting `GGML_CUDA_MOE_EXPERT_STORE_SHADOW=1`. The model loader classifies routed gate/up/down tensors for OLMoE and DeepSeek V4 from their tensor fields and architecture enum, verifies available tensor names against those fields, and assigns a stable model-serial/layer/expert identity. A group is eligible only when all three roles have matching expert counts, matching gate/up shapes, and a transposed down shape. Role types and byte strides may differ, as in OLMoE Q4_K gate/up with Q6_K down; each role retains exact type and byte accounting. Shared experts and malformed groups remain unmanaged. CUDA tracks the three existing projection slots across heterogeneous pools and marks one logical bundle resident only while all parts are resident. Teardown logs monotonic `expert-store-shadow` atomic-completion, per-role replacement-release, model-cleanup, bundle-pin-skip, and failure counters. This mode deliberately does not release, decommit, or unmap host expert bytes, so all existing prefill, decode-miss, and fallback behavior is unchanged.
+An experimental expert-store state machine can shadow the current cache by setting `GGML_CUDA_MOE_EXPERT_STORE_SHADOW=1`. The model loader classifies routed gate/up/down tensors for OLMoE and DeepSeek V4 from their tensor fields and architecture enum, verifies available tensor names against those fields, and assigns a stable model-serial/layer/expert identity. A group is eligible only when all three roles have matching expert counts, matching gate/up shapes, and a transposed down shape. Role types and byte strides may differ, as in OLMoE Q4_K gate/up with Q6_K down; each role retains exact type and byte accounting. Shared experts and malformed groups remain unmanaged. CUDA tracks the three existing projection slots across heterogeneous pools and marks one logical bundle resident only while all parts are resident. Teardown logs monotonic `expert-store-shadow` atomic-completion, per-role replacement-release, model-cleanup, bundle-pin-skip, and failure counters. This mode deliberately does not release, decommit, or unmap host expert bytes.
 
 By default:
 
@@ -62,7 +62,7 @@ By default:
 - Independent device workers run concurrently when at least two compute capability 8.0 or newer devices are selected. Fills remain serialized on single-device or older-device configurations.
 - Full pools use LRU eviction. After a successful fill, that expert needs eight fresh misses before it can replace another entry.
 
-The default maximum is eight tokens. Larger prompt-processing nodes bypass the cache, while single-token decode and current speculative verification batches remain eligible in `auto`, `on`, and fixed-budget modes.
+The default unmanaged maximum is eight tokens. Inventory-managed prompt nodes do not bypass above this boundary: CPU `MUL_MAT_ID` coordinates them in fixed 64-row chunks, queues a bounded total number of fills per node, and dispatches at most 64 resident rows with fixed scratch. Every miss remains a canonical RAM row for the current invocation. This covers OLMoE top-8 prefill at 9, 32, 64, 128, and larger token counts without per-node allocation growth.
 
 ## DeepSeek V4 Flash and MXFP4
 
@@ -252,6 +252,12 @@ Adjust `4096` to the intended per-device MiB cap. A layer split with trailing ze
 Use a long enough timed generation to amortize graph discovery and inspect both throughput variation and the final cache counters. Repeat the process after a cold process start when cold-start behavior matters. Do not infer a gain from hit rate alone: activation transfers, result transfers, fill traffic, GPU speed, PCIe speed, and CPU memory bandwidth all affect the result.
 
 An `off` versus `on` comparison without `--repack off` includes the intended repacking-policy change. Treat results that use different repacking or expert placement as an end-to-end configuration comparison, not an isolated measurement of the cache.
+
+## Managed provider contract
+
+Inventory-managed host expert tensors are scheduler-pinned to the CPU backend and may only be consumed as `MUL_MAT_ID` weights; generic scheduler offload and copies are rejected. The provider returns `UNMANAGED`, `READY`, or `ERROR`. `UNMANAGED` preserves the existing raw tensor and duplicate-cache behavior. `READY` supplies an explicit RAM/GPU location for every routed row. In this shadow slice RAM locations still use canonical host bytes and GPU locations use current cache slots. `ERROR` sets graph status to failure in prepare, dispatch, and collect paths, including fused execution, and never retries through the raw pointer.
+
+Trace teardown includes `prefill-probes`, `prefill-admit`, `prefill-hits`, `prefill-chunks`, `managed-ram`, and `managed-gpu`. The OLMoE validation harness requires nonzero prefill activity, compares prompt throughput with a cache-off arm, and treats correctness, bounded RSS, and zero post-readiness reads/faults as gates.
 
 ## Current limitations
 

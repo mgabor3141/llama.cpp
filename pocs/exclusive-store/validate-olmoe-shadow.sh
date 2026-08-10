@@ -6,9 +6,13 @@ BIN=${BIN:-$ROOT/build-exclusive-store-cuda/bin/llama-server}
 MODEL=${MODEL:-/opt/ai/cache/llama.cpp/olmoe-1b-7b-q4km/olmoe-1b-7b-0924-instruct-q4_k_m.gguf}
 MODEL_SHA256=${MODEL_SHA256:-8c310f1435a1222338fd2d3d974975be9cd908180b644bab0c2a94da1ac32f3f}
 PORT=${PORT:-8014}
+OFF_PORT=$((PORT + 1))
+MAX_RSS_KB=${MAX_RSS_KB:-8388608}
 OUT=${OUT:-/tmp/olmoe-atomic-shadow}
-mkdir -p "$OUT"
-rm -f "$OUT/server.log" "$OUT/process-ready.txt" "$OUT/process-after.txt" "$OUT/manifest.txt"
+mkdir -p "$OUT/cache-on" "$OUT/cache-off"
+rm -f "$OUT/server.log" "$OUT/process-ready.txt" "$OUT/process-after.txt" \
+    "$OUT/manifest.txt" "$OUT/prefill-comparison.json" \
+    "$OUT/cache-off/server.log"
 
 if [[ ! -x "$BIN" || ! -f "$MODEL" ]]; then
     echo "missing BIN=$BIN or MODEL=$MODEL" >&2
@@ -45,14 +49,16 @@ grep -q "$SOURCE_SHORT" <<<"$VERSION_OUTPUT" || {
     exit 1
 }
 
-SERVER_ARGS=(
-    --model "$MODEL" --host 127.0.0.1 --port "$PORT"
+COMMON_SERVER_ARGS=(
+    --model "$MODEL" --host 127.0.0.1
     --ctx-size 2048 --parallel 1 --batch-size 512 --ubatch-size 128
     --threads 16 --threads-batch 16
     --gpu-layers all --split-mode none --main-gpu 0 --fit off
-    --cpu-moe --moe-cache 128 --load-mode none --metrics --no-warmup
+    --cpu-moe --load-mode none --metrics --no-warmup
     --cache-ram 0 --log-verbosity 4 --log-timestamps
 )
+SERVER_ARGS=("${COMMON_SERVER_ARGS[@]}" --port "$PORT" --moe-cache 128)
+OFF_ARGS=("${COMMON_SERVER_ARGS[@]}" --port "$OFF_PORT" --moe-cache off)
 {
     echo "started_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "source_revision=$SOURCE_REV"
@@ -71,8 +77,11 @@ SERVER_ARGS=(
     echo "model_sha256=$ACTUAL_MODEL_SHA256"
     echo "expected_model_sha256=$MODEL_SHA256"
     echo "expected_architecture=olmoe"
-    printf 'command=CUDA_VISIBLE_DEVICES=0 GGML_CUDA_MOE_EXPERT_STORE_SHADOW=1 %q' "$BIN"
+    printf 'cache_on_command=CUDA_VISIBLE_DEVICES=0 GGML_CUDA_MOE_EXPERT_STORE_SHADOW=1 %q' "$BIN"
     printf ' %q' "${SERVER_ARGS[@]}"
+    echo
+    printf 'cache_off_command=CUDA_VISIBLE_DEVICES=0 GGML_CUDA_MOE_EXPERT_STORE_SHADOW=1 %q' "$BIN"
+    printf ' %q' "${OFF_ARGS[@]}"
     echo
     echo "uname=$(uname -a)"
     nvidia-smi --query-gpu=name,uuid,driver_version --format=csv,noheader 2>/dev/null || true
@@ -117,7 +126,7 @@ proc_snapshot() {
 }
 
 proc_snapshot "$OUT/process-ready.txt"
-python3 "$ROOT/pocs/exclusive-store/olmoe-shadow-runner.py" "$PORT" "$OUT"
+python3 "$ROOT/pocs/exclusive-store/olmoe-shadow-runner.py" "$PORT" "$OUT/cache-on"
 proc_snapshot "$OUT/process-after.txt"
 kill -TERM "$PID"
 wait "$PID" || true
@@ -127,7 +136,11 @@ after_value() {
     local field=$1 file=$2
     awk -F'[ =:]+' -v key="$field" '{
         for (i = 1; i < NF; i++) {
-            if ($i == key) { print $(i + 1); exit }
+            if ($i == key) {
+                for (j = i + 1; j <= NF; j++) {
+                    if ($j ~ /^[0-9]+$/) { print $j; exit }
+                }
+            }
         }
     }' "$file"
 }
@@ -135,7 +148,8 @@ ready_major=$(after_value majflt "$OUT/process-ready.txt")
 after_major=$(after_value majflt "$OUT/process-after.txt")
 ready_reads=$(after_value read_bytes "$OUT/process-ready.txt")
 after_reads=$(after_value read_bytes "$OUT/process-after.txt")
-for value in "$ready_major" "$after_major" "$ready_reads" "$after_reads"; do
+after_rss=$(after_value VmRSS "$OUT/process-after.txt")
+for value in "$ready_major" "$after_major" "$ready_reads" "$after_reads" "$after_rss"; do
     [[ $value =~ ^[0-9]+$ ]] || {
         echo "missing or non-numeric process I/O/fault field" >&2
         exit 1
@@ -143,6 +157,7 @@ for value in "$ready_major" "$after_major" "$ready_reads" "$after_reads"; do
 done
 [[ $ready_major == "$after_major" ]] || { echo "post-readiness major faults increased" >&2; exit 1; }
 [[ $ready_reads == "$after_reads" ]] || { echo "post-readiness disk reads increased" >&2; exit 1; }
+(( after_rss <= MAX_RSS_KB )) || { echo "bounded RSS limit exceeded" >&2; exit 1; }
 grep -q '^VmSwap:[[:space:]]*0 kB' "$OUT/process-after.txt"
 grep -q '^model_mappings=0$' "$OUT/process-after.txt"
 grep -Eq 'general\.architecture .* = olmoe|arch[[:space:]]*= olmoe' "$OUT/server.log"
@@ -152,13 +167,42 @@ grep -Eq 'expert-store-shadow .*replacement-gate=[1-9][0-9]*' "$OUT/server.log"
 grep -Eq 'expert-store-shadow .*replacement-up=[1-9][0-9]*' "$OUT/server.log"
 grep -Eq 'expert-store-shadow .*replacement-down=[1-9][0-9]*' "$OUT/server.log"
 grep -Eq '\[moe-cache\].*hits=[1-9][0-9]*/.*evictions=[1-9][0-9]*' "$OUT/server.log"
+grep -Eq '\[moe-cache\].*prefill-probes=[1-9][0-9]*.*prefill-admit=[1-9][0-9]*.*prefill-hits=[1-9][0-9]*' "$OUT/server.log"
+grep -Eq '\[moe-cache\].*managed-ram=[1-9][0-9]*.*managed-gpu=[1-9][0-9]*' "$OUT/server.log"
+! grep -q 'bypassing .*token\|bypassing .*row' "$OUT/server.log"
 ! grep -q 'atomic expert-store shadow disabled' "$OUT/server.log"
+
+CUDA_VISIBLE_DEVICES=0 GGML_CUDA_MOE_EXPERT_STORE_SHADOW=1 \
+"$BIN" "${OFF_ARGS[@]}" >"$OUT/cache-off/server.log" 2>&1 &
+PID=$!
+ready=0
+for _ in $(seq 1 240); do
+    if curl -fsS "http://127.0.0.1:$OFF_PORT/health" 2>/dev/null | grep -q ok; then
+        ready=1
+        break
+    fi
+    kill -0 "$PID" 2>/dev/null || break
+    sleep 1
+done
+[[ $ready == 1 ]] || { echo "cache-off server did not become ready" >&2; exit 1; }
+python3 "$ROOT/pocs/exclusive-store/olmoe-shadow-runner.py" \
+    "$OFF_PORT" "$OUT/cache-off"
+kill -TERM "$PID"
+wait "$PID" || true
+PID=
+! grep -q '\[moe-cache\] enabled:' "$OUT/cache-off/server.log"
+python3 "$ROOT/pocs/exclusive-store/compare-prefill.py" \
+    "$OUT/cache-on/request-summary.json" \
+    "$OUT/cache-off/request-summary.json" \
+    "$OUT/prefill-comparison.json"
+
 {
     echo "completed_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "validated_inventory=groups:16,bundles:1024,parts:48,rejected:0"
     echo "post_readiness_read_bytes=$ready_reads->$after_reads"
     echo "post_readiness_majflt=$ready_major->$after_major"
-    echo "artifacts=manifest.txt,server.log,process-ready.txt,process-after.txt,request-summary.json,response-1.json,response-2.json,response-3.json"
+    echo "bounded_rss_kb=$after_rss limit_kb=$MAX_RSS_KB"
+    echo "artifacts=manifest.txt,server.log,process-ready.txt,process-after.txt,prefill-comparison.json,cache-on/,cache-off/"
 } >>"$OUT/manifest.txt"
 
 echo "OLMoE atomic shadow validation passed; results: $OUT"
