@@ -22,8 +22,10 @@
 
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "../ggml/src/ggml-moe-expert-store.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
@@ -1053,6 +1055,7 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    (void) ggml_moe_expert_inventory_unregister_model(this);
     for (auto * lora : loras) {
         delete lora;
     }
@@ -1661,6 +1664,78 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     if (use_mmap_buffer) {
         for (auto & mapping : ml.mappings) {
             pimpl->mappings.emplace_back(std::move(mapping));
+        }
+    }
+
+    ggml_moe_expert_inventory_arch inventory_arch =
+        GGML_MOE_EXPERT_INVENTORY_ARCH_TEST;
+    const bool inventory_supported =
+        arch == LLM_ARCH_OLMOE || arch == LLM_ARCH_DEEPSEEK4;
+    if (arch == LLM_ARCH_OLMOE) {
+        inventory_arch = GGML_MOE_EXPERT_INVENTORY_ARCH_OLMOE;
+    } else if (arch == LLM_ARCH_DEEPSEEK4) {
+        inventory_arch = GGML_MOE_EXPERT_INVENTORY_ARCH_DEEPSEEK4;
+    }
+
+    if (inventory_supported) {
+        auto inventory_part = [](ggml_tensor * tensor,
+                                 ggml_moe_expert_part_role role) {
+            ggml_moe_expert_inventory_part result = {};
+            if (tensor) {
+                result.role = role;
+                result.tensor = tensor;
+                result.data = tensor->data;
+                result.tensor_bytes = ggml_nbytes(tensor);
+                result.expert_size = tensor->nb[2];
+                result.n_in = tensor->ne[0];
+                result.n_out = tensor->ne[1];
+                result.n_expert = tensor->ne[2];
+                result.type = tensor->type;
+            }
+            return result;
+        };
+
+        size_t accepted = 0;
+        size_t rejected = 0;
+        for (int32_t layer_index = 0;
+             layer_index < (int32_t)layers.size(); layer_index++) {
+            llama_layer & layer = layers[(size_t)layer_index];
+            if (!layer.ffn_gate_exps && !layer.ffn_up_exps &&
+                !layer.ffn_down_exps) {
+                continue;
+            }
+            const std::array<ggml_moe_expert_inventory_part, 3> parts = {
+                inventory_part(layer.ffn_gate_exps, GGML_MOE_EXPERT_PART_GATE),
+                inventory_part(layer.ffn_up_exps,   GGML_MOE_EXPERT_PART_UP),
+                inventory_part(layer.ffn_down_exps, GGML_MOE_EXPERT_PART_DOWN),
+            };
+            const ggml_moe_expert_inventory_group group = {
+                this, inventory_arch, layer_index, parts.data(), parts.size(),
+            };
+            const ggml_moe_expert_store_status status =
+                ggml_moe_expert_inventory_register(&group);
+            if (status == GGML_MOE_EXPERT_STORE_OK) {
+                accepted++;
+            } else {
+                rejected++;
+                LLAMA_LOG_WARN("%s: routed expert bundle layer %d is unmanaged: %s\n",
+                        __func__, layer_index,
+                        ggml_moe_expert_store_status_name(status));
+            }
+        }
+
+        struct ggml_moe_expert_inventory_snapshot snapshot = {};
+        const ggml_moe_expert_store_status snapshot_status =
+            ggml_moe_expert_inventory_snapshot(this, &snapshot);
+        if (snapshot_status == GGML_MOE_EXPERT_STORE_OK) {
+            LLAMA_LOG_INFO("%s: expert inventory model=%llu groups=%zu bundles=%zu parts=%zu bytes=%.2f MiB rejected=%zu\n",
+                    __func__, (unsigned long long)snapshot.model_serial,
+                    snapshot.groups, snapshot.expert_bundles, snapshot.parts,
+                    snapshot.tensor_bytes / 1024.0 / 1024.0,
+                    snapshot.rejected_groups);
+        } else if (accepted > 0 || rejected > 0) {
+            LLAMA_LOG_WARN("%s: expert inventory snapshot failed: %s\n",
+                    __func__, ggml_moe_expert_store_status_name(snapshot_status));
         }
     }
 

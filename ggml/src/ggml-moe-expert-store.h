@@ -218,6 +218,74 @@ GGML_API enum ggml_moe_expert_store_status ggml_moe_expert_store_snapshot(
 GGML_API const char * ggml_moe_expert_store_status_name(
         enum ggml_moe_expert_store_status status);
 
+// Stable model-owned inventory used to bind routed gate/up/down tensors before
+// any cache session observes them. Shared experts are intentionally absent.
+enum ggml_moe_expert_inventory_arch {
+    GGML_MOE_EXPERT_INVENTORY_ARCH_TEST = 0,
+    GGML_MOE_EXPERT_INVENTORY_ARCH_OLMOE,
+    GGML_MOE_EXPERT_INVENTORY_ARCH_DEEPSEEK4,
+};
+
+struct ggml_moe_expert_inventory_part {
+    enum ggml_moe_expert_part_role role;
+    const void * tensor;
+    const void * data;
+    size_t tensor_bytes;
+    size_t expert_size;
+    int64_t n_in;
+    int64_t n_out;
+    int64_t n_expert;
+    int32_t type;
+};
+
+struct ggml_moe_expert_inventory_group {
+    const void * model;
+    enum ggml_moe_expert_inventory_arch arch;
+    int32_t layer;
+    const struct ggml_moe_expert_inventory_part * parts;
+    size_t part_count;
+};
+
+struct ggml_moe_expert_inventory_lookup {
+    struct ggml_moe_expert_key key;
+    uint64_t model_serial;
+    enum ggml_moe_expert_inventory_arch arch;
+    int32_t layer;
+    int32_t expert;
+    enum ggml_moe_expert_part_role role;
+    int32_t type;
+    int64_t n_expert;
+    size_t expert_size;
+    size_t bundle_bytes;
+    const void * part_data[3];
+    size_t part_bytes[3];
+};
+
+struct ggml_moe_expert_inventory_snapshot {
+    uint64_t model_serial;
+    size_t groups;
+    size_t expert_bundles;
+    size_t parts;
+    size_t tensor_bytes;
+    size_t bundle_bytes;
+    size_t rejected_groups;
+};
+
+// A group is exclusive-eligible only when it contains exactly one gate, up,
+// and down tensor with matching type, expert count/stride, gate/up shape, and
+// transposed down shape. Invalid groups are rejected without partial binding.
+GGML_API enum ggml_moe_expert_store_status ggml_moe_expert_inventory_register(
+        const struct ggml_moe_expert_inventory_group * group);
+GGML_API enum ggml_moe_expert_store_status ggml_moe_expert_inventory_unregister_model(
+        const void * model);
+GGML_API enum ggml_moe_expert_store_status ggml_moe_expert_inventory_lookup(
+        const void * tensor_data,
+        int32_t expert,
+        struct ggml_moe_expert_inventory_lookup * result);
+GGML_API enum ggml_moe_expert_store_status ggml_moe_expert_inventory_snapshot(
+        const void * model,
+        struct ggml_moe_expert_inventory_snapshot * result);
+
 #ifdef __cplusplus
 }
 #endif

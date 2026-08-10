@@ -1,6 +1,7 @@
 #include "ggml-moe-expert-store.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <mutex>
 #include <new>
@@ -720,4 +721,297 @@ const char * ggml_moe_expert_store_status_name(ggml_moe_expert_store_status stat
         case GGML_MOE_EXPERT_STORE_NO_MEMORY:        return "no-memory";
     }
     return "unknown";
+}
+
+namespace {
+
+struct inventory_group_state {
+    uint64_t model_serial = 0;
+    ggml_moe_expert_inventory_arch arch = GGML_MOE_EXPERT_INVENTORY_ARCH_TEST;
+    int32_t layer = -1;
+    int32_t type = -1;
+    int64_t n_expert = 0;
+    size_t expert_size = 0;
+    size_t bundle_bytes = 0;
+    std::array<ggml_moe_expert_inventory_part, 3> parts = {};
+};
+
+struct inventory_model_state {
+    uint64_t serial = 0;
+    ggml_moe_expert_inventory_arch arch = GGML_MOE_EXPERT_INVENTORY_ARCH_TEST;
+    std::unordered_map<int32_t, inventory_group_state> groups;
+    size_t expert_bundles = 0;
+    size_t tensor_bytes = 0;
+    size_t bundle_bytes = 0;
+    size_t rejected_groups = 0;
+};
+
+struct inventory_tensor_ref {
+    const void * model = nullptr;
+    int32_t layer = -1;
+    uint8_t part = 0;
+};
+
+std::mutex inventory_mutex;
+std::unordered_map<const void *, inventory_model_state> inventory_models;
+std::unordered_map<const void *, inventory_tensor_ref> inventory_tensors;
+uint64_t inventory_next_model_serial = 0;
+
+bool inventory_arch_valid(ggml_moe_expert_inventory_arch arch) {
+    return arch == GGML_MOE_EXPERT_INVENTORY_ARCH_TEST ||
+           arch == GGML_MOE_EXPERT_INVENTORY_ARCH_OLMOE ||
+           arch == GGML_MOE_EXPERT_INVENTORY_ARCH_DEEPSEEK4;
+}
+
+int inventory_role_index(ggml_moe_expert_part_role role) {
+    switch (role) {
+        case GGML_MOE_EXPERT_PART_GATE: return 0;
+        case GGML_MOE_EXPERT_PART_UP:   return 1;
+        case GGML_MOE_EXPERT_PART_DOWN: return 2;
+        case GGML_MOE_EXPERT_PART_OTHER: break;
+    }
+    return -1;
+}
+
+ggml_moe_expert_store_status inventory_get_model_locked(
+        const void * model,
+        ggml_moe_expert_inventory_arch arch,
+        inventory_model_state *& result) {
+    auto found = inventory_models.find(model);
+    if (found != inventory_models.end()) {
+        if (found->second.arch != arch) {
+            return GGML_MOE_EXPERT_STORE_INVALID_ARGUMENT;
+        }
+        result = &found->second;
+        return GGML_MOE_EXPERT_STORE_OK;
+    }
+    if (inventory_next_model_serial == std::numeric_limits<uint64_t>::max()) {
+        return GGML_MOE_EXPERT_STORE_CAPACITY;
+    }
+    try {
+        inventory_model_state state;
+        state.serial = ++inventory_next_model_serial;
+        state.arch = arch;
+        auto inserted = inventory_models.emplace(model, std::move(state));
+        result = &inserted.first->second;
+        return GGML_MOE_EXPERT_STORE_OK;
+    } catch (...) {
+        return GGML_MOE_EXPERT_STORE_NO_MEMORY;
+    }
+}
+
+void inventory_note_rejected(
+        const void * model, ggml_moe_expert_inventory_arch arch) {
+    if (!model || !inventory_arch_valid(arch)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(inventory_mutex);
+    inventory_model_state * state = nullptr;
+    if (inventory_get_model_locked(model, arch, state) ==
+        GGML_MOE_EXPERT_STORE_OK) {
+        state->rejected_groups++;
+    }
+}
+
+} // namespace
+
+ggml_moe_expert_store_status ggml_moe_expert_inventory_register(
+        const ggml_moe_expert_inventory_group * group) {
+    if (!group || !group->model || group->layer < 0 ||
+        !inventory_arch_valid(group->arch) || !group->parts ||
+        group->part_count != 3) {
+        if (group) {
+            inventory_note_rejected(group->model, group->arch);
+        }
+        return GGML_MOE_EXPERT_STORE_UNSAFE;
+    }
+
+    inventory_group_state candidate;
+    candidate.arch = group->arch;
+    candidate.layer = group->layer;
+    uint32_t roles = 0;
+    size_t tensor_bytes = 0;
+    for (size_t index = 0; index < group->part_count; index++) {
+        const ggml_moe_expert_inventory_part & part = group->parts[index];
+        const int role_index = inventory_role_index(part.role);
+        if (role_index < 0 || !part.tensor || !part.data ||
+            part.expert_size == 0 || part.n_in <= 0 || part.n_out <= 0 ||
+            part.n_expert <= 0 ||
+            part.n_expert > std::numeric_limits<int32_t>::max() || part.type < 0 ||
+            (size_t)part.n_expert >
+                std::numeric_limits<size_t>::max() / part.expert_size ||
+            part.tensor_bytes != part.expert_size * (size_t)part.n_expert ||
+            tensor_bytes > std::numeric_limits<size_t>::max() - part.tensor_bytes) {
+            inventory_note_rejected(group->model, group->arch);
+            return GGML_MOE_EXPERT_STORE_UNSAFE;
+        }
+        const uint32_t role_bit = UINT32_C(1) << (uint32_t)role_index;
+        if ((roles & role_bit) != 0) {
+            inventory_note_rejected(group->model, group->arch);
+            return GGML_MOE_EXPERT_STORE_UNSAFE;
+        }
+        roles |= role_bit;
+        candidate.parts[(size_t)role_index] = part;
+        tensor_bytes += part.tensor_bytes;
+    }
+
+    const auto & gate = candidate.parts[0];
+    const auto & up   = candidate.parts[1];
+    const auto & down = candidate.parts[2];
+    if (roles != UINT32_C(0x7) || gate.type != up.type || gate.type != down.type ||
+        gate.n_expert != up.n_expert || gate.n_expert != down.n_expert ||
+        gate.expert_size != up.expert_size || gate.expert_size != down.expert_size ||
+        gate.n_in != up.n_in || gate.n_out != up.n_out ||
+        down.n_in != gate.n_out || down.n_out != gate.n_in ||
+        gate.tensor == up.tensor || gate.tensor == down.tensor || up.tensor == down.tensor ||
+        gate.data == up.data || gate.data == down.data || up.data == down.data ||
+        gate.expert_size > std::numeric_limits<size_t>::max() / 3) {
+        inventory_note_rejected(group->model, group->arch);
+        return GGML_MOE_EXPERT_STORE_UNSAFE;
+    }
+    candidate.type = gate.type;
+    candidate.n_expert = gate.n_expert;
+    candidate.expert_size = gate.expert_size;
+    candidate.bundle_bytes = gate.expert_size * 3;
+
+    std::lock_guard<std::mutex> lock(inventory_mutex);
+    inventory_model_state * model = nullptr;
+    ggml_moe_expert_store_status status =
+        inventory_get_model_locked(group->model, group->arch, model);
+    if (status != GGML_MOE_EXPERT_STORE_OK) {
+        return status;
+    }
+    if (model->groups.find(group->layer) != model->groups.end()) {
+        return GGML_MOE_EXPERT_STORE_ALREADY_EXISTS;
+    }
+    for (const auto & part : candidate.parts) {
+        if (inventory_tensors.find(part.data) != inventory_tensors.end()) {
+            model->rejected_groups++;
+            return GGML_MOE_EXPERT_STORE_ALREADY_EXISTS;
+        }
+    }
+    if ((size_t)candidate.n_expert >
+            std::numeric_limits<size_t>::max() - model->expert_bundles ||
+        tensor_bytes > std::numeric_limits<size_t>::max() - model->tensor_bytes ||
+        tensor_bytes > std::numeric_limits<size_t>::max() - model->bundle_bytes) {
+        model->rejected_groups++;
+        return GGML_MOE_EXPERT_STORE_CAPACITY;
+    }
+
+    candidate.model_serial = model->serial;
+    try {
+        auto inserted = model->groups.emplace(group->layer, candidate);
+        if (!inserted.second) {
+            return GGML_MOE_EXPERT_STORE_ALREADY_EXISTS;
+        }
+        size_t indexed = 0;
+        try {
+            for (size_t index = 0; index < candidate.parts.size(); index++) {
+                inventory_tensors.emplace(
+                        candidate.parts[index].data,
+                        inventory_tensor_ref{group->model, group->layer, (uint8_t)index});
+                indexed++;
+            }
+        } catch (...) {
+            for (size_t index = 0; index < indexed; index++) {
+                inventory_tensors.erase(candidate.parts[index].data);
+            }
+            model->groups.erase(inserted.first);
+            throw;
+        }
+    } catch (...) {
+        return GGML_MOE_EXPERT_STORE_NO_MEMORY;
+    }
+    model->expert_bundles += (size_t)candidate.n_expert;
+    model->tensor_bytes += tensor_bytes;
+    model->bundle_bytes += tensor_bytes;
+    return GGML_MOE_EXPERT_STORE_OK;
+}
+
+ggml_moe_expert_store_status ggml_moe_expert_inventory_unregister_model(
+        const void * model) {
+    if (!model) {
+        return GGML_MOE_EXPERT_STORE_INVALID_ARGUMENT;
+    }
+    std::lock_guard<std::mutex> lock(inventory_mutex);
+    auto found = inventory_models.find(model);
+    if (found == inventory_models.end()) {
+        return GGML_MOE_EXPERT_STORE_NOT_FOUND;
+    }
+    for (const auto & group : found->second.groups) {
+        for (const auto & part : group.second.parts) {
+            inventory_tensors.erase(part.data);
+        }
+    }
+    inventory_models.erase(found);
+    return GGML_MOE_EXPERT_STORE_OK;
+}
+
+ggml_moe_expert_store_status ggml_moe_expert_inventory_lookup(
+        const void * tensor_data,
+        int32_t expert,
+        struct ggml_moe_expert_inventory_lookup * result) {
+    if (!tensor_data || expert < 0 || !result) {
+        return GGML_MOE_EXPERT_STORE_INVALID_ARGUMENT;
+    }
+    std::lock_guard<std::mutex> lock(inventory_mutex);
+    auto tensor = inventory_tensors.find(tensor_data);
+    if (tensor == inventory_tensors.end()) {
+        return GGML_MOE_EXPERT_STORE_NOT_FOUND;
+    }
+    auto model = inventory_models.find(tensor->second.model);
+    if (model == inventory_models.end()) {
+        return GGML_MOE_EXPERT_STORE_STALE;
+    }
+    auto group = model->second.groups.find(tensor->second.layer);
+    if (group == model->second.groups.end()) {
+        return GGML_MOE_EXPERT_STORE_STALE;
+    }
+    const inventory_group_state & state = group->second;
+    if (expert >= state.n_expert) {
+        return GGML_MOE_EXPERT_STORE_INVALID_ARGUMENT;
+    }
+    const uint64_t encoded = ((uint64_t)(uint32_t)state.layer << 32) |
+        (uint32_t)expert;
+    struct ggml_moe_expert_inventory_lookup value = {};
+    value.key = {state.model_serial, (int64_t)encoded};
+    value.model_serial = state.model_serial;
+    value.arch = state.arch;
+    value.layer = state.layer;
+    value.expert = expert;
+    value.role = state.parts[tensor->second.part].role;
+    value.type = state.type;
+    value.n_expert = state.n_expert;
+    value.expert_size = state.expert_size;
+    value.bundle_bytes = state.bundle_bytes;
+    for (size_t index = 0; index < state.parts.size(); index++) {
+        value.part_data[index] = state.parts[index].data;
+        value.part_bytes[index] = state.parts[index].expert_size;
+    }
+    *result = value;
+    return GGML_MOE_EXPERT_STORE_OK;
+}
+
+ggml_moe_expert_store_status ggml_moe_expert_inventory_snapshot(
+        const void * model,
+        struct ggml_moe_expert_inventory_snapshot * result) {
+    if (!model || !result) {
+        return GGML_MOE_EXPERT_STORE_INVALID_ARGUMENT;
+    }
+    std::lock_guard<std::mutex> lock(inventory_mutex);
+    auto found = inventory_models.find(model);
+    if (found == inventory_models.end()) {
+        return GGML_MOE_EXPERT_STORE_NOT_FOUND;
+    }
+    const inventory_model_state & state = found->second;
+    *result = {
+        state.serial,
+        state.groups.size(),
+        state.expert_bundles,
+        state.groups.size() * 3,
+        state.tensor_bytes,
+        state.bundle_bytes,
+        state.rejected_groups,
+    };
+    return GGML_MOE_EXPERT_STORE_OK;
 }

@@ -427,6 +427,107 @@ static void test_destroy_preflight() {
     }
 }
 
+static void test_model_owned_atomic_inventory() {
+    int model_owner = 0;
+    uint8_t gate_data[64] = {};
+    uint8_t up_data[64] = {};
+    uint8_t down_data[64] = {};
+    uint8_t shared_data[64] = {};
+    int gate_tensor = 0;
+    int up_tensor = 0;
+    int down_tensor = 0;
+
+    const ggml_moe_expert_inventory_part parts[] = {
+        {GGML_MOE_EXPERT_PART_GATE, &gate_tensor, gate_data, 64, 16, 8, 4, 4, 7},
+        {GGML_MOE_EXPERT_PART_UP,   &up_tensor,   up_data,   64, 16, 8, 4, 4, 7},
+        {GGML_MOE_EXPERT_PART_DOWN, &down_tensor, down_data, 64, 16, 4, 8, 4, 7},
+    };
+    const ggml_moe_expert_inventory_group group = {
+        &model_owner, GGML_MOE_EXPERT_INVENTORY_ARCH_OLMOE, 3, parts, 3,
+    };
+    expect_status(ggml_moe_expert_inventory_register(&group),
+            GGML_MOE_EXPERT_STORE_OK, "register complete OLMoE atomic inventory group");
+
+    struct ggml_moe_expert_inventory_snapshot state = {};
+    expect_status(ggml_moe_expert_inventory_snapshot(&model_owner, &state),
+            GGML_MOE_EXPERT_STORE_OK, "snapshot model-owned inventory");
+    expect(state.model_serial != 0 && state.groups == 1 &&
+           state.expert_bundles == 4 && state.parts == 3,
+            "inventory snapshot must expose stable groups and expert bundles");
+    expect(state.tensor_bytes == 192 && state.bundle_bytes == 192 &&
+           state.rejected_groups == 0,
+            "inventory snapshot must account every atomic part byte once");
+
+    struct ggml_moe_expert_inventory_lookup gate = {};
+    struct ggml_moe_expert_inventory_lookup down = {};
+    expect_status(ggml_moe_expert_inventory_lookup(gate_data, 2, &gate),
+            GGML_MOE_EXPERT_STORE_OK, "lookup gate part by stable tensor data");
+    expect_status(ggml_moe_expert_inventory_lookup(down_data, 2, &down),
+            GGML_MOE_EXPERT_STORE_OK, "lookup down part by stable tensor data");
+    expect(gate.key.owner == state.model_serial &&
+           gate.key.owner == down.key.owner && gate.key.expert == down.key.expert,
+            "all three parts must resolve to one stable layer/expert identity");
+    expect(gate.layer == 3 && gate.expert == 2 &&
+           gate.role == GGML_MOE_EXPERT_PART_GATE &&
+           down.role == GGML_MOE_EXPERT_PART_DOWN,
+            "inventory lookup must preserve loader-supplied layer and role metadata");
+    expect(gate.bundle_bytes == 48 && gate.expert_size == 16 &&
+           gate.part_data[0] == gate_data && gate.part_data[1] == up_data &&
+           gate.part_data[2] == down_data,
+            "inventory lookup must expose the complete atomic bundle");
+    expect_status(ggml_moe_expert_inventory_lookup(shared_data, 0, &gate),
+            GGML_MOE_EXPERT_STORE_NOT_FOUND,
+            "shared experts and unrelated tensors must remain unmanaged");
+
+    ggml_moe_expert_inventory_group incomplete = group;
+    incomplete.layer = 4;
+    incomplete.part_count = 2;
+    expect_status(ggml_moe_expert_inventory_register(&incomplete),
+            GGML_MOE_EXPERT_STORE_UNSAFE,
+            "incomplete gate/up group must be rejected atomically");
+
+    ggml_moe_expert_inventory_part mismatched_parts[3] = {
+        parts[0], parts[1], parts[2],
+    };
+    mismatched_parts[2].expert_size = 8;
+    mismatched_parts[2].tensor_bytes = 32;
+    ggml_moe_expert_inventory_group mismatched = group;
+    mismatched.layer = 5;
+    mismatched.parts = mismatched_parts;
+    expect_status(ggml_moe_expert_inventory_register(&mismatched),
+            GGML_MOE_EXPERT_STORE_UNSAFE,
+            "mismatched gate/up/down strides must be rejected atomically");
+    expect_status(ggml_moe_expert_inventory_snapshot(&model_owner, &state),
+            GGML_MOE_EXPERT_STORE_OK, "snapshot after rejected groups");
+    expect(state.groups == 1 && state.expert_bundles == 4 &&
+           state.rejected_groups == 2,
+            "rejected groups must not leave partial bindings");
+
+    const uint64_t old_serial = state.model_serial;
+    expect_status(ggml_moe_expert_inventory_unregister_model(&model_owner),
+            GGML_MOE_EXPERT_STORE_OK, "unregister model-owned inventory");
+    expect_status(ggml_moe_expert_inventory_lookup(gate_data, 2, &gate),
+            GGML_MOE_EXPERT_STORE_NOT_FOUND,
+            "model unregister must remove every tensor binding");
+    expect_status(ggml_moe_expert_inventory_register(&group),
+            GGML_MOE_EXPERT_STORE_OK, "re-register model inventory incarnation");
+    expect_status(ggml_moe_expert_inventory_snapshot(&model_owner, &state),
+            GGML_MOE_EXPERT_STORE_OK, "snapshot re-registered model inventory");
+    expect(state.model_serial != old_serial,
+            "model pointer reuse must receive a fresh stable serial");
+    expect_status(ggml_moe_expert_inventory_unregister_model(&model_owner),
+            GGML_MOE_EXPERT_STORE_OK, "final model inventory unregister");
+
+    int deepseek_owner = 0;
+    ggml_moe_expert_inventory_group deepseek = group;
+    deepseek.model = &deepseek_owner;
+    deepseek.arch = GGML_MOE_EXPERT_INVENTORY_ARCH_DEEPSEEK4;
+    expect_status(ggml_moe_expert_inventory_register(&deepseek),
+            GGML_MOE_EXPERT_STORE_OK, "register complete DeepSeek V4 inventory group");
+    expect_status(ggml_moe_expert_inventory_unregister_model(&deepseek_owner),
+            GGML_MOE_EXPERT_STORE_OK, "unregister DeepSeek V4 inventory");
+}
+
 static void test_fixed_slots_and_lru() {
     ggml_moe_expert_store * store = make_store(2, 60);
     const ggml_moe_expert_key first = key(44, 0);
@@ -485,6 +586,7 @@ int main() {
     test_exclusive_metadata_transitions();
     test_transition_aba_and_atomic_release_gate();
     test_destroy_preflight();
+    test_model_owned_atomic_inventory();
     test_fixed_slots_and_lru();
 
     if (failures != 0) {
