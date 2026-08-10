@@ -14,11 +14,12 @@ requests = [
     ("warm-2", "Describe a quiet forest.", 24, 4102),
     ("warm-3", "Write about ocean weather.", 24, 4103),
     ("warm-4", "Explain a simple compiler.", 24, 4104),
-    ("post-release", "Explain a simple compiler.", 24, 4104),
+    ("baseline", "Compare RAM and VRAM.", 16, 4105),
+    ("post-release", "Compare RAM and VRAM.", 16, 4105),
 ]
 if selected == "warm":
     requests = [request for request in requests if request[0].startswith("warm-")]
-elif selected == "post-release":
+elif selected in ("baseline", "post-release"):
     requests = [request for request in requests if request[0] == selected]
 elif selected != "all":
     raise RuntimeError(f"unknown request profile: {selected}")

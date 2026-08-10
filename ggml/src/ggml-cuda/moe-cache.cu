@@ -168,6 +168,7 @@ struct moe_cache_shadow_tracker {
     size_t static_residual_bytes = 0;
     bool inject_restore_failure = false;
     bool static_dry_run = false;
+    std::string static_arm_file;
 };
 
 struct moe_cache_slot {
@@ -253,6 +254,7 @@ struct moe_cache_config {
     bool expert_store_shadow = false;
     bool static_exclusive = false;
     bool static_dry_run = false;
+    std::string static_arm_file;
     int overlap_cpu_rows = -1;
     bool overlap_cpu_rows_explicit = false;
     std::string fail_stage;
@@ -859,6 +861,9 @@ static moe_cache_config moe_cache_read_config() {
     if (moe_cache_env_i64("GGML_CUDA_MOE_EXPERT_STORE_STATIC_DRY_RUN", 0, 1, value)) {
         config.static_dry_run = value != 0;
     }
+    if (const char * arm = getenv("GGML_CUDA_MOE_EXPERT_STORE_STATIC_ARM_FILE")) {
+        config.static_arm_file = arm;
+    }
     if (moe_cache_env_i64("GGML_CUDA_MOE_CACHE_OVERLAP_CPU_ROWS", 0, 8, value)) {
         config.overlap_cpu_rows = (int)value;
         config.overlap_cpu_rows_explicit = true;
@@ -1103,11 +1108,18 @@ static uint64_t moe_cache_static_checksum(const void * data, size_t bytes) {
     return hash;
 }
 
+static bool moe_cache_static_is_armed(
+        const moe_cache_shadow_tracker & shadow) {
+    return shadow.static_arm_file.empty() ||
+        access(shadow.static_arm_file.c_str(), F_OK) == 0;
+}
+
 static bool moe_cache_static_try_release(
         moe_cache_shadow_tracker & shadow,
         ggml_moe_expert_key key,
         moe_cache_shadow_bundle & bundle) {
     if (!shadow.static_exclusive || shadow.static_dry_run ||
+        !moe_cache_static_is_armed(shadow) ||
         shadow.static_failed || bundle.host_released || bundle.release_failed ||
         bundle.resident_parts != UINT8_C(0x7) || bundle.readers != 0) {
         return !shadow.static_failed;
@@ -2051,6 +2063,7 @@ static bool moe_cache_allocate_pool(
                     const size_t bundle_slots = std::max<size_t>(1, slot_count / 2);
                     shadow->static_exclusive = session.config.static_exclusive;
                     shadow->static_dry_run = session.config.static_dry_run;
+                    shadow->static_arm_file = session.config.static_arm_file;
                     shadow->logical_device = device.logical;
                     shadow->inject_restore_failure =
                         moe_cache_fail(session, "static-restore");
@@ -3376,6 +3389,17 @@ static ggml_moe_provider_status moe_cache_managed_plan(
     }
     int32_t slots[moe_cache_node_rows_max];
     moe_cache_node * node = (moe_cache_node *)opaque;
+    if (node->device && node->device->shadow &&
+        node->device->shadow->static_exclusive &&
+        moe_cache_static_is_armed(*node->device->shadow)) {
+        std::lock_guard<std::mutex> lock(node->session->mu);
+        for (auto & entry : node->device->shadow->bundles) {
+            if (!moe_cache_static_try_release(
+                    *node->device->shadow, entry.first, entry.second)) {
+                return GGML_MOE_PROVIDER_ERROR;
+            }
+        }
+    }
     if (node->device) {
         (void) moe_cache_plan(opaque, ids, n_ids, slots);
     } else {
