@@ -14,6 +14,10 @@ void ggml_moe_cache_register(const void * owner);
 // Surrender the device's cache VRAM under allocator pressure; returns bytes freed.
 size_t ggml_moe_cache_trim(int device);
 
+// Deterministic model-free invariant probe used by test-moe-cache.
+int ggml_moe_cache_test_mixed_route_bundle_pin_guard(void);
+int ggml_moe_cache_test_per_role_atomic_eviction(void);
+
 #ifdef __cplusplus
 }
 #endif

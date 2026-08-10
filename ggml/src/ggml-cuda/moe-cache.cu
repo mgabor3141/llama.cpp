@@ -7,6 +7,14 @@ extern "C" size_t ggml_moe_cache_trim(int device) {
     return 0;
 }
 
+extern "C" int ggml_moe_cache_test_mixed_route_bundle_pin_guard(void) {
+    return 0;
+}
+
+extern "C" int ggml_moe_cache_test_per_role_atomic_eviction(void) {
+    return 0;
+}
+
 void ggml_moe_cache_register(const void * owner) {
     (void) owner;
 }
@@ -108,6 +116,21 @@ struct moe_cache_shadow_key_equal {
 
 struct moe_cache_shadow_bundle {
     uint8_t resident_parts = 0;
+    uint32_t readers = 0;
+};
+
+struct moe_cache_shadow_tracker {
+    ~moe_cache_shadow_tracker() {
+        (void) ggml_moe_expert_store_destroy(store);
+    }
+
+    std::unordered_map<ggml_moe_expert_key, moe_cache_shadow_bundle,
+        moe_cache_shadow_key_hash, moe_cache_shadow_key_equal> bundles;
+    ggml_moe_expert_store * store = nullptr;
+    uint64_t replacement_releases[3] = {};
+    uint64_t insert_failure_rollbacks = 0;
+    uint64_t bundle_pin_skips = 0;
+    uint64_t model_cleanups = 0;
 };
 
 struct moe_cache_slot {
@@ -123,10 +146,6 @@ struct moe_cache_slot {
 };
 
 struct moe_cache_pool {
-    ~moe_cache_pool() {
-        (void) ggml_moe_expert_store_destroy(shadow_store);
-    }
-
     size_t expert_size = 0;
     int wtype = -1;
     char * slab = nullptr;
@@ -136,13 +155,7 @@ struct moe_cache_pool {
     std::vector<moe_cache_slot> slots;
     std::vector<int> free_slots;
     std::unordered_map<moe_cache_key, int, moe_cache_key_hash> map;
-    std::unordered_map<ggml_moe_expert_key, moe_cache_shadow_bundle,
-        moe_cache_shadow_key_hash, moe_cache_shadow_key_equal> shadow_bundles;
-    ggml_moe_expert_store * shadow_store = nullptr;
-    // Causal validation counters: increment only after the store transition
-    // succeeds at the named cache path.
-    uint64_t shadow_replacement_releases = 0;
-    uint64_t shadow_insert_failure_rollbacks = 0;
+    moe_cache_shadow_tracker * shadow = nullptr;
     int lru_head = -1;
     int lru_tail = -1;
 };
@@ -170,6 +183,7 @@ struct moe_cache_job {
     moe_cache_key key;
     const void * source = nullptr;
     size_t bytes = 0;
+    uint64_t model_serial = 0;
 };
 
 struct moe_cache_demand {
@@ -222,6 +236,7 @@ struct moe_cache_device {
     std::mutex dispatch_mu;
 
     std::vector<std::unique_ptr<moe_cache_pool>> pools;
+    std::unique_ptr<moe_cache_shadow_tracker> shadow;
     std::vector<moe_cache_shape> shapes;
     std::unordered_map<const void *, moe_cache_seen_tensor> seen_tensors;
     std::unordered_map<moe_cache_key, moe_cache_demand, moe_cache_key_hash> demand_count;
@@ -241,6 +256,7 @@ struct moe_cache_device {
     bool inflight = false;
     const void * inflight_source = nullptr;
     size_t inflight_bytes = 0;
+    uint64_t inflight_model_serial = 0;
     std::thread worker;
 
     cudaStream_t compute_stream = nullptr;
@@ -332,6 +348,7 @@ struct moe_cache_node {
 };
 
 static std::mutex g_registry_mu;
+static std::mutex g_inventory_callback_mu;
 static std::unordered_set<moe_cache_session *> g_sessions;
 static std::atomic<int> g_session_count{0};
 struct moe_cache_physical_budget {
@@ -347,6 +364,22 @@ struct moe_cache_scope_frame {
     moe_cache_session * active = nullptr;
 };
 static thread_local std::vector<moe_cache_scope_frame> g_session_stack;
+
+static void moe_cache_inventory_unregister(
+        uint64_t model_serial,
+        const ggml_moe_expert_inventory_range * ranges,
+        size_t range_count,
+        void * user_data);
+
+static void moe_cache_update_inventory_callback() {
+    // Never hold g_registry_mu here: callback removal waits for an active
+    // callback, and that callback must be able to acquire the registry.
+    std::lock_guard<std::mutex> lock(g_inventory_callback_mu);
+    ggml_moe_expert_inventory_set_unregister_callback(
+        g_session_count.load(std::memory_order_acquire) > 0
+            ? moe_cache_inventory_unregister : nullptr,
+        nullptr);
+}
 static thread_local int g_session_suppressed = 0;
 
 static size_t moe_cache_trim_session(
@@ -801,23 +834,24 @@ static int moe_cache_shadow_part_index(ggml_moe_expert_part_role role) {
 static void moe_cache_shadow_disable(
         moe_cache_pool & pool, const char * operation,
         ggml_moe_expert_store_status status) {
-    if (!pool.shadow_store) {
+    if (!pool.shadow || !pool.shadow->store) {
         return;
     }
     MOE_CACHE_LOG("[moe-cache] atomic expert-store shadow disabled during %s: %s\n",
             operation, ggml_moe_expert_store_status_name(status));
-    (void) ggml_moe_expert_store_destroy(pool.shadow_store);
-    pool.shadow_store = nullptr;
-    pool.shadow_bundles.clear();
+    (void) ggml_moe_expert_store_destroy(pool.shadow->store);
+    pool.shadow->store = nullptr;
+    pool.shadow->bundles.clear();
 }
 
 static void moe_cache_shadow_bind_slot(
         moe_cache_pool & pool, moe_cache_slot & slot,
         const void * host_base, int32_t expert,
         size_t expert_size, int wtype) {
-    if (!pool.shadow_store) {
+    if (!pool.shadow || !pool.shadow->store) {
         return;
     }
+    moe_cache_shadow_tracker & shadow = *pool.shadow;
     struct ggml_moe_expert_inventory_lookup inventory = {};
     ggml_moe_expert_store_status status =
         ggml_moe_expert_inventory_lookup(host_base, expert, &inventory);
@@ -826,7 +860,7 @@ static void moe_cache_shadow_bind_slot(
     }
     if (status != GGML_MOE_EXPERT_STORE_OK ||
         inventory.type != wtype || inventory.expert_size != expert_size ||
-        inventory.bundle_bytes != expert_size * 3) {
+        inventory.bundle_bytes < expert_size) {
         moe_cache_shadow_disable(pool, "inventory lookup",
                 status == GGML_MOE_EXPERT_STORE_OK
                     ? GGML_MOE_EXPERT_STORE_UNSAFE : status);
@@ -839,22 +873,22 @@ static void moe_cache_shadow_bind_slot(
         return;
     }
 
-    auto found = pool.shadow_bundles.find(inventory.key);
-    if (found == pool.shadow_bundles.end()) {
+    auto found = shadow.bundles.find(inventory.key);
+    if (found == shadow.bundles.end()) {
         const ggml_moe_expert_part parts[] = {
             {GGML_MOE_EXPERT_PART_GATE, inventory.part_bytes[0]},
             {GGML_MOE_EXPERT_PART_UP,   inventory.part_bytes[1]},
             {GGML_MOE_EXPERT_PART_DOWN, inventory.part_bytes[2]},
         };
         status = ggml_moe_expert_store_register(
-                pool.shadow_store, inventory.key, parts, 3);
+                shadow.store, inventory.key, parts, 3);
         if (status == GGML_MOE_EXPERT_STORE_OK) {
             try {
-                found = pool.shadow_bundles.emplace(
+                found = shadow.bundles.emplace(
                         inventory.key, moe_cache_shadow_bundle{}).first;
             } catch (...) {
                 (void) ggml_moe_expert_store_unregister(
-                        pool.shadow_store, inventory.key);
+                        shadow.store, inventory.key);
                 status = GGML_MOE_EXPERT_STORE_NO_MEMORY;
             }
         }
@@ -871,11 +905,12 @@ static void moe_cache_shadow_bind_slot(
 
 static void moe_cache_shadow_mark_resident(
         moe_cache_pool & pool, const moe_cache_slot & slot) {
-    if (!pool.shadow_store || !slot.shadow_managed) {
+    if (!pool.shadow || !pool.shadow->store || !slot.shadow_managed) {
         return;
     }
-    auto found = pool.shadow_bundles.find(slot.shadow_bundle);
-    if (found == pool.shadow_bundles.end() || slot.shadow_part >= 3) {
+    moe_cache_shadow_tracker & shadow = *pool.shadow;
+    auto found = shadow.bundles.find(slot.shadow_bundle);
+    if (found == shadow.bundles.end() || slot.shadow_part >= 3) {
         moe_cache_shadow_disable(
                 pool, "resident part", GGML_MOE_EXPERT_STORE_STALE);
         return;
@@ -893,7 +928,7 @@ static void moe_cache_shadow_mark_resident(
 
     ggml_moe_expert_store_info info = {};
     ggml_moe_expert_store_status status = ggml_moe_expert_store_query(
-            pool.shadow_store, slot.shadow_bundle, &info);
+            shadow.store, slot.shadow_bundle, &info);
     if (status != GGML_MOE_EXPERT_STORE_OK ||
         info.location != GGML_MOE_EXPERT_LOCATION_HOST) {
         moe_cache_shadow_disable(pool, "atomic bundle completion",
@@ -903,7 +938,7 @@ static void moe_cache_shadow_mark_resident(
     }
     ggml_moe_expert_store_selection selection = {};
     status = ggml_moe_expert_store_select_slot(
-            pool.shadow_store, info.bytes, &selection);
+            shadow.store, info.bytes, &selection);
     if (status != GGML_MOE_EXPERT_STORE_OK || selection.occupied) {
         moe_cache_shadow_disable(pool, "atomic slot selection",
                 status == GGML_MOE_EXPERT_STORE_OK
@@ -912,23 +947,55 @@ static void moe_cache_shadow_mark_resident(
     }
     ggml_moe_expert_store_ticket ticket = {};
     status = ggml_moe_expert_store_begin_upload(
-            pool.shadow_store, slot.shadow_bundle, selection.slot, &ticket);
+            shadow.store, slot.shadow_bundle, selection.slot, &ticket);
     if (status == GGML_MOE_EXPERT_STORE_OK) {
-        status = ggml_moe_expert_store_complete(pool.shadow_store, &ticket);
+        status = ggml_moe_expert_store_complete(shadow.store, &ticket);
     }
     if (status != GGML_MOE_EXPERT_STORE_OK) {
         moe_cache_shadow_disable(pool, "atomic bundle completion", status);
     }
 }
 
+static uint32_t moe_cache_shadow_bundle_readers(
+        const moe_cache_pool & pool, const moe_cache_slot & slot) {
+    if (!pool.shadow || !slot.shadow_managed) {
+        return 0;
+    }
+    auto found = pool.shadow->bundles.find(slot.shadow_bundle);
+    return found == pool.shadow->bundles.end() ? 0 : found->second.readers;
+}
+
+static void moe_cache_slot_pin(moe_cache_pool & pool, moe_cache_slot & slot) {
+    slot.readers++;
+    if (pool.shadow && slot.shadow_managed) {
+        auto found = pool.shadow->bundles.find(slot.shadow_bundle);
+        if (found != pool.shadow->bundles.end()) {
+            found->second.readers++;
+        }
+    }
+}
+
+static void moe_cache_slot_unpin(moe_cache_pool & pool, moe_cache_slot & slot) {
+    if (slot.readers > 0) {
+        slot.readers--;
+    }
+    if (pool.shadow && slot.shadow_managed) {
+        auto found = pool.shadow->bundles.find(slot.shadow_bundle);
+        if (found != pool.shadow->bundles.end() && found->second.readers > 0) {
+            found->second.readers--;
+        }
+    }
+}
+
 static bool moe_cache_shadow_reset_slot(
         moe_cache_pool & pool, moe_cache_slot & slot) {
-    if (!pool.shadow_store || !slot.shadow_managed ||
+    if (!pool.shadow || !pool.shadow->store || !slot.shadow_managed ||
         slot.state == moe_cache_slot_state::free) {
         return false;
     }
-    auto found = pool.shadow_bundles.find(slot.shadow_bundle);
-    if (found == pool.shadow_bundles.end() || slot.shadow_part >= 3) {
+    moe_cache_shadow_tracker & shadow = *pool.shadow;
+    auto found = shadow.bundles.find(slot.shadow_bundle);
+    if (found == shadow.bundles.end() || slot.shadow_part >= 3) {
         moe_cache_shadow_disable(
                 pool, "slot reset lookup", GGML_MOE_EXPERT_STORE_STALE);
         return false;
@@ -947,7 +1014,7 @@ static bool moe_cache_shadow_reset_slot(
 
     ggml_moe_expert_store_info info = {};
     ggml_moe_expert_store_status status = ggml_moe_expert_store_query(
-            pool.shadow_store, slot.shadow_bundle, &info);
+            shadow.store, slot.shadow_bundle, &info);
     if (status != GGML_MOE_EXPERT_STORE_OK) {
         moe_cache_shadow_disable(pool, "bundle release query", status);
         return false;
@@ -962,9 +1029,9 @@ static bool moe_cache_shadow_reset_slot(
     }
     ggml_moe_expert_store_ticket release = {};
     status = ggml_moe_expert_store_begin_device_release(
-            pool.shadow_store, slot.shadow_bundle, &release);
+            shadow.store, slot.shadow_bundle, &release);
     if (status == GGML_MOE_EXPERT_STORE_OK) {
-        status = ggml_moe_expert_store_complete(pool.shadow_store, &release);
+        status = ggml_moe_expert_store_complete(shadow.store, &release);
     }
     if (status != GGML_MOE_EXPERT_STORE_OK) {
         moe_cache_shadow_disable(pool, "atomic bundle release", status);
@@ -980,12 +1047,13 @@ static void moe_cache_slot_reset(
     const moe_cache_slot_state old_state = slot.state;
     const bool mirrored = moe_cache_shadow_reset_slot(pool, slot);
     if (mirrored && reason == moe_cache_slot_reset_reason::replacement &&
-        old_state == moe_cache_slot_state::valid) {
-        pool.shadow_replacement_releases++;
+        old_state == moe_cache_slot_state::valid && slot.shadow_part < 3 &&
+        pool.shadow) {
+        pool.shadow->replacement_releases[slot.shadow_part]++;
     }
     if (mirrored && reason == moe_cache_slot_reset_reason::injected_insert_failure &&
-        old_state == moe_cache_slot_state::copying) {
-        pool.shadow_insert_failure_rollbacks++;
+        old_state == moe_cache_slot_state::copying && pool.shadow) {
+        pool.shadow->insert_failure_rollbacks++;
     }
     if (slot.state == moe_cache_slot_state::valid) {
         moe_cache_lru_remove(pool, index);
@@ -1281,6 +1349,7 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
             device->inflight = true;
             device->inflight_source = job.source;
             device->inflight_bytes = job.bytes;
+            device->inflight_model_serial = job.model_serial;
         }
 
         cudaError_t error = cudaSuccess;
@@ -1358,6 +1427,7 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
             device->inflight = false;
             device->inflight_source = nullptr;
             device->inflight_bytes = 0;
+            device->inflight_model_serial = 0;
 
             if (pool && job.slot >= 0 && job.slot < pool->n_slots) {
                 moe_cache_slot & slot = pool->slots[job.slot];
@@ -1527,15 +1597,28 @@ static bool moe_cache_allocate_pool(
             pool->free_slots.push_back(index);
         }
         if (session.config.expert_store_shadow) {
-            const size_t bundle_slots = slot_count / 3;
-            const ggml_moe_expert_store_config store_config = {
-                bundle_slots, shape.expert_size * 3, 0,
-            };
-            pool->shadow_store = ggml_moe_expert_store_create(&store_config);
-            if (!pool->shadow_store) {
-                MOE_CACHE_LOG("[moe-cache] CUDA%d atomic expert-store shadow unavailable for pool[%zu]\n",
-                        device.physical, device.pools.size());
+            if (!device.shadow) {
+                std::unique_ptr<moe_cache_shadow_tracker> shadow(
+                    new (std::nothrow) moe_cache_shadow_tracker());
+                if (shadow) {
+                    // Gate/up may share one physical pool while down uses a
+                    // heterogeneous pool. Two first-pool parts bound the
+                    // maximum number of simultaneously complete bundles.
+                    const size_t bundle_slots = std::max<size_t>(1, slot_count / 2);
+                    const ggml_moe_expert_store_config store_config = {
+                        bundle_slots, std::max(device.budget_limit, shape.expert_size), 0,
+                    };
+                    shadow->store = ggml_moe_expert_store_create(&store_config);
+                    if (shadow->store) {
+                        device.shadow = std::move(shadow);
+                    }
+                }
+                if (!device.shadow) {
+                    MOE_CACHE_LOG("[moe-cache] CUDA%d atomic expert-store shadow unavailable\n",
+                            device.physical);
+                }
             }
+            pool->shadow = device.shadow.get();
         }
         device.pools.push_back(std::move(pool));
     } catch (...) {
@@ -1732,32 +1815,36 @@ static void moe_cache_log_stats(moe_cache_device & device) {
 }
 
 static void moe_cache_log_shadow_stats(const moe_cache_device & device) {
-    for (size_t index = 0; index < device.pools.size(); index++) {
-        const moe_cache_pool & pool = *device.pools[index];
-        if (!pool.shadow_store) {
-            continue;
-        }
-        struct ggml_moe_expert_store_snapshot state = {};
-        const ggml_moe_expert_store_status status =
-            ggml_moe_expert_store_snapshot(pool.shadow_store, &state);
-        if (status != GGML_MOE_EXPERT_STORE_OK) {
-            MOE_CACHE_LOG("[moe-cache] CUDA%d expert-store-shadow pool=%zu snapshot=%s\n",
-                    device.physical, index,
-                    ggml_moe_expert_store_status_name(status));
-            continue;
-        }
-        const size_t bundle_size = pool.expert_size * 3;
-        const size_t bundle_slots = bundle_size > 0
-            ? state.slot_capacity_bytes / bundle_size : 0;
-        MOE_CACHE_LOG("[moe-cache] CUDA%d expert-store-shadow pool=%zu atomic-registrations=%llu atomic-complete=%llu release-complete=%llu replacement-release=%llu insert-failure-part-rollback=%llu bundles=%zu occupied=%zu bundle-slots=%zu\n",
-                device.physical, index,
-                (unsigned long long)state.registrations,
-                (unsigned long long)state.uploads_completed,
-                (unsigned long long)state.device_releases_completed,
-                (unsigned long long)pool.shadow_replacement_releases,
-                (unsigned long long)pool.shadow_insert_failure_rollbacks,
-                state.bundle_count, state.occupied_slots, bundle_slots);
+    if (!device.shadow || !device.shadow->store) {
+        return;
     }
+    struct ggml_moe_expert_store_snapshot state = {};
+    const ggml_moe_expert_store_status status =
+        ggml_moe_expert_store_snapshot(device.shadow->store, &state);
+    if (status != GGML_MOE_EXPERT_STORE_OK) {
+        MOE_CACHE_LOG("[moe-cache] CUDA%d expert-store-shadow snapshot=%s\n",
+                device.physical, ggml_moe_expert_store_status_name(status));
+        return;
+    }
+    const uint64_t replacement_total =
+        device.shadow->replacement_releases[0] +
+        device.shadow->replacement_releases[1] +
+        device.shadow->replacement_releases[2];
+    const size_t bundle_slots = device.budget_limit > 0
+        ? state.slot_capacity_bytes / device.budget_limit : 0;
+    MOE_CACHE_LOG("[moe-cache] CUDA%d expert-store-shadow atomic-registrations=%llu atomic-complete=%llu release-complete=%llu replacement-release=%llu replacement-gate=%llu replacement-up=%llu replacement-down=%llu insert-failure-part-rollback=%llu bundle-pin-skips=%llu model-cleanups=%llu bundles=%zu occupied=%zu bundle-slots=%zu\n",
+            device.physical,
+            (unsigned long long)state.registrations,
+            (unsigned long long)state.uploads_completed,
+            (unsigned long long)state.device_releases_completed,
+            (unsigned long long)replacement_total,
+            (unsigned long long)device.shadow->replacement_releases[0],
+            (unsigned long long)device.shadow->replacement_releases[1],
+            (unsigned long long)device.shadow->replacement_releases[2],
+            (unsigned long long)device.shadow->insert_failure_rollbacks,
+            (unsigned long long)device.shadow->bundle_pin_skips,
+            (unsigned long long)device.shadow->model_cleanups,
+            state.bundle_count, state.occupied_slots, bundle_slots);
 }
 
 static void moe_cache_log_configuration(moe_cache_session & session) {
@@ -1896,13 +1983,14 @@ static void * moe_cache_session_create(
         try {
             std::lock_guard<std::mutex> lock(g_registry_mu);
             g_sessions.insert(result);
-            g_session_count.fetch_add(1, std::memory_order_release);
+            g_session_count.fetch_add(1, std::memory_order_acq_rel);
         } catch (...) {
             for (const auto & device_ptr : session->devices) {
                 moe_cache_budget_unregister(*device_ptr);
             }
             throw;
         }
+        moe_cache_update_inventory_callback();
         session.release();
         return result;
     } catch (...) {
@@ -1976,6 +2064,7 @@ static void moe_cache_free_device(moe_cache_device & device) {
         device.compute_stream = nullptr;
     }
     device.pools.clear();
+    device.shadow.reset();
     device.allocated_bytes = 0;
     device.d_input_cap = 0;
     device.act_q8_cap = 0;
@@ -1990,6 +2079,15 @@ static void moe_cache_session_destroy(void * opaque) {
         return;
     }
 
+    // Registry-first ordering matches synchronous model cleanup: once removed,
+    // no unregister callback can acquire this session while it is destroyed.
+    {
+        std::lock_guard<std::mutex> registry_lock(g_registry_mu);
+        if (g_sessions.erase(session) > 0) {
+            g_session_count.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
+    moe_cache_update_inventory_callback();
     {
         std::unique_lock<std::mutex> lock(session->mu);
         session->stopping = true;
@@ -2005,12 +2103,6 @@ static void moe_cache_session_destroy(void * opaque) {
     for (auto & device_ptr : session->devices) {
         if (device_ptr->worker_started && device_ptr->worker.joinable()) {
             device_ptr->worker.join();
-        }
-    }
-    {
-        std::lock_guard<std::mutex> registry_lock(g_registry_mu);
-        if (g_sessions.erase(session) > 0) {
-            g_session_count.fetch_sub(1, std::memory_order_release);
         }
     }
 
@@ -2455,6 +2547,23 @@ static int moe_cache_overlap_rows(const moe_cache_node & node, int n_ids) {
     return std::min(rows, n_ids - 1);
 }
 
+static int moe_cache_select_replacement(moe_cache_pool & pool) {
+    int candidate = pool.lru_head;
+    while (candidate >= 0) {
+        moe_cache_slot & victim = pool.slots[candidate];
+        const uint32_t bundle_readers =
+            moe_cache_shadow_bundle_readers(pool, victim);
+        if (victim.readers == 0 && bundle_readers == 0) {
+            break;
+        }
+        if (victim.readers == 0 && bundle_readers > 0 && pool.shadow) {
+            pool.shadow->bundle_pin_skips++;
+        }
+        candidate = victim.next;
+    }
+    return candidate;
+}
+
 static int moe_cache_lookup_or_queue_locked(
         moe_cache_session & session, moe_cache_device & device,
         moe_cache_pool & pool, int pool_index, const void * host_base,
@@ -2500,10 +2609,7 @@ static int moe_cache_lookup_or_queue_locked(
         slot_index = pool.free_slots.back();
         pool.free_slots.pop_back();
     } else {
-        int candidate = pool.lru_head;
-        while (candidate >= 0 && pool.slots[candidate].readers > 0) {
-            candidate = pool.slots[candidate].next;
-        }
+        const int candidate = moe_cache_select_replacement(pool);
         if (candidate < 0) {
             device.insert_skips++;
             return -1;
@@ -2534,7 +2640,8 @@ static int moe_cache_lookup_or_queue_locked(
             (const char *)host_base + (size_t)expert * expert_size;
         device.queue.push_back({
                 pool_index, slot_index, slot.generation,
-                key, source, expert_size});
+                key, source, expert_size,
+                slot.shadow_managed ? slot.shadow_bundle.owner : 0});
         device.queued_bytes += expert_size;
     } catch (...) {
         moe_cache_slot_reset(pool, slot_index, true);
@@ -2586,7 +2693,7 @@ static int moe_cache_plan(
         }
 
         moe_cache_slot & slot = pool.slots[slot_index];
-        slot.readers++;
+        moe_cache_slot_pin(pool, slot);
         moe_cache_lru_remove(pool, slot_index);
         moe_cache_lru_push_back(pool, slot_index);
         node->pins[node->n_pins++] = {&pool, slot_index};
@@ -2605,9 +2712,7 @@ static int moe_cache_plan(
                 continue;
             }
             moe_cache_slot & slot = pin.pool->slots[pin.slot];
-            if (slot.readers > 0) {
-                slot.readers--;
-            }
+            moe_cache_slot_unpin(*pin.pool, slot);
             node->n_pins--;
             slot_indices[index] = -1;
             hits--;
@@ -2926,9 +3031,7 @@ static void moe_cache_end(void * opaque) {
             const moe_cache_pin & pin = node->pins[index];
             if (pin.pool && pin.slot >= 0 && pin.slot < pin.pool->n_slots) {
                 moe_cache_slot & slot = pin.pool->slots[pin.slot];
-                if (slot.readers > 0) {
-                    slot.readers--;
-                }
+                moe_cache_slot_unpin(*pin.pool, slot);
             }
         }
         for (const void * base : {node->host_base, node->host_base2}) {
@@ -3179,8 +3282,8 @@ static void * moe_cache_fused_begin(
                 }
                 moe_cache_slot & up_slot = pool->slots[resident_up[index]];
                 moe_cache_slot & gate_slot = pool->slots[resident_gate[index]];
-                up_slot.readers++;
-                gate_slot.readers++;
+                moe_cache_slot_pin(*pool, up_slot);
+                moe_cache_slot_pin(*pool, gate_slot);
                 moe_cache_lru_remove(*pool, resident_up[index]);
                 moe_cache_lru_push_back(*pool, resident_up[index]);
                 moe_cache_lru_remove(*pool, resident_gate[index]);
@@ -3211,7 +3314,7 @@ static void * moe_cache_fused_begin(
                         inserts_left, wake_worker);
                 if (up_slot >= 0) {
                     moe_cache_slot & slot = pool->slots[up_slot];
-                    slot.readers++;
+                    moe_cache_slot_pin(*pool, slot);
                     moe_cache_lru_remove(*pool, up_slot);
                     moe_cache_lru_push_back(*pool, up_slot);
                     selected->hits++;
@@ -3225,7 +3328,7 @@ static void * moe_cache_fused_begin(
                         inserts_left, wake_worker);
                 if (gate_slot >= 0) {
                     moe_cache_slot & slot = pool->slots[gate_slot];
-                    slot.readers++;
+                    moe_cache_slot_pin(*pool, slot);
                     moe_cache_lru_remove(*pool, gate_slot);
                     moe_cache_lru_push_back(*pool, gate_slot);
                     selected->hits++;
@@ -3234,10 +3337,10 @@ static void * moe_cache_fused_begin(
                 }
 
                 if (up_slot >= 0) {
-                    pool->slots[up_slot].readers--;
+                    moe_cache_slot_unpin(*pool, pool->slots[up_slot]);
                 }
                 if (gate_slot >= 0) {
-                    pool->slots[gate_slot].readers--;
+                    moe_cache_slot_unpin(*pool, pool->slots[gate_slot]);
                 }
             }
             if (hits > 0) {
@@ -3352,6 +3455,86 @@ static void moe_cache_invalidate_session(
     }
 }
 
+static void moe_cache_cleanup_model_session(
+        moe_cache_session & session,
+        uint64_t model_serial,
+        const ggml_moe_expert_inventory_range * ranges,
+        size_t range_count) {
+    for (size_t index = 0; index < range_count; index++) {
+        if (ranges[index].data && ranges[index].bytes > 0) {
+            moe_cache_invalidate_session(
+                    session, ranges[index].data, ranges[index].bytes);
+        }
+    }
+
+    std::unique_lock<std::mutex> lock(session.mu);
+    session.idle_cv.wait(lock, [&] {
+        for (const auto & device_ptr : session.devices) {
+            if (device_ptr->inflight &&
+                device_ptr->inflight_model_serial == model_serial) {
+                return false;
+            }
+        }
+        return true;
+    });
+    for (auto & device_ptr : session.devices) {
+        moe_cache_device & device = *device_ptr;
+        for (auto & pool_ptr : device.pools) {
+            moe_cache_pool & pool = *pool_ptr;
+            for (int slot_index = 0; slot_index < pool.n_slots; slot_index++) {
+                moe_cache_slot & slot = pool.slots[slot_index];
+                if (slot.state != moe_cache_slot_state::free &&
+                    slot.shadow_managed &&
+                    slot.shadow_bundle.owner == model_serial) {
+                    moe_cache_slot_reset(pool, slot_index, true);
+                }
+            }
+        }
+        if (!device.shadow || !device.shadow->store) {
+            continue;
+        }
+        bool removed = false;
+        for (auto it = device.shadow->bundles.begin();
+             it != device.shadow->bundles.end();) {
+            if (it->first.owner != model_serial) {
+                ++it;
+                continue;
+            }
+            const ggml_moe_expert_store_status status =
+                ggml_moe_expert_store_unregister(
+                    device.shadow->store, it->first);
+            if (status != GGML_MOE_EXPERT_STORE_OK) {
+                // Shadow metadata can always be discarded; host remains
+                // authoritative. Disable rather than retain stale authority.
+                moe_cache_shadow_disable(
+                    *device.pools.front(), "model cleanup", status);
+                break;
+            }
+            it = device.shadow->bundles.erase(it);
+            removed = true;
+        }
+        if (removed && device.shadow->store) {
+            device.shadow->model_cleanups++;
+        }
+    }
+}
+
+static void moe_cache_inventory_unregister(
+        uint64_t model_serial,
+        const ggml_moe_expert_inventory_range * ranges,
+        size_t range_count,
+        void *) {
+    if (model_serial == 0 ||
+        g_session_count.load(std::memory_order_acquire) == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> registry_lock(g_registry_mu);
+    for (moe_cache_session * session : g_sessions) {
+        moe_cache_cleanup_model_session(
+                *session, model_serial, ranges, range_count);
+    }
+}
+
 static void moe_cache_invalidate(const void * base, size_t size) {
     if (!base || size == 0 ||
         g_session_count.load(std::memory_order_acquire) == 0) {
@@ -3402,6 +3585,90 @@ static size_t moe_cache_trim_session(
                 physical_device, freed >> 20);
     }
     return freed;
+}
+
+extern "C" int ggml_moe_cache_test_mixed_route_bundle_pin_guard(void) {
+    moe_cache_shadow_tracker shadow;
+    moe_cache_pool pool;
+    pool.shadow = &shadow;
+    pool.slots.resize(2);
+    pool.lru_head = 0;
+    pool.lru_tail = 1;
+
+    const ggml_moe_expert_key pinned_bundle = {71, 1};
+    const ggml_moe_expert_key free_bundle = {71, 2};
+    shadow.bundles.emplace(
+        pinned_bundle, moe_cache_shadow_bundle{UINT8_C(0x7), 1});
+    shadow.bundles.emplace(
+        free_bundle, moe_cache_shadow_bundle{UINT8_C(0x7), 0});
+    pool.slots[0].state = moe_cache_slot_state::valid;
+    pool.slots[0].next = 1;
+    pool.slots[0].shadow_managed = true;
+    pool.slots[0].shadow_part = 2; // down candidate; gate/up sibling is pinned
+    pool.slots[0].shadow_bundle = pinned_bundle;
+    pool.slots[1].state = moe_cache_slot_state::valid;
+    pool.slots[1].prev = 0;
+    pool.slots[1].shadow_managed = true;
+    pool.slots[1].shadow_part = 0;
+    pool.slots[1].shadow_bundle = free_bundle;
+
+    return moe_cache_select_replacement(pool) == 1 &&
+        shadow.bundle_pin_skips == 1;
+}
+
+extern "C" int ggml_moe_cache_test_per_role_atomic_eviction(void) {
+    moe_cache_shadow_tracker shadow;
+    const ggml_moe_expert_store_config config = {3, 60, 0};
+    shadow.store = ggml_moe_expert_store_create(&config);
+    if (!shadow.store) {
+        return 0;
+    }
+    moe_cache_pool pool;
+    pool.shadow = &shadow;
+    pool.n_slots = 3;
+    pool.slots.resize(3);
+    const ggml_moe_expert_part parts[] = {
+        {GGML_MOE_EXPERT_PART_GATE, 20},
+        {GGML_MOE_EXPERT_PART_UP, 20},
+        {GGML_MOE_EXPERT_PART_DOWN, 20},
+    };
+    for (int role = 0; role < 3; role++) {
+        const ggml_moe_expert_key bundle = {72, role};
+        if (ggml_moe_expert_store_register(
+                    shadow.store, bundle, parts, 3) !=
+                GGML_MOE_EXPERT_STORE_OK) {
+            return 0;
+        }
+        ggml_moe_expert_store_ticket ticket = {};
+        if (ggml_moe_expert_store_begin_upload(
+                    shadow.store, bundle, role, &ticket) !=
+                GGML_MOE_EXPERT_STORE_OK ||
+            ggml_moe_expert_store_complete(shadow.store, &ticket) !=
+                GGML_MOE_EXPERT_STORE_OK) {
+            return 0;
+        }
+        shadow.bundles.emplace(
+            bundle, moe_cache_shadow_bundle{UINT8_C(0x7), 0});
+        moe_cache_slot & slot = pool.slots[role];
+        slot.key = {(const void *)(uintptr_t)(100 + role), role};
+        slot.state = moe_cache_slot_state::valid;
+        slot.shadow_managed = true;
+        slot.shadow_part = (uint8_t)role;
+        slot.shadow_bundle = bundle;
+        pool.map.emplace(slot.key, role);
+        moe_cache_lru_push_back(pool, role);
+    }
+    for (int role = 0; role < 3; role++) {
+        moe_cache_slot_reset(
+            pool, role, false, moe_cache_slot_reset_reason::replacement);
+    }
+    struct ggml_moe_expert_store_snapshot state = {};
+    return ggml_moe_expert_store_snapshot(shadow.store, &state) ==
+            GGML_MOE_EXPERT_STORE_OK &&
+        state.device_releases_completed == 3 &&
+        shadow.replacement_releases[0] == 1 &&
+        shadow.replacement_releases[1] == 1 &&
+        shadow.replacement_releases[2] == 1;
 }
 
 extern "C" size_t ggml_moe_cache_trim(int device) {

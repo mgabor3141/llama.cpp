@@ -4,10 +4,11 @@ set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 BIN=${BIN:-$ROOT/build-exclusive-store-cuda/bin/llama-server}
 MODEL=${MODEL:-/opt/ai/cache/llama.cpp/olmoe-1b-7b-q4km/olmoe-1b-7b-0924-instruct-q4_k_m.gguf}
+MODEL_SHA256=${MODEL_SHA256:-8c310f1435a1222338fd2d3d974975be9cd908180b644bab0c2a94da1ac32f3f}
 PORT=${PORT:-8014}
 OUT=${OUT:-/tmp/olmoe-atomic-shadow}
 mkdir -p "$OUT"
-rm -f "$OUT/server.log" "$OUT/process-ready.txt" "$OUT/process-after.txt"
+rm -f "$OUT/server.log" "$OUT/process-ready.txt" "$OUT/process-after.txt" "$OUT/manifest.txt"
 
 if [[ ! -x "$BIN" || ! -f "$MODEL" ]]; then
     echo "missing BIN=$BIN or MODEL=$MODEL" >&2
@@ -17,6 +18,65 @@ if [[ $(awk 'NR > 1 { count++ } END { print count + 0 }' /proc/swaps) != 0 ]]; t
     echo "validation requires a host with no active swap devices" >&2
     exit 1
 fi
+if ! git -C "$ROOT" diff --quiet || ! git -C "$ROOT" diff --cached --quiet; then
+    echo "validation requires a clean source revision" >&2
+    exit 1
+fi
+
+SOURCE_REV=$(git -C "$ROOT" rev-parse HEAD)
+SOURCE_SHORT=$(git -C "$ROOT" rev-parse --short=9 HEAD)
+BIN_SHA256=$(sha256sum "$BIN" | awk '{print $1}')
+BIN_DIR=$(dirname -- "$BIN")
+RUNTIME_LIBS=(libggml-base.so libggml-cuda.so libllama.so libllama-server-impl.so)
+for library in "${RUNTIME_LIBS[@]}"; do
+    [[ -f "$BIN_DIR/$library" ]] || {
+        echo "missing runtime library $BIN_DIR/$library" >&2
+        exit 1
+    }
+done
+ACTUAL_MODEL_SHA256=$(sha256sum "$MODEL" | awk '{print $1}')
+VERSION_OUTPUT=$("$BIN" --version 2>&1)
+[[ $ACTUAL_MODEL_SHA256 == "$MODEL_SHA256" ]] || {
+    echo "model SHA256 mismatch" >&2
+    exit 1
+}
+grep -q "$SOURCE_SHORT" <<<"$VERSION_OUTPUT" || {
+    echo "binary version does not identify source revision $SOURCE_SHORT" >&2
+    exit 1
+}
+
+SERVER_ARGS=(
+    --model "$MODEL" --host 127.0.0.1 --port "$PORT"
+    --ctx-size 2048 --parallel 1 --batch-size 512 --ubatch-size 128
+    --threads 16 --threads-batch 16
+    --gpu-layers all --split-mode none --main-gpu 0 --fit off
+    --cpu-moe --moe-cache 128 --load-mode none --metrics --no-warmup
+    --cache-ram 0 --log-verbosity 4 --log-timestamps
+)
+{
+    echo "started_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "source_revision=$SOURCE_REV"
+    echo "source_describe=$(git -C "$ROOT" describe --always --dirty)"
+    echo "binary=$BIN"
+    echo "binary_sha256=$BIN_SHA256"
+    printf 'binary_version=%q\n' "$VERSION_OUTPUT"
+    for library in "${RUNTIME_LIBS[@]}"; do
+        library_path=$(readlink -f "$BIN_DIR/$library")
+        echo "runtime_library=$library_path sha256=$(sha256sum "$library_path" | awk '{print $1}')"
+    done
+    echo "runtime_ldd_begin"
+    ldd "$BIN"
+    echo "runtime_ldd_end"
+    echo "model=$MODEL"
+    echo "model_sha256=$ACTUAL_MODEL_SHA256"
+    echo "expected_model_sha256=$MODEL_SHA256"
+    echo "expected_architecture=olmoe"
+    printf 'command=CUDA_VISIBLE_DEVICES=0 GGML_CUDA_MOE_EXPERT_STORE_SHADOW=1 %q' "$BIN"
+    printf ' %q' "${SERVER_ARGS[@]}"
+    echo
+    echo "uname=$(uname -a)"
+    nvidia-smi --query-gpu=name,uuid,driver_version --format=csv,noheader 2>/dev/null || true
+} >"$OUT/manifest.txt"
 
 cleanup() {
     if [[ -n ${PID:-} ]] && kill -0 "$PID" 2>/dev/null; then
@@ -27,14 +87,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 CUDA_VISIBLE_DEVICES=0 GGML_CUDA_MOE_EXPERT_STORE_SHADOW=1 \
-"$BIN" \
-    --model "$MODEL" --host 127.0.0.1 --port "$PORT" \
-    --ctx-size 2048 --parallel 1 --batch-size 512 --ubatch-size 128 \
-    --threads 16 --threads-batch 16 \
-    --gpu-layers all --split-mode none --main-gpu 0 --fit off \
-    --cpu-moe --moe-cache 128 --load-mode none --metrics --no-warmup \
-    --cache-ram 0 --log-verbosity 4 --log-timestamps \
-    >"$OUT/server.log" 2>&1 &
+"$BIN" "${SERVER_ARGS[@]}" >"$OUT/server.log" 2>&1 &
 PID=$!
 
 ready=0
@@ -82,14 +135,30 @@ ready_major=$(after_value majflt "$OUT/process-ready.txt")
 after_major=$(after_value majflt "$OUT/process-after.txt")
 ready_reads=$(after_value read_bytes "$OUT/process-ready.txt")
 after_reads=$(after_value read_bytes "$OUT/process-after.txt")
+for value in "$ready_major" "$after_major" "$ready_reads" "$after_reads"; do
+    [[ $value =~ ^[0-9]+$ ]] || {
+        echo "missing or non-numeric process I/O/fault field" >&2
+        exit 1
+    }
+done
 [[ $ready_major == "$after_major" ]] || { echo "post-readiness major faults increased" >&2; exit 1; }
 [[ $ready_reads == "$after_reads" ]] || { echo "post-readiness disk reads increased" >&2; exit 1; }
 grep -q '^VmSwap:[[:space:]]*0 kB' "$OUT/process-after.txt"
 grep -q '^model_mappings=0$' "$OUT/process-after.txt"
-grep -Eq 'expert inventory model=[0-9]+ groups=[1-9][0-9]* bundles=[1-9][0-9]*' "$OUT/server.log"
+grep -Eq 'general\.architecture .* = olmoe|arch[[:space:]]*= olmoe' "$OUT/server.log"
+grep -Eq 'expert inventory model=[0-9]+ groups=16 bundles=1024 parts=48 .*rejected=0' "$OUT/server.log"
 grep -Eq 'expert-store-shadow .*atomic-complete=[1-9][0-9]*' "$OUT/server.log"
-grep -Eq 'expert-store-shadow .*replacement-release=[1-9][0-9]*' "$OUT/server.log"
+grep -Eq 'expert-store-shadow .*replacement-gate=[1-9][0-9]*' "$OUT/server.log"
+grep -Eq 'expert-store-shadow .*replacement-up=[1-9][0-9]*' "$OUT/server.log"
+grep -Eq 'expert-store-shadow .*replacement-down=[1-9][0-9]*' "$OUT/server.log"
 grep -Eq '\[moe-cache\].*hits=[1-9][0-9]*/.*evictions=[1-9][0-9]*' "$OUT/server.log"
 ! grep -q 'atomic expert-store shadow disabled' "$OUT/server.log"
+{
+    echo "completed_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "validated_inventory=groups:16,bundles:1024,parts:48,rejected:0"
+    echo "post_readiness_read_bytes=$ready_reads->$after_reads"
+    echo "post_readiness_majflt=$ready_major->$after_major"
+    echo "artifacts=manifest.txt,server.log,process-ready.txt,process-after.txt,request-summary.json,response-1.json,response-2.json,response-3.json"
+} >>"$OUT/manifest.txt"
 
 echo "OLMoE atomic shadow validation passed; results: $OUT"

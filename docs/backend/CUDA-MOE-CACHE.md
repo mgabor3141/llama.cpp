@@ -51,7 +51,7 @@ Common applications report an explicit or cache-aware-fit-selected mode at norma
 
 The cache never transfers a missing expert synchronously for the current matvec. The miss stays on the CPU, and a bounded background request may populate the expert for a later use.
 
-An experimental expert-store state machine can shadow the current cache by setting `GGML_CUDA_MOE_EXPERT_STORE_SHADOW=1`. The model loader registers routed gate/up/down tensors for OLMoE and DeepSeek V4 from their tensor fields and architecture enum, assigning a stable model-serial/layer/expert identity. A group is eligible only when all three tensors have matching type, expert count and stride, matching gate/up shapes, and a transposed down shape; shared experts and rejected groups remain unmanaged. CUDA tracks the three existing projection slots and marks one logical bundle resident only while all parts are resident. Logical fixed-slot capacity is the projection pool slot count divided by three. Teardown logs monotonic `expert-store-shadow` atomic-completion, replacement-release, and failure counters. This mode deliberately does not release, decommit, or unmap host expert bytes, so all existing prefill, decode-miss, and fallback behavior is unchanged.
+An experimental expert-store state machine can shadow the current cache by setting `GGML_CUDA_MOE_EXPERT_STORE_SHADOW=1`. The model loader classifies routed gate/up/down tensors for OLMoE and DeepSeek V4 from their tensor fields and architecture enum, verifies available tensor names against those fields, and assigns a stable model-serial/layer/expert identity. A group is eligible only when all three roles have matching expert counts, matching gate/up shapes, and a transposed down shape. Role types and byte strides may differ, as in OLMoE Q4_K gate/up with Q6_K down; each role retains exact type and byte accounting. Shared experts and malformed groups remain unmanaged. CUDA tracks the three existing projection slots across heterogeneous pools and marks one logical bundle resident only while all parts are resident. Teardown logs monotonic `expert-store-shadow` atomic-completion, per-role replacement-release, model-cleanup, bundle-pin-skip, and failure counters. This mode deliberately does not release, decommit, or unmap host expert bytes, so all existing prefill, decode-miss, and fallback behavior is unchanged.
 
 By default:
 
@@ -174,13 +174,13 @@ The scheduler binds its cache session only while it computes a graph. Within one
 
 A two-slot DeepSeek server test generated unrelated Saturn and photosynthesis answers concurrently. Both responses were complete, coherent, and isolated, with no deadlock, row leakage, or cache failure. This complements the model-free concurrent-node and nested-session tests.
 
-Valid slots are pinned for the lifetime of a node. Miss rows remain in the normal CPU work set. Hit rows are removed from that set only after the complete GPU dispatch has been accepted.
+Valid slots are pinned for the lifetime of a node. In atomic shadow mode, each physical pin also increments the logical bundle reader count; replacement skips every sibling slot while any role has a live reader. Miss rows remain in the normal CPU work set. Hit rows are removed from that set only after the complete GPU dispatch has been accepted.
 
 If dispatch fails, every planned hit row is restored to the CPU work set before worker threads begin. If collection fails, every skipped row is recomputed with the stock CPU helper. A fatal CUDA cache error disables and trims the affected device, after which nodes continue on CPU.
 
 CUDA output can differ slightly from CPU output because the hit path uses CUDA activation quantization and matvec arithmetic. Do not expect bit-identical logits or token streams. In particular, a small rounding difference can change a near-tie greedy token.
 
-Public writes to a cached host weight buffer invalidate the affected byte range before the write begins. Invalidation cancels overlapping queued fills, waits for overlapping active reads and transfers, and removes overlapping slots and demand records. The same process runs before a host allocation is released or stops being a weight buffer. Callers must still obey the normal backend synchronization rules when mutating a weight used by concurrent graph execution. Scheduler teardown stops admission, cancels queued work, waits for active graph scopes and nodes, joins fill workers, and then frees device storage.
+Public writes to a cached host weight buffer invalidate the affected byte range before the write begins. Invalidation cancels overlapping queued fills, waits for overlapping active reads and transfers, and removes overlapping slots and demand records. Model inventory unregister additionally publishes its stable serial and all part ranges synchronously. Persistent CUDA sessions drain matching queue/inflight work, remove every physical slot, and unregister all matching shadow bundles, including already-evicted HOST-only metadata, before model buffers are destroyed. Callers must still obey the normal backend synchronization rules when mutating a weight used by concurrent graph execution. Scheduler teardown stops admission, cancels queued work, waits for active graph scopes and nodes, joins fill workers, and then frees device storage.
 
 The normal CUDA allocator may trim an active expert cache as a last attempt to satisfy an allocation. Trimming frees all cache storage on that device and leaves it disabled for the rest of the session. Device scratch growth also retries once after releasing the superseded scratch allocation when replacement overlap causes an out-of-memory result. A session becomes permanently dormant when no nonzero device budget remains, or when `auto` drops below two devices that satisfy its slab floor; any remaining cache devices are then trimmed as well.
 
@@ -219,7 +219,7 @@ CUDA_VISIBLE_DEVICES=0 ./build/bin/test-moe-cache
 CUDA_VISIBLE_DEVICES=0 GGML_CUDA_MOE_EXPERT_STORE_SHADOW=1 ./build/bin/test-moe-cache
 ```
 
-CTest also registers the second invocation as `test-moe-cache-shadow`. A real no-mmap OLMoE validation, including post-readiness disk-read and major-fault checks, is available as `pocs/exclusive-store/validate-olmoe-shadow.sh`.
+CTest also registers the second invocation as `test-moe-cache-shadow`. A real no-mmap OLMoE validation is available as `pocs/exclusive-store/validate-olmoe-shadow.sh`. It requires the expected 16 groups/1024 bundles/48 parts with zero rejection, checks post-readiness disk reads and major faults, and retains a manifest containing the exact clean source revision, matching binary version and SHA256, model SHA256 and architecture, launch command, host/GPU provenance, and artifact list.
 
 ## Benchmarking
 

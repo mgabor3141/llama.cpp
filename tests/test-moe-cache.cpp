@@ -3,6 +3,7 @@
 #include "../ggml/src/ggml-backend-impl.h"
 #include "../ggml/src/ggml-backend-moe-cache.h"
 #include "../ggml/src/ggml-moe-expert-store.h"
+#include "../ggml/src/ggml-cuda/moe-cache.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -80,7 +81,7 @@ static void log_callback(enum ggml_log_level level, const char * text, void * us
         capture.expert_store_shadow_failed |=
             strstr(text, "atomic expert-store shadow disabled") != nullptr ||
             strstr(text, "atomic expert-store shadow unavailable") != nullptr;
-        if (strstr(text, "expert-store-shadow pool=") != nullptr) {
+        if (strstr(text, "expert-store-shadow ") != nullptr) {
             capture.expert_store_shadow_stats += text;
         }
     }
@@ -735,7 +736,7 @@ static bool run_atomic_bundle_shadow(
         log_capture & capture) {
     const char * shadow = getenv("GGML_CUDA_MOE_EXPERT_STORE_SHADOW");
     if (!shadow || strcmp(shadow, "1") != 0) {
-        printf("cache-atomic-bundle: SKIP (shadow disabled)\n");
+        printf("cache-atomic-mixed-route: SKIP (shadow disabled)\n");
         return true;
     }
     constexpr int routes = (int)(n_expert / n_used);
@@ -807,11 +808,87 @@ static bool run_atomic_bundle_shadow(
         has_positive_field(log, "replacement-release=") &&
         has_positive_field(log, "evictions=");
     if (!observed) {
-        fprintf(stderr, "cache-atomic-bundle: atomic shadow activity was incomplete\n%s",
+        fprintf(stderr, "cache-atomic-mixed-route: atomic shadow activity was incomplete\n%s",
                 log.c_str());
     }
-    printf("cache-atomic-bundle: %s\n", ok && observed ? "OK" : "FAIL");
+    printf("cache-atomic-mixed-route: %s\n", ok && observed ? "OK" : "FAIL");
     return ok && observed;
+}
+
+static bool run_shadow_model_churn(
+        ggml_backend_t cuda,
+        ggml_backend_t cpu,
+        test_graph & graph,
+        ggml_tensor * ids,
+        int * owner,
+        const ggml_moe_expert_inventory_group & group,
+        log_capture & capture) {
+    const char * shadow = getenv("GGML_CUDA_MOE_EXPERT_STORE_SHADOW");
+    if (!shadow || strcmp(shadow, "1") != 0) {
+        printf("cache-shadow-model-churn: SKIP (shadow disabled)\n");
+        return true;
+    }
+    configure_cache(nullptr);
+    set_env("GGML_CUDA_MOE_CACHE_BUDGET_MB", "2");
+    capture.clear();
+    ggml_backend_t backends[] = {cuda, cpu};
+    ggml_backend_sched_t scheduler = ggml_backend_sched_new(
+            backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, false);
+    bool ok = scheduler &&
+        ggml_backend_sched_alloc_graph(scheduler, graph.graph);
+    auto drive = [&] {
+        for (int step = 0; ok && step < max_steps; step++) {
+            const int route = step % (int)(n_expert / n_used);
+            const int32_t route_ids[n_used] = {
+                (int32_t)(route * n_used),
+                (int32_t)(route * n_used + 1),
+            };
+            ggml_backend_tensor_set(ids, route_ids, 0, sizeof(route_ids));
+            ok &= ggml_backend_sched_graph_compute(scheduler, graph.graph) ==
+                GGML_STATUS_SUCCESS;
+            if (step >= 64) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+    };
+    drive();
+
+    struct ggml_moe_expert_inventory_snapshot before = {};
+    ok &= ggml_moe_expert_inventory_snapshot(owner, &before) ==
+        GGML_MOE_EXPERT_STORE_OK;
+    ok &= ggml_moe_expert_inventory_unregister_model(owner) ==
+        GGML_MOE_EXPERT_STORE_OK;
+    ok &= ggml_moe_expert_inventory_register(&group) ==
+        GGML_MOE_EXPERT_STORE_OK;
+    struct ggml_moe_expert_inventory_snapshot after = {};
+    ok &= ggml_moe_expert_inventory_snapshot(owner, &after) ==
+        GGML_MOE_EXPERT_STORE_OK;
+    ok &= before.model_serial != after.model_serial;
+    drive();
+    ok &= ggml_moe_expert_inventory_unregister_model(owner) ==
+        GGML_MOE_EXPERT_STORE_OK;
+
+    if (scheduler) {
+        ggml_backend_sched_free(scheduler);
+    }
+    const std::string log = capture.get();
+    const bool observed =
+        has_positive_field(log, "atomic-complete=") &&
+        max_field_value(log, "model-cleanups=") >= 2 &&
+        log.find("bundles=0") != std::string::npos &&
+        log.find("atomic expert-store shadow disabled") == std::string::npos;
+    ok &= observed;
+    // Leave the shared fixture registered for the remaining test teardown.
+    ok &= ggml_moe_expert_inventory_register(&group) ==
+        GGML_MOE_EXPERT_STORE_OK;
+    const int32_t initial_ids[n_used] = {0, 1};
+    ggml_backend_tensor_set(ids, initial_ids, 0, sizeof(initial_ids));
+    if (!observed) {
+        fprintf(stderr, "cache-shadow-model-churn cleanup was incomplete\n%s",
+                log.c_str());
+    }
+    printf("cache-shadow-model-churn: %s\n", ok ? "OK" : "FAIL");
+    return ok;
 }
 
 static bool run_multi_token_scenario(
@@ -3222,6 +3299,16 @@ int main() {
     }
 
     bool ok = run_capability_queries(cuda_device, cpu);
+    const bool mixed_route_pin_ok =
+        ggml_moe_cache_test_mixed_route_bundle_pin_guard() != 0;
+    printf("cache-mixed-route-bundle-pin: %s\n",
+            mixed_route_pin_ok ? "OK" : "FAIL");
+    ok &= mixed_route_pin_ok;
+    const bool per_role_eviction_ok =
+        ggml_moe_cache_test_per_role_atomic_eviction() != 0;
+    printf("cache-per-role-atomic-eviction: %s\n",
+            per_role_eviction_ok ? "OK" : "FAIL");
+    ok &= per_role_eviction_ok;
     ok &= run_invalidation_hook_coverage(cpu);
     ok &= run_scenario("cache-hit", nullptr, cuda, cpu, graph, reference, capture);
     ok &= run_scenario(
@@ -3233,6 +3320,9 @@ int main() {
     ok &= run_scenario("slab-fallback", "slab", cuda, cpu, graph, reference, capture);
     ok &= run_atomic_bundle_shadow(
             cuda, cpu, atomic_bundle_graph, ids, capture);
+    ok &= run_shadow_model_churn(
+            cuda, cpu, atomic_bundle_graph, ids,
+            &inventory_owner, inventory_group, capture);
     ok &= run_scenario(
             "cache-fused-swiglu", nullptr, cuda, cpu,
             fused_graph, fused_reference, capture,
@@ -3378,6 +3468,7 @@ int main() {
                 has_positive_field(stats, "atomic-complete=") &&
                 has_positive_field(stats, "release-complete=") &&
                 has_positive_field(stats, "replacement-release=") &&
+                has_positive_field(stats, "model-cleanups=") &&
                 has_positive_field(stats, "insert-failure-part-rollback=");
             printf("cache-expert-store-shadow: %s\n", shadow_ok ? "OK" : "FAIL");
             if (!shadow_ok) {

@@ -1679,18 +1679,22 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     if (inventory_supported) {
         auto inventory_part = [](ggml_tensor * tensor,
-                                 ggml_moe_expert_part_role role) {
+                                 ggml_moe_expert_inventory_field field) {
             ggml_moe_expert_inventory_part result = {};
-            if (tensor) {
-                result.role = role;
-                result.tensor = tensor;
-                result.data = tensor->data;
-                result.tensor_bytes = ggml_nbytes(tensor);
-                result.expert_size = tensor->nb[2];
-                result.n_in = tensor->ne[0];
-                result.n_out = tensor->ne[1];
-                result.n_expert = tensor->ne[2];
-                result.type = tensor->type;
+            const ggml_moe_expert_store_status status =
+                ggml_moe_expert_inventory_make_part(
+                    field, tensor, tensor ? tensor->data : nullptr,
+                    tensor ? tensor->name : nullptr,
+                    tensor ? ggml_nbytes(tensor) : 0,
+                    tensor ? tensor->nb[2] : 0,
+                    tensor ? tensor->ne[0] : 0,
+                    tensor ? tensor->ne[1] : 0,
+                    tensor ? tensor->ne[2] : 0,
+                    tensor ? tensor->type : -1, &result);
+            if (status != GGML_MOE_EXPERT_STORE_OK) {
+                // Preserve atomic rejected-group accounting rather than
+                // allowing a name/field mismatch to register by shape alone.
+                result.role = GGML_MOE_EXPERT_PART_OTHER;
             }
             return result;
         };
@@ -1705,9 +1709,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 continue;
             }
             const std::array<ggml_moe_expert_inventory_part, 3> parts = {
-                inventory_part(layer.ffn_gate_exps, GGML_MOE_EXPERT_PART_GATE),
-                inventory_part(layer.ffn_up_exps,   GGML_MOE_EXPERT_PART_UP),
-                inventory_part(layer.ffn_down_exps, GGML_MOE_EXPERT_PART_DOWN),
+                inventory_part(layer.ffn_gate_exps,
+                    GGML_MOE_EXPERT_INVENTORY_FIELD_FFN_GATE_EXPS),
+                inventory_part(layer.ffn_up_exps,
+                    GGML_MOE_EXPERT_INVENTORY_FIELD_FFN_UP_EXPS),
+                inventory_part(layer.ffn_down_exps,
+                    GGML_MOE_EXPERT_INVENTORY_FIELD_FFN_DOWN_EXPS),
             };
             const ggml_moe_expert_inventory_group group = {
                 this, inventory_arch, layer_index, parts.data(), parts.size(),

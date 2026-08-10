@@ -226,6 +226,12 @@ enum ggml_moe_expert_inventory_arch {
     GGML_MOE_EXPERT_INVENTORY_ARCH_DEEPSEEK4,
 };
 
+enum ggml_moe_expert_inventory_field {
+    GGML_MOE_EXPERT_INVENTORY_FIELD_FFN_GATE_EXPS = 0,
+    GGML_MOE_EXPERT_INVENTORY_FIELD_FFN_UP_EXPS,
+    GGML_MOE_EXPERT_INVENTORY_FIELD_FFN_DOWN_EXPS,
+};
+
 struct ggml_moe_expert_inventory_part {
     enum ggml_moe_expert_part_role role;
     const void * tensor;
@@ -237,6 +243,22 @@ struct ggml_moe_expert_inventory_part {
     int64_t n_expert;
     int32_t type;
 };
+
+// Classifies a loader-owned tensor field into its role and, when a non-empty
+// tensor name is available, verifies that the name agrees with the field.
+// This catches accidental gate/up/down field swaps before registration.
+GGML_API enum ggml_moe_expert_store_status ggml_moe_expert_inventory_make_part(
+        enum ggml_moe_expert_inventory_field field,
+        const void * tensor,
+        const void * data,
+        const char * tensor_name,
+        size_t tensor_bytes,
+        size_t expert_size,
+        int64_t n_in,
+        int64_t n_out,
+        int64_t n_expert,
+        int32_t type,
+        struct ggml_moe_expert_inventory_part * result);
 
 struct ggml_moe_expert_inventory_group {
     const void * model;
@@ -259,6 +281,7 @@ struct ggml_moe_expert_inventory_lookup {
     size_t bundle_bytes;
     const void * part_data[3];
     size_t part_bytes[3];
+    int32_t part_types[3];
 };
 
 struct ggml_moe_expert_inventory_snapshot {
@@ -272,8 +295,9 @@ struct ggml_moe_expert_inventory_snapshot {
 };
 
 // A group is exclusive-eligible only when it contains exactly one gate, up,
-// and down tensor with matching type, expert count/stride, gate/up shape, and
-// transposed down shape. Invalid groups are rejected without partial binding.
+// and down tensor with matching expert count, matching gate/up shape, and a
+// transposed down shape. Types and per-expert byte strides are role-specific.
+// Invalid groups are rejected without partial binding.
 GGML_API enum ggml_moe_expert_store_status ggml_moe_expert_inventory_register(
         const struct ggml_moe_expert_inventory_group * group);
 GGML_API enum ggml_moe_expert_store_status ggml_moe_expert_inventory_unregister_model(
@@ -285,6 +309,24 @@ GGML_API enum ggml_moe_expert_store_status ggml_moe_expert_inventory_lookup(
 GGML_API enum ggml_moe_expert_store_status ggml_moe_expert_inventory_snapshot(
         const void * model,
         struct ggml_moe_expert_inventory_snapshot * result);
+
+struct ggml_moe_expert_inventory_range {
+    const void * data;
+    size_t bytes;
+};
+
+typedef void (*ggml_moe_expert_inventory_unregister_callback)(
+        uint64_t model_serial,
+        const struct ggml_moe_expert_inventory_range * ranges,
+        size_t range_count,
+        void * user_data);
+
+// Installs the process-wide backend cleanup callback. Unregister removes all
+// lookup bindings first, then invokes the callback synchronously before model
+// buffers may be destroyed. Passing NULL removes the callback.
+GGML_API void ggml_moe_expert_inventory_set_unregister_callback(
+        ggml_moe_expert_inventory_unregister_callback callback,
+        void * user_data);
 
 #ifdef __cplusplus
 }
