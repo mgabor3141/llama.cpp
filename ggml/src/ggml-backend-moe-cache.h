@@ -98,7 +98,8 @@ struct ggml_moe_static_model_desc {
 struct ggml_moe_cache_api {
     const void * owner;
     // Called before a dynamic provider is unloaded. Implementations remove
-    // process-global callbacks after all sessions have been destroyed.
+    // process-global callbacks after all sessions have been destroyed; an
+    // implementation must not return if live device authority prevents unload.
     void (*shutdown)(void);
 
     int (*query_config)(int automatic, size_t budget_mib, struct ggml_moe_cache_config * config);

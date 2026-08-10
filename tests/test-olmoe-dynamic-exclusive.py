@@ -78,6 +78,22 @@ def max_log_field(text, field):
     return max(values, default=0)
 
 
+def dynamic_teardown_metrics(text):
+    matches = re.findall(
+        r"dynamic-exclusive teardown-attempted=(\d+) teardown-restored=(\d+) "
+        r"teardown-failures=(\d+) teardown-device-authoritative=(\d+)", text)
+    if not matches:
+        return None
+    values = [tuple(int(value) for value in match) for match in matches]
+    return {
+        "summaries": len(values),
+        "attempted": sum(value[0] for value in values),
+        "restored": sum(value[1] for value in values),
+        "failures": sum(value[2] for value in values),
+        "device_authoritative": sum(value[3] for value in values),
+    }
+
+
 def prompts():
     topics = [
         "CPU bandwidth, PCIe latency, GPU capacity, and expert locality",
@@ -233,7 +249,7 @@ def run_variant(args, label, budget, port):
         "released_bytes": max_log_field(text, "released-bytes="),
         "resident_bundles": max_log_field(text, "resident="),
         "failures": max_log_field(text, "failures="),
-        "restore_failures": max_log_field(text, "restore-failures="),
+        "dynamic_teardown": dynamic_teardown_metrics(text),
     }
     (out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     return result
@@ -327,7 +343,7 @@ def run_perplexity_variant(args, label, budget, corpus):
         "budget_mib": budget,
         "perplexity": float(matches[-1]),
         "failures": max_log_field(completed.stdout, "failures="),
-        "restore_failures": max_log_field(completed.stdout, "restore-failures="),
+        "dynamic_teardown": dynamic_teardown_metrics(completed.stdout),
         "managed_gpu_rows": max_log_field(completed.stdout, "managed-gpu="),
         "command": command,
     }
@@ -349,10 +365,16 @@ def validate(args, results, perplexities):
         divergences[item["label"]] = token_divergence(off, item)
         if item["exchanges"] < 20:
             errors.append(f"{item['label']}: only {item['exchanges']} exchanges")
-        if item["failures"] != 0 or item["restore_failures"] != 0:
-            errors.append(
-                f"{item['label']}: failures={item['failures']} "
-                f"restore-failures={item['restore_failures']}")
+        teardown = item.get("dynamic_teardown")
+        if teardown is None:
+            errors.append(f"{item['label']}: dynamic teardown summary is absent")
+        elif (teardown["summaries"] != 1 or teardown["attempted"] <= 0 or
+              teardown["restored"] != teardown["attempted"] or
+              teardown["failures"] != 0 or
+              teardown["device_authoritative"] != 0):
+            errors.append(f"{item['label']}: invalid dynamic teardown {teardown}")
+        if item["failures"] != 0:
+            errors.append(f"{item['label']}: failures={item['failures']}")
         if item["peak_swap"] != 0:
             errors.append(f"{item['label']}: used {item['peak_swap']} bytes of swap")
         if item["major_fault_delta"] != 0:
@@ -389,8 +411,16 @@ def validate(args, results, perplexities):
                 "perplexity": item["perplexity"],
                 "relative_delta_from_off": relative,
             }
-            if item["failures"] or item["restore_failures"]:
-                errors.append(f"ppl-{item['label']}: provider/restore failure")
+            teardown = item.get("dynamic_teardown")
+            if item["failures"]:
+                errors.append(f"ppl-{item['label']}: provider failure")
+            if item is not perplexities[0] and (
+                    teardown is None or teardown["summaries"] != 1 or
+                    teardown["attempted"] <= 0 or
+                    teardown["restored"] != teardown["attempted"] or
+                    teardown["failures"] != 0 or
+                    teardown["device_authoritative"] != 0):
+                errors.append(f"ppl-{item['label']}: invalid dynamic teardown {teardown}")
             if item is not perplexities[0] and item["managed_gpu_rows"] <= 0:
                 errors.append(f"ppl-{item['label']}: no GPU-authoritative rows exercised")
             if item is not perplexities[0] and relative > args.perplexity_relative_tolerance:
@@ -424,17 +454,18 @@ def main():
     parser.add_argument("--load-timeout", type=int, default=180)
     parser.add_argument("--perplexity-timeout", type=int, default=900)
     parser.add_argument("--cuda-visible-devices", default="0")
+    parser.add_argument("--dynamic-repeats", type=int, default=2,
+                        help="dynamic runs per budget (use 1 for a short teardown gate)")
     parser.add_argument("--reuse-server-results", action="store_true",
                         help="reuse existing per-variant result.json files and rerun quality/PPL gates")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    variants = [
-        ("cache-off", None),
-        ("dynamic-256-a", 256),
-        ("dynamic-256-b", 256),
-        ("dynamic-512-a", 512),
-        ("dynamic-512-b", 512),
-    ]
+    if args.dynamic_repeats < 1 or args.dynamic_repeats > 26:
+        parser.error("--dynamic-repeats must be in 1..26")
+    variants = [("cache-off", None)]
+    for budget in (256, 512):
+        for repeat in range(args.dynamic_repeats):
+            variants.append((f"dynamic-{budget}-{chr(ord('a') + repeat)}", budget))
     if args.reuse_server_results:
         results = [json.loads((args.output / label / "result.json").read_text())
                    for label, _ in variants]

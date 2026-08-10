@@ -185,6 +185,7 @@ struct moe_cache_shadow_tracker {
     bool static_failed = false;
     int logical_device = -1;
     uint64_t static_bundles_released = 0;
+    uint64_t static_restore_attempts = 0;
     uint64_t static_bundles_restored = 0;
     uint64_t static_restore_failures = 0;
     size_t static_logical_bytes = 0;
@@ -1432,6 +1433,7 @@ static bool moe_cache_static_restore_bundle(
     if (!bundle.host_released) {
         return true;
     }
+    shadow.static_restore_attempts++;
     ggml_moe_expert_store_ticket download = {};
     ggml_moe_expert_store_status status =
         ggml_moe_expert_store_begin_download(shadow.store, key, &download);
@@ -3353,6 +3355,42 @@ static void moe_cache_free_device(moe_cache_device & device) {
     device.h_out_cap = 0;
 }
 
+[[noreturn]] static void moe_cache_exclusive_fail_stop(
+        const char * operation) {
+    // This process owns the only complete copy. Returning would permit API
+    // unregister and DSO unload while live authority/callbacks still point at
+    // this provider, so experimental exclusive mode deliberately fails stop.
+    fprintf(stderr, "[moe-cache] FATAL: %s; device authority cannot be surrendered\n",
+            operation);
+    fflush(stderr);
+    GGML_ABORT("%s; device authority cannot be surrendered", operation);
+}
+
+static size_t moe_cache_dynamic_device_authoritative(
+        const moe_cache_device & device) {
+    if (!device.shadow) {
+        return 0;
+    }
+    return std::count_if(
+            device.shadow->bundles.begin(), device.shadow->bundles.end(),
+            [](const auto & item) { return item.second.host_released; });
+}
+
+static void moe_cache_log_dynamic_teardown_restore(
+        const moe_cache_device & device,
+        uint64_t attempts_before, uint64_t restored_before,
+        uint64_t failures_before) {
+    if (!device.shadow || !device.shadow->dynamic_exclusive) {
+        return;
+    }
+    MOE_CACHE_LOG("[moe-cache] CUDA%d dynamic-exclusive teardown-attempted=%llu teardown-restored=%llu teardown-failures=%llu teardown-device-authoritative=%zu\n",
+            device.physical,
+            (unsigned long long)(device.shadow->static_restore_attempts - attempts_before),
+            (unsigned long long)(device.shadow->static_bundles_restored - restored_before),
+            (unsigned long long)(device.shadow->static_restore_failures - failures_before),
+            moe_cache_dynamic_device_authoritative(device));
+}
+
 static void moe_cache_session_destroy(void * opaque) {
     moe_cache_session * session = (moe_cache_session *)opaque;
     if (!session) {
@@ -3385,9 +3423,22 @@ static void moe_cache_session_destroy(void * opaque) {
         if (session->config.dynamic_exclusive) {
             moe_cache_log_shadow_stats(*device_ptr);
         }
-        if (!moe_cache_static_restore_all(*device_ptr)) {
-            MOE_CACHE_LOG("[moe-cache] static-exclusive teardown restore failed; preserving session and device authority\n");
-            return;
+        const uint64_t attempts_before = device_ptr->shadow
+            ? device_ptr->shadow->static_restore_attempts : 0;
+        const uint64_t restored_before = device_ptr->shadow
+            ? device_ptr->shadow->static_bundles_restored : 0;
+        const uint64_t failures_before = device_ptr->shadow
+            ? device_ptr->shadow->static_restore_failures : 0;
+        if (session->config.dynamic_exclusive && device_ptr->shadow &&
+            moe_cache_fail(*session, "dynamic-teardown-restore")) {
+            device_ptr->shadow->inject_restore_failure = true;
+        }
+        const bool restored = moe_cache_static_restore_all(*device_ptr);
+        moe_cache_log_dynamic_teardown_restore(
+                *device_ptr, attempts_before, restored_before, failures_before);
+        if (!restored) {
+            moe_cache_exclusive_fail_stop(
+                    "exclusive teardown restore failed");
         }
     }
 
@@ -6183,8 +6234,8 @@ extern "C" size_t ggml_moe_cache_trim(int device) {
 
 static void moe_cache_shutdown() {
     if (g_session_count.load(std::memory_order_acquire) != 0) {
-        MOE_CACHE_LOG("[moe-cache] provider unload rejected with live sessions\n");
-        return;
+        moe_cache_exclusive_fail_stop(
+                "provider unload attempted with live cache sessions");
     }
     std::lock_guard<std::mutex> lock(g_inventory_callback_mu);
     ggml_moe_expert_inventory_set_unregister_callback(nullptr, nullptr);

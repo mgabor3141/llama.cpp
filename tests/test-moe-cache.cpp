@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +23,7 @@
 
 #if defined(__linux__)
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -127,6 +129,59 @@ static void set_env(const char * name, const char * value) {
     } else {
         unsetenv(name);
     }
+#endif
+}
+
+static bool run_teardown_failstop_subprocess(const char * executable) {
+#if !defined(__linux__)
+    (void)executable;
+    printf("cache-exclusive-teardown-restore-failstop: SKIP (non-Linux)\n");
+    return true;
+#else
+    int output[2] = {-1, -1};
+    if (!executable || pipe(output) != 0) {
+        return false;
+    }
+    const pid_t child = fork();
+    if (child < 0) {
+        close(output[0]);
+        close(output[1]);
+        return false;
+    }
+    if (child == 0) {
+        close(output[0]);
+        dup2(output[1], STDOUT_FILENO);
+        dup2(output[1], STDERR_FILENO);
+        close(output[1]);
+        set_env("GGML_MOE_CACHE_TEST_TEARDOWN_FAIL_CHILD", "1");
+        execl(executable, executable, (char *)nullptr);
+        _exit(127);
+    }
+    close(output[1]);
+    std::string text;
+    char buffer[4096];
+    for (;;) {
+        const ssize_t count = read(output[0], buffer, sizeof(buffer));
+        if (count <= 0) {
+            break;
+        }
+        text.append(buffer, (size_t)count);
+    }
+    close(output[0]);
+    int status = 0;
+    const bool waited = waitpid(child, &status, 0) == child;
+    const bool ok = waited && WIFSIGNALED(status) &&
+        WTERMSIG(status) == SIGABRT &&
+        text.find("FATAL: exclusive teardown restore failed; device authority cannot be surrendered") !=
+            std::string::npos &&
+        text.find("backend unregister/unload continued") == std::string::npos;
+    printf("cache-exclusive-teardown-restore-failstop: %s\n",
+            ok ? "OK" : "FAIL");
+    if (!ok) {
+        fprintf(stderr, "teardown fail-stop subprocess status=%d\n%s",
+                status, text.c_str());
+    }
+    return ok;
 #endif
 }
 
@@ -3855,7 +3910,11 @@ static bool run_static_released_row_boundaries(
         ggml_backend_tensor_get(boundary129.graph.out, reference129.data(), 0,
                 reference129.size() * sizeof(float));
     }
-    configure_cache(nullptr, "8");
+    const bool teardown_fail_child =
+        getenv("GGML_MOE_CACHE_TEST_TEARDOWN_FAIL_CHILD") != nullptr;
+    configure_cache(
+            teardown_fail_child ? "dynamic-teardown-restore" : nullptr,
+            "8");
     set_env("GGML_CUDA_MOE_CACHE_BUDGET_MB", "4");
     set_env("GGML_CUDA_MOE_CACHE_QUEUE", "128");
     set_env("GGML_CUDA_MOE_CACHE_QUEUE_MB", "8");
@@ -3932,6 +3991,14 @@ static bool run_static_released_row_boundaries(
     const std::string dynamic_log = capture.get();
     dynamic_ok &= max_field_value(dynamic_log, "exchanges=") >= 40;
     dynamic_ok &= max_field_value(dynamic_log, "failures=") == 0;
+    const long long teardown_attempted =
+        max_field_value(dynamic_log, "teardown-attempted=");
+    const long long teardown_restored =
+        max_field_value(dynamic_log, "teardown-restored=");
+    dynamic_ok &= teardown_attempted > 0 &&
+        teardown_restored == teardown_attempted &&
+        max_field_value(dynamic_log, "teardown-failures=") == 0 &&
+        max_field_value(dynamic_log, "teardown-device-authoritative=") == 0;
     // Dynamic bundle exchange owns complete logical slots and must never use
     // the legacy per-role physical-pool eviction path.
     dynamic_ok &= max_field_value(dynamic_log, "evictions=") == 0;
@@ -4146,7 +4213,7 @@ static bool run_static_released_row_boundaries(
 
 } // namespace
 
-int main() {
+int main(int argc, char ** argv) {
     log_capture capture;
     ggml_log_set(log_callback, &capture);
 
@@ -4488,6 +4555,16 @@ int main() {
     ok &= dynamic_wave_cap_ok;
     ok &= run_static_inventory_rejection();
     ok &= run_static_released_row_boundaries(cuda, cpu, capture);
+    if (getenv("GGML_MOE_CACHE_TEST_TEARDOWN_FAIL_CHILD")) {
+        // Unreachable under the fail-stop contract. If teardown ever returns,
+        // exercise the formerly dangerous next step and leave an observable
+        // marker for the parent subprocess assertion.
+        ggml_moe_cache_unregister(cuda_reg);
+        fprintf(stderr, "backend unregister/unload continued after teardown restore failure\n");
+        return 86;
+    }
+    ok &= run_teardown_failstop_subprocess(
+            argc > 0 ? argv[0] : nullptr);
     ok &= run_invalidation_hook_coverage(cpu);
     ok &= run_scenario("cache-hit", nullptr, cuda, cpu, graph, reference, capture);
     ok &= run_scenario(
