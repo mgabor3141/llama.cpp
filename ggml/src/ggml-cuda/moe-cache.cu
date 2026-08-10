@@ -142,6 +142,7 @@ struct moe_cache_shadow_bundle {
     uint32_t readers = 0;
     bool host_released = false;
     bool release_failed = false;
+    bool release_pending = false;
     moe_cache_static_part parts[3];
 };
 
@@ -167,6 +168,7 @@ struct moe_cache_shadow_tracker {
     size_t static_released_bytes = 0;
     size_t static_residual_bytes = 0;
     bool inject_restore_failure = false;
+    int inject_madvise_failure_role = -1;
     bool static_dry_run = false;
     std::string static_arm_file;
 };
@@ -503,8 +505,10 @@ static int moe_cache_static_model_validate(
     if (!model || !model->model || !model->parts || model->part_count == 0 ||
         model->inventory_arch != GGML_MOE_EXPERT_INVENTORY_ARCH_OLMOE ||
         model->load_mode != 0 || !no_pinned || strcmp(no_pinned, "1") != 0 ||
-        model->part_count % 3 != 0) {
-        MOE_CACHE_LOG("[moe-cache] static-exclusive rejected: require OLMoE, load-mode none, GGML_CUDA_NO_PINNED=1, and complete parts\n");
+        model->expected_groups != 16 || model->registered_groups != 16 ||
+        model->expert_bundles != 1024 || model->rejected_groups != 0 ||
+        model->part_count != 48) {
+        MOE_CACHE_LOG("[moe-cache] static-exclusive rejected: require OLMoE inventory expected=16 registered=16 bundles=1024 parts=48 rejected=0, load-mode none, and GGML_CUDA_NO_PINNED=1\n");
         return 0;
     }
     uint64_t serial = 0;
@@ -1128,12 +1132,17 @@ static bool moe_cache_static_is_armed(
 static bool moe_cache_static_try_release(
         moe_cache_shadow_tracker & shadow,
         ggml_moe_expert_key key,
-        moe_cache_shadow_bundle & bundle) {
+        moe_cache_shadow_bundle & bundle,
+        const moe_cache_session * session = nullptr) {
     if (!shadow.static_exclusive || shadow.static_dry_run ||
         !moe_cache_static_is_armed(shadow) ||
         shadow.static_failed || bundle.host_released || bundle.release_failed ||
-        bundle.resident_parts != UINT8_C(0x7) || bundle.readers != 0) {
+        bundle.resident_parts != UINT8_C(0x7)) {
         return !shadow.static_failed;
+    }
+    if (bundle.readers != 0) {
+        bundle.release_pending = true;
+        return true;
     }
 #if !defined(__linux__)
     shadow.static_failed = true;
@@ -1160,7 +1169,6 @@ static bool moe_cache_static_try_release(
     }
     const uintptr_t page = (uintptr_t)page_value;
     size_t logical = 0;
-    size_t released = 0;
     for (int role = 0; role < 3; role++) {
         moe_cache_static_part & part = bundle.parts[role];
         if (!part.pool || part.slot < 0 || part.slot >= part.pool->n_slots ||
@@ -1172,6 +1180,7 @@ static bool moe_cache_static_try_release(
             resident.readers != 0 || !resident.shadow_managed ||
             resident.shadow_bundle.owner != key.owner ||
             resident.shadow_bundle.expert != key.expert) {
+            bundle.release_pending = true;
             return true;
         }
         part.host = const_cast<char *>(
@@ -1186,9 +1195,28 @@ static bool moe_cache_static_try_release(
             shadow.static_failed = true;
             return false;
         }
-        part.checksum = moe_cache_static_checksum(part.host, part.bytes);
         logical += part.bytes;
-        released += part.released_bytes;
+    }
+    // active_sources is protected by session.mu. Every managed operation holds
+    // a tensor-range reference until its RAM worker barrier and provider end.
+    // Callers pass session only while holding that mutex.
+    if (session) {
+        for (const auto & active : session->active_sources) {
+            if (active.second.references <= 0) {
+                continue;
+            }
+            for (const moe_cache_static_part & part : bundle.parts) {
+                if (moe_cache_ranges_overlap(
+                        active.first, active.second.bytes,
+                        part.host, part.bytes)) {
+                    bundle.release_pending = true;
+                    return true;
+                }
+            }
+        }
+    }
+    for (moe_cache_static_part & part : bundle.parts) {
+        part.checksum = moe_cache_static_checksum(part.host, part.bytes);
     }
 
     ggml_moe_expert_store_info info = {};
@@ -1206,21 +1234,23 @@ static bool moe_cache_static_try_release(
         shadow.static_failed = true;
         return false;
     }
-    bool any_released = false;
+    size_t actual_released = 0;
     bool ok = true;
     for (int role = 0; role < 3; role++) {
         moe_cache_static_part & part = bundle.parts[role];
-        if (part.released_bytes > 0 &&
-            madvise(part.released_begin, part.released_bytes,
-                    MADV_DONTNEED) != 0) {
+        if (shadow.inject_madvise_failure_role == role ||
+            (part.released_bytes > 0 &&
+             madvise(part.released_begin, part.released_bytes,
+                     MADV_DONTNEED) != 0)) {
             ok = false;
             break;
         }
-        any_released |= part.released_bytes > 0;
+        actual_released += part.released_bytes;
     }
-    if (!ok && !any_released) {
+    if (!ok && actual_released == 0) {
         (void)ggml_moe_expert_store_fail(shadow.store, &ticket);
         bundle.release_failed = true;
+        bundle.release_pending = false;
         shadow.static_failed = true;
         return false;
     }
@@ -1233,10 +1263,11 @@ static bool moe_cache_static_try_release(
     }
     bundle.host_released = true;
     bundle.release_failed = !ok;
+    bundle.release_pending = false;
     shadow.static_bundles_released++;
     shadow.static_logical_bytes += logical;
-    shadow.static_released_bytes += released;
-    shadow.static_residual_bytes += logical - released;
+    shadow.static_released_bytes += actual_released;
+    shadow.static_residual_bytes += logical - actual_released;
     if (!ok) {
         shadow.static_failed = true;
         return false;
@@ -1345,7 +1376,26 @@ static bool moe_cache_static_restore_all(
     return true;
 }
 
+static bool moe_cache_static_release_pending_locked(
+        moe_cache_session & session,
+        moe_cache_device & device,
+        bool scan_all = false) {
+    if (!device.shadow || !device.shadow->static_exclusive ||
+        !moe_cache_static_is_armed(*device.shadow)) {
+        return true;
+    }
+    for (auto & entry : device.shadow->bundles) {
+        if ((scan_all || entry.second.release_pending) &&
+            !moe_cache_static_try_release(
+                *device.shadow, entry.first, entry.second, &session)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void moe_cache_shadow_mark_resident(
+        moe_cache_session & session,
         moe_cache_pool & pool, const moe_cache_slot & slot) {
     if (!pool.shadow || !pool.shadow->store || !slot.shadow_managed) {
         return;
@@ -1401,7 +1451,7 @@ static void moe_cache_shadow_mark_resident(
         return;
     }
     (void)moe_cache_static_try_release(
-            shadow, slot.shadow_bundle, found->second);
+            shadow, slot.shadow_bundle, found->second, &session);
 }
 
 static uint32_t moe_cache_shadow_bundle_readers(
@@ -1423,7 +1473,9 @@ static void moe_cache_slot_pin(moe_cache_pool & pool, moe_cache_slot & slot) {
     }
 }
 
-static void moe_cache_slot_unpin(moe_cache_pool & pool, moe_cache_slot & slot) {
+static void moe_cache_slot_unpin(
+        moe_cache_session & session,
+        moe_cache_pool & pool, moe_cache_slot & slot) {
     if (slot.readers > 0) {
         slot.readers--;
     }
@@ -1433,7 +1485,7 @@ static void moe_cache_slot_unpin(moe_cache_pool & pool, moe_cache_slot & slot) {
             found->second.readers--;
             if (found->second.readers == 0) {
                 (void)moe_cache_static_try_release(
-                        *pool.shadow, slot.shadow_bundle, found->second);
+                        *pool.shadow, slot.shadow_bundle, found->second, &session);
             }
         }
     }
@@ -1895,7 +1947,7 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
                     slot.generation == job.generation && slot.key == job.key) {
                     if (error == cudaSuccess) {
                         slot.state = moe_cache_slot_state::valid;
-                        moe_cache_shadow_mark_resident(*pool, slot);
+                        moe_cache_shadow_mark_resident(*session, *pool, slot);
                         moe_cache_lru_push_back(*pool, job.slot);
                         device->demand_count.erase(job.key);
                         device->fills++;
@@ -2035,11 +2087,28 @@ static bool moe_cache_allocate_pool(
             break;
         }
         (void)cudaGetLastError();
+        if (session.config.static_exclusive) {
+            session.static_capacity_failed.store(true);
+            MOE_CACHE_LOG("[moe-cache] static-exclusive capacity failure: CUDA%d complete %zu KiB expert slab allocation failed\n",
+                    device.physical, shape.expert_size >> 10);
+            return false;
+        }
         slot_count /= 2;
     }
     if (error != cudaSuccess || !slab || slot_count < moe_cache_pool_slots_min) {
         MOE_CACHE_LOG("[moe-cache] CUDA%d skipped %zu KiB expert pool: allocation failed\n",
                 device.physical, shape.expert_size >> 10);
+        if (session.config.static_exclusive) {
+            session.static_capacity_failed.store(true);
+        }
+        return false;
+    }
+    if (session.config.static_exclusive &&
+        (uint64_t)slot_count < shape.n_entries) {
+        cudaFree(slab);
+        session.static_capacity_failed.store(true);
+        MOE_CACHE_LOG("[moe-cache] static-exclusive capacity failure: CUDA%d slab is not complete\n",
+                device.physical);
         return false;
     }
     const size_t allocated = slot_count * shape.expert_size;
@@ -2049,6 +2118,9 @@ static bool moe_cache_allocate_pool(
     if (!pool) {
         cudaFree(slab);
         moe_cache_budget_allocation(device, allocated, false);
+        if (session.config.static_exclusive) {
+            session.static_capacity_failed.store(true);
+        }
         return false;
     }
     try {
@@ -2090,6 +2162,9 @@ static bool moe_cache_allocate_pool(
                 if (!device.shadow) {
                     MOE_CACHE_LOG("[moe-cache] CUDA%d atomic expert-store shadow unavailable\n",
                             device.physical);
+                    if (session.config.static_exclusive) {
+                        session.static_capacity_failed.store(true);
+                    }
                 }
             }
             pool->shadow = device.shadow.get();
@@ -2098,6 +2173,9 @@ static bool moe_cache_allocate_pool(
     } catch (...) {
         cudaFree(slab);
         moe_cache_budget_allocation(device, allocated, false);
+        if (session.config.static_exclusive) {
+            session.static_capacity_failed.store(true);
+        }
         return false;
     }
 
@@ -2111,6 +2189,9 @@ static bool moe_cache_allocate_pool(
         device.pools.pop_back();
         device.allocated_bytes -= allocated;
         shape.pool = -1;
+        if (session.config.static_exclusive) {
+            session.static_capacity_failed.store(true);
+        }
         return false;
     }
 
@@ -2150,6 +2231,10 @@ static void moe_cache_build_pending(
         for (moe_cache_shape & shape : device.shapes) {
             if (!shape.finished && shape.n_tensors > 0) {
                 shape.finished = true;
+                if (session.config.static_exclusive) {
+                    session.static_capacity_failed.store(true);
+                    MOE_CACHE_LOG("[moe-cache] static-exclusive capacity failure: no budget remains for a complete pool\n");
+                }
             }
         }
         return;
@@ -2213,6 +2298,11 @@ static int moe_cache_discover_pool(
         int wtype, int64_t n_expert) {
     int pool = moe_cache_find_pool(device, expert_size, wtype);
     if (pool >= 0 && !device.pools[pool]->covers_all_entries) {
+        if (session.config.static_exclusive) {
+            session.static_capacity_failed.store(true);
+            MOE_CACHE_LOG("[moe-cache] static-exclusive capacity failure: discovered entries exceed the allocated complete pool\n");
+            return -1;
+        }
         return pool;
     }
     if (pool >= 0 && device.seen_tensors.find(host_base) != device.seen_tensors.end()) {
@@ -2253,6 +2343,12 @@ static int moe_cache_discover_pool(
     if (pool >= 0) {
         device.pools[pool]->covers_all_entries =
             (uint64_t)device.pools[pool]->n_slots >= shape->n_entries;
+        if (session.config.static_exclusive &&
+            !device.pools[pool]->covers_all_entries) {
+            session.static_capacity_failed.store(true);
+            MOE_CACHE_LOG("[moe-cache] static-exclusive capacity failure: late tensor census exceeded the allocated complete pool\n");
+            return -1;
+        }
         return pool;
     }
 
@@ -2481,6 +2577,14 @@ static void * moe_cache_session_create(
         moe_cache_session * result = session.get();
         try {
             std::lock_guard<std::mutex> lock(g_registry_mu);
+            if (session->config.static_exclusive) {
+                for (const moe_cache_session * active : g_sessions) {
+                    if (active->config.static_exclusive) {
+                        MOE_CACHE_LOG("[moe-cache] static-exclusive rejected: only one process-wide session is permitted\n");
+                        throw std::runtime_error("duplicate static-exclusive session");
+                    }
+                }
+            }
             g_sessions.insert(result);
             g_session_count.fetch_add(1, std::memory_order_acq_rel);
         } catch (...) {
@@ -3374,7 +3478,7 @@ static int moe_cache_plan(
                 continue;
             }
             moe_cache_slot & slot = pin.pool->slots[pin.slot];
-            moe_cache_slot_unpin(*pin.pool, slot);
+            moe_cache_slot_unpin(session, *pin.pool, slot);
             node->n_pins--;
             slot_indices[index] = -1;
             hits--;
@@ -3404,11 +3508,9 @@ static ggml_moe_provider_status moe_cache_managed_plan(
         node->device->shadow->static_exclusive &&
         moe_cache_static_is_armed(*node->device->shadow)) {
         std::lock_guard<std::mutex> lock(node->session->mu);
-        for (auto & entry : node->device->shadow->bundles) {
-            if (!moe_cache_static_try_release(
-                    *node->device->shadow, entry.first, entry.second)) {
-                return GGML_MOE_PROVIDER_ERROR;
-            }
+        if (!moe_cache_static_release_pending_locked(
+                *node->session, *node->device, true)) {
+            return GGML_MOE_PROVIDER_ERROR;
         }
     }
     if (node->device) {
@@ -3810,7 +3912,7 @@ static void moe_cache_end(void * opaque) {
             const moe_cache_pin & pin = node->pins[index];
             if (pin.pool && pin.slot >= 0 && pin.slot < pin.pool->n_slots) {
                 moe_cache_slot & slot = pin.pool->slots[pin.slot];
-                moe_cache_slot_unpin(*pin.pool, slot);
+                moe_cache_slot_unpin(session, *pin.pool, slot);
             }
         }
         for (const void * base : {node->host_base, node->host_base2}) {
@@ -3824,6 +3926,10 @@ static void moe_cache_end(void * opaque) {
             }
         }
         session.active_nodes--;
+        if (node->device) {
+            (void)moe_cache_static_release_pending_locked(
+                    session, *node->device, false);
+        }
         session.idle_cv.notify_all();
     }
     if (trim && node->dispatch_lock.owns_lock()) {
@@ -4128,10 +4234,10 @@ static void * moe_cache_fused_begin(
                 }
 
                 if (up_slot >= 0) {
-                    moe_cache_slot_unpin(*pool, pool->slots[up_slot]);
+                    moe_cache_slot_unpin(*session, *pool, pool->slots[up_slot]);
                 }
                 if (gate_slot >= 0) {
-                    moe_cache_slot_unpin(*pool, pool->slots[gate_slot]);
+                    moe_cache_slot_unpin(*session, *pool, pool->slots[gate_slot]);
                 }
             }
             if (hits > 0) {
@@ -4425,7 +4531,78 @@ static size_t moe_cache_trim_session(
     return freed;
 }
 
+extern "C" int ggml_moe_cache_test_static_authorize_model(
+        const void * tensor_data) {
+    struct ggml_moe_expert_inventory_lookup inventory = {};
+    if (ggml_moe_expert_inventory_lookup(tensor_data, 0, &inventory) !=
+            GGML_MOE_EXPERT_STORE_OK ||
+        inventory.arch != GGML_MOE_EXPERT_INVENTORY_ARCH_OLMOE) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(g_static_models_mu);
+    g_static_models.insert(inventory.model_serial);
+    return 1;
+}
+
+extern "C" int ggml_moe_cache_test_static_slab_failure(void) {
+    moe_cache_session session;
+    session.config.enabled = true;
+    session.config.automatic = false;
+    session.config.budget_mb = 4;
+    session.config.minimum_slab_bytes = 0;
+    session.config.min_expert_bytes = 1;
+    session.config.max_batch = 1;
+    session.config.static_exclusive = true;
+    session.config.expert_store_shadow = true;
+    session.config.fail_stage = "slab";
+    std::unique_ptr<moe_cache_device> device(
+            new (std::nothrow) moe_cache_device(0, 0));
+    if (!device) {
+        return 0;
+    }
+    device->budget_ready = true;
+    device->budget_limit = 4u << 20;
+    const int64_t test_n_in = 256;
+    const int64_t test_n_out = 256;
+    const int64_t test_n_expert = 64;
+    const size_t expert_size =
+        ggml_row_size(GGML_TYPE_Q4_K, test_n_in) * (size_t)test_n_out;
+    moe_cache_shape shape = {
+        expert_size, GGML_TYPE_Q4_K, (uint64_t)test_n_expert, 1, -1, false,
+    };
+    const bool allocated = moe_cache_allocate_pool(
+            session, *device, shape, device->budget_limit);
+    bool ok = !allocated && session.static_capacity_failed.load() &&
+        device->pools.empty();
+    session.devices.push_back(std::move(device));
+    std::vector<uint8_t> host(expert_size * (size_t)test_n_expert);
+    const ggml_moe_cache_tensor_desc desc = {
+        "blk.0.ffn_up_exps.weight", host.data(), expert_size,
+        test_n_in, test_n_out, test_n_expert, GGML_TYPE_Q4_K,
+    };
+    g_session_stack.push_back({&session, &session});
+    void * node = nullptr;
+    const ggml_moe_provider_status status =
+        moe_cache_managed_begin(&desc, 1, 1, &node);
+    g_session_stack.pop_back();
+    ok &= status == GGML_MOE_PROVIDER_ERROR && node == nullptr;
+    return ok ? 1 : 0;
+}
+
+static bool g_static_test_reader_barrier_ok = false;
+static bool g_static_test_partial_madvise_ok = false;
+
+extern "C" int ggml_moe_cache_test_static_reader_barrier(void) {
+    return g_static_test_reader_barrier_ok ? 1 : 0;
+}
+
+extern "C" int ggml_moe_cache_test_static_partial_madvise(void) {
+    return g_static_test_partial_madvise_ok ? 1 : 0;
+}
+
 extern "C" int ggml_moe_cache_test_static_exclusive_pages(void) {
+    g_static_test_reader_barrier_ok = false;
+    g_static_test_partial_madvise_ok = false;
 #if !defined(__linux__)
     return 0;
 #else
@@ -4550,8 +4727,33 @@ extern "C" int ggml_moe_cache_test_static_exclusive_pages(void) {
                 (unsigned long long)inventory.model_serial);
     }
     if (ok) {
-        ok &= moe_cache_static_try_release(shadow, key, found->second);
-        ok &= found->second.host_released;
+        // Deterministically model a final fill completing while the managed
+        // CPU worker still owns a source reference. The release must remain
+        // pending until provider end removes that reference.
+        moe_cache_session reader_session;
+        reader_session.active_sources.emplace(
+                hosts[1], moe_cache_session::active_source{role_bytes[1], 1});
+        bool reader_ok = moe_cache_static_try_release(
+                shadow, key, found->second, &reader_session);
+        reader_ok &= found->second.release_pending;
+        reader_ok &= !found->second.host_released;
+        for (int role = 0; role < 3; role++) {
+            const uintptr_t begin = ((uintptr_t)hosts[role] + page - 1) & ~(page - 1);
+            const uintptr_t end = ((uintptr_t)hosts[role] + role_bytes[role]) & ~(page - 1);
+            if (end > begin) {
+                std::vector<unsigned char> resident((end - begin) / page);
+                reader_ok &= mincore((void *)begin, end - begin,
+                        resident.data()) == 0;
+                reader_ok &= std::all_of(resident.begin(), resident.end(),
+                        [](unsigned char value) { return (value & 1) != 0; });
+            }
+        }
+        reader_session.active_sources.clear(); // managed-node RAM barrier/end
+        reader_ok &= moe_cache_static_try_release(
+                shadow, key, found->second, &reader_session);
+        reader_ok &= found->second.host_released;
+        g_static_test_reader_barrier_ok = reader_ok;
+        ok &= reader_ok;
         if (!ok) {
             MOE_CACHE_LOG("[moe-cache] static page test failed at release\n");
         }
@@ -4588,6 +4790,46 @@ extern "C" int ggml_moe_cache_test_static_exclusive_pages(void) {
             ok &= memcmp(hosts[role], originals[role].data(),
                     role_bytes[role]) == 0;
         }
+
+        // Re-establish SHADOW, then fail role 1 after role 0 was decommitted.
+        // DEVICE remains authoritative, while accounting includes only role 0.
+        ggml_moe_expert_store_info host_info = {};
+        ggml_moe_expert_store_ticket second_upload = {};
+        bool partial_ok = ggml_moe_expert_store_query(
+                shadow.store, key, &host_info) == GGML_MOE_EXPERT_STORE_OK;
+        partial_ok &= host_info.location == GGML_MOE_EXPERT_LOCATION_HOST;
+        ggml_moe_expert_store_selection second_selection = {};
+        partial_ok &= ggml_moe_expert_store_select_slot(
+                shadow.store, inventory.bundle_bytes, &second_selection) ==
+            GGML_MOE_EXPERT_STORE_OK;
+        partial_ok &= ggml_moe_expert_store_begin_upload(
+                shadow.store, key, second_selection.slot, &second_upload) ==
+            GGML_MOE_EXPERT_STORE_OK;
+        partial_ok &= ggml_moe_expert_store_complete(
+                shadow.store, &second_upload) == GGML_MOE_EXPERT_STORE_OK;
+        const size_t released_before = shadow.static_released_bytes;
+        const size_t residual_before = shadow.static_residual_bytes;
+        const size_t logical_before = shadow.static_logical_bytes;
+        shadow.static_failed = false;
+        shadow.inject_madvise_failure_role = 1;
+        partial_ok &= !moe_cache_static_try_release(
+                shadow, key, found->second);
+        partial_ok &= found->second.host_released;
+        partial_ok &= found->second.release_failed;
+        partial_ok &= shadow.static_released_bytes - released_before ==
+            found->second.parts[0].released_bytes;
+        const size_t partial_logical = role_bytes[0] + role_bytes[1] + role_bytes[2];
+        partial_ok &= shadow.static_logical_bytes - logical_before == partial_logical;
+        partial_ok &= shadow.static_residual_bytes - residual_before ==
+            partial_logical - found->second.parts[0].released_bytes;
+        shadow.inject_madvise_failure_role = -1;
+        partial_ok &= moe_cache_static_restore_bundle(shadow, key, found->second);
+        for (int role = 0; role < 3; role++) {
+            partial_ok &= memcmp(hosts[role], originals[role].data(),
+                    role_bytes[role]) == 0;
+        }
+        g_static_test_partial_madvise_ok = partial_ok;
+        ok &= partial_ok;
     }
     (void)ggml_moe_expert_inventory_unregister_model(&owner);
     for (int role = 0; role < 3; role++) {

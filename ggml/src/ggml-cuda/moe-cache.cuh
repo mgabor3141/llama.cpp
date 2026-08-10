@@ -18,6 +18,10 @@ size_t ggml_moe_cache_trim(int device);
 int ggml_moe_cache_test_mixed_route_bundle_pin_guard(void);
 int ggml_moe_cache_test_per_role_atomic_eviction(void);
 int ggml_moe_cache_test_static_exclusive_pages(void);
+int ggml_moe_cache_test_static_slab_failure(void);
+int ggml_moe_cache_test_static_authorize_model(const void * tensor_data);
+int ggml_moe_cache_test_static_reader_barrier(void);
+int ggml_moe_cache_test_static_partial_madvise(void);
 
 #ifdef __cplusplus
 }

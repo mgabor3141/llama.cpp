@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 BIN=${BIN:-$ROOT/build-exclusive-store-cuda/bin/llama-server}
+TEST_BIN=${TEST_BIN:-$ROOT/build-exclusive-store-cuda/bin/test-moe-cache}
 MODEL=${MODEL:-/opt/ai/cache/llama.cpp/olmoe-1b-7b-q4km/olmoe-1b-7b-0924-instruct-q4_k_m.gguf}
 MODEL_SHA256=${MODEL_SHA256:-8c310f1435a1222338fd2d3d974975be9cd908180b644bab0c2a94da1ac32f3f}
 PORT=${PORT:-8040}
@@ -13,7 +14,7 @@ ARM_FILE="$OUT/arm-static-release"
 rm -f "$ARM_FILE" "$OUT/manifest.txt" "$OUT/comparison.json" \
     "$OUT/static/server.log" "$OUT/off/server.log"
 
-[[ -x $BIN && -f $MODEL ]]
+[[ -x $BIN && -x $TEST_BIN && -f $MODEL ]]
 [[ $(sha256sum "$MODEL" | awk '{print $1}') == "$MODEL_SHA256" ]]
 [[ $(awk 'NR > 1 { n++ } END { print n + 0 }' /proc/swaps) == 0 ]]
 git -C "$ROOT" diff --quiet
@@ -22,6 +23,15 @@ REV=$(git -C "$ROOT" rev-parse HEAD)
 SHORT=$(git -C "$ROOT" rev-parse --short=9 HEAD)
 VERSION=$("$BIN" --version 2>&1)
 grep -q "$SHORT" <<<"$VERSION"
+CUDA_VISIBLE_DEVICES=0 "$TEST_BIN" >"$OUT/static-unit.log" 2>&1
+for probe in cache-static-slab-failure-closed \
+             cache-static-release-reader-barrier \
+             cache-static-partial-madvise-accounting \
+             cache-static-inventory-completeness-rejection \
+             cache-static-released-rows-64 \
+             cache-static-released-rows-over-64-fail-closed; do
+    grep -q "^$probe: OK$" "$OUT/static-unit.log"
+done
 
 COMMON=(--model "$MODEL" --host 127.0.0.1 --ctx-size 2048 --parallel 1
     --batch-size 512 --ubatch-size 128 --threads 16 --threads-batch 16
@@ -95,7 +105,18 @@ stop_arm() {
 
 value() {
     local key=$1 file=$2
-    awk -F'[ =:\t]+' -v key="$key" '$1 == key { for (i=2;i<=NF;i++) if ($i ~ /^[0-9]+$/) {print $i; exit} }' "$file"
+    awk -F'[ =:\t]+' -v key="$key" '{ for (i=1;i<=NF;i++) if ($i == key) for (j=i+1;j<=NF;j++) if ($j ~ /^[0-9]+$/) {print $j; exit} }' "$file"
+}
+
+validate_snapshot() {
+    local file=$1 key number
+    for key in VmRSS VmSwap minflt majflt read_bytes model_mappings vram_mib; do
+        number=$(value "$key" "$file")
+        if [[ ! $number =~ ^[0-9]+$ ]]; then
+            echo "missing numeric $key in $file" >&2
+            exit 1
+        fi
+    done
 }
 
 start_arm static "$PORT" 4096 "$OUT/static/server.log" 1
@@ -108,6 +129,10 @@ touch "$ARM_FILE"
 python3 "$ROOT/pocs/exclusive-store/static-exclusive-runner.py" "$PORT" "$OUT/static" post-release
 snapshot "$OUT/static/released.txt"
 snapshot "$OUT/static/after.txt"
+for file in "$OUT/static/ready.txt" "$OUT/static/before-release.txt" \
+            "$OUT/static/released.txt" "$OUT/static/after.txt"; do
+    validate_snapshot "$file"
+done
 stop_arm "$OUT/static/cgroup.txt"
 
 grep -Eq 'static-exclusive released-bundles=[1-9][0-9]* restored-bundles=[1-9][0-9]* restore-failures=0 .*failed=0' "$OUT/static/server.log"
@@ -135,6 +160,8 @@ python3 "$ROOT/pocs/exclusive-store/static-exclusive-runner.py" "$((PORT + 1))" 
 python3 "$ROOT/pocs/exclusive-store/static-exclusive-runner.py" "$((PORT + 1))" "$OUT/off" baseline
 python3 "$ROOT/pocs/exclusive-store/static-exclusive-runner.py" "$((PORT + 1))" "$OUT/off" post-release
 snapshot "$OUT/off/after.txt"
+validate_snapshot "$OUT/off/ready.txt"
+validate_snapshot "$OUT/off/after.txt"
 stop_arm "$OUT/off/cgroup.txt"
 python3 "$ROOT/pocs/exclusive-store/compare-static-exclusive.py" \
     "$OUT/static" "$OUT/off" "$OUT/comparison.json"
@@ -197,7 +224,7 @@ grep -q 'requires --parallel 1' "$OUT/rejections/parallel.log"
     echo "static_residual_bytes=$residual"
     echo "rss_drop_bytes=$rss_drop"
     echo "vram_mib=$ready_vram->$released_vram"
-    echo "correctness=byte_and_token_exact_same_static_residency_before_vs_after_release"
+    echo "correctness=byte_and_token_exact_static_before_after_and_cache_off"
 } >"$OUT/manifest.txt"
 
 echo "static-exclusive validation passed: $OUT"

@@ -20,6 +20,11 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 namespace {
 
 constexpr int64_t n_in      = 256;
@@ -443,6 +448,31 @@ static void configure_cache(
     set_env("GGML_CUDA_MOE_CACHE_DEDICATED_MMV", dedicated_mmv);
     set_env("GGML_CUDA_MOE_CACHE_OVERLAP_CPU_ROWS", "0");
     set_env("GGML_CUDA_MOE_CACHE_FAIL", fail_stage);
+}
+
+static bool run_static_inventory_rejection() {
+    if (!ggml_moe_cache.static_model_validate) {
+        return false;
+    }
+    set_env("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE", "1");
+    set_env("GGML_CUDA_NO_PINNED", "1");
+    int owner = 0;
+    ggml_moe_static_part_desc unused_part = {};
+    const ggml_moe_static_model_desc rejected = {
+        &owner, GGML_MOE_EXPERT_INVENTORY_ARCH_OLMOE, 0,
+        &unused_part, 48, 16, 15, 1024, 1,
+    };
+    const ggml_moe_static_model_desc missing = {
+        &owner, GGML_MOE_EXPERT_INVENTORY_ARCH_OLMOE, 0,
+        &unused_part, 48, 15, 15, 960, 0,
+    };
+    const bool ok = !ggml_moe_cache.static_model_validate(&rejected) &&
+        !ggml_moe_cache.static_model_validate(&missing);
+    set_env("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE", nullptr);
+    set_env("GGML_CUDA_NO_PINNED", nullptr);
+    printf("cache-static-inventory-completeness-rejection: %s\n",
+            ok ? "OK" : "FAIL");
+    return ok;
 }
 
 static bool run_capability_queries(
@@ -3427,6 +3457,258 @@ static bool run_admission_policy(
     return ok;
 }
 
+static bool run_static_released_row_boundaries(
+        ggml_backend_t cuda, ggml_backend_t cpu,
+        log_capture & capture) {
+#if !defined(__linux__)
+    (void)cuda; (void)cpu; (void)capture;
+    return true;
+#else
+    constexpr int64_t static_n_in = 256;
+    constexpr int64_t static_n_out = 256;
+    constexpr int64_t static_n_expert = 64;
+    constexpr int64_t static_top_k = 8;
+    const ggml_init_params weight_params = {
+        8 * ggml_tensor_overhead(), nullptr, true,
+    };
+    ggml_context * weight_ctx = ggml_init(weight_params);
+    if (!weight_ctx) {
+        return false;
+    }
+    ggml_tensor * gate = ggml_new_tensor_3d(
+            weight_ctx, GGML_TYPE_Q4_K,
+            static_n_in, static_n_out, static_n_expert);
+    ggml_tensor * up = ggml_new_tensor_3d(
+            weight_ctx, GGML_TYPE_Q4_K,
+            static_n_in, static_n_out, static_n_expert);
+    ggml_tensor * down = ggml_new_tensor_3d(
+            weight_ctx, GGML_TYPE_Q4_K,
+            static_n_out, static_n_in, static_n_expert);
+    ggml_set_name(gate, "blk.0.ffn_gate_exps.weight");
+    ggml_set_name(up, "blk.0.ffn_up_exps.weight");
+    ggml_set_name(down, "blk.0.ffn_down_exps.weight");
+    ggml_backend_buffer_t weight_buffer =
+        ggml_backend_alloc_ctx_tensors(weight_ctx, cpu);
+    bool ok = weight_buffer != nullptr;
+    if (weight_buffer) {
+        ggml_backend_buffer_set_usage(
+                weight_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    }
+    auto fill_weight = [&](ggml_tensor * tensor, float phase) {
+        std::vector<float> input(ggml_nelements(tensor));
+        for (size_t index = 0; index < input.size(); index++) {
+            input[index] = 0.13f * std::sin((float)index * 0.017f + phase) -
+                0.07f * std::cos((float)index * 0.029f - phase);
+        }
+        std::vector<uint8_t> quantized(ggml_nbytes(tensor));
+        const size_t result = ggml_quantize_chunk(
+                GGML_TYPE_Q4_K, input.data(), quantized.data(), 0,
+                tensor->ne[1] * tensor->ne[2], tensor->ne[0], nullptr);
+        if (result != quantized.size()) {
+            return false;
+        }
+        ggml_backend_tensor_set(
+                tensor, quantized.data(), 0, quantized.size());
+        return true;
+    };
+    if (ok) {
+        ok &= fill_weight(gate, 0.1f);
+        ok &= fill_weight(up, 0.4f);
+        ok &= fill_weight(down, 0.7f);
+    }
+
+    int owner = 0;
+    const ggml_moe_expert_inventory_part parts[3] = {
+        {GGML_MOE_EXPERT_PART_GATE, gate, gate->data, ggml_nbytes(gate), gate->nb[2],
+         gate->ne[0], gate->ne[1], gate->ne[2], gate->type},
+        {GGML_MOE_EXPERT_PART_UP, up, up->data, ggml_nbytes(up), up->nb[2],
+         up->ne[0], up->ne[1], up->ne[2], up->type},
+        {GGML_MOE_EXPERT_PART_DOWN, down, down->data, ggml_nbytes(down), down->nb[2],
+         down->ne[0], down->ne[1], down->ne[2], down->type},
+    };
+    const ggml_moe_expert_inventory_group group = {
+        &owner, GGML_MOE_EXPERT_INVENTORY_ARCH_OLMOE, 0, parts, 3,
+    };
+    if (ok) {
+        ok &= ggml_moe_expert_inventory_register(&group) ==
+            GGML_MOE_EXPERT_STORE_OK;
+        ok &= ggml_moe_cache_test_static_authorize_model(up->data) != 0;
+    }
+
+    struct boundary_fixture {
+        ggml_context * ctx = nullptr;
+        ggml_backend_buffer_t buffer = nullptr;
+        ggml_tensor * ids = nullptr;
+        ggml_tensor * acts = nullptr;
+        test_graph graph;
+    };
+    auto make_boundary = [&](int64_t tokens) {
+        boundary_fixture fixture;
+        const ggml_init_params params = {
+            4 * ggml_tensor_overhead(), nullptr, true,
+        };
+        fixture.ctx = ggml_init(params);
+        if (!fixture.ctx) {
+            return fixture;
+        }
+        fixture.ids = ggml_new_tensor_2d(
+                fixture.ctx, GGML_TYPE_I32, static_top_k, tokens);
+        fixture.acts = ggml_new_tensor_3d(
+                fixture.ctx, GGML_TYPE_F32,
+                static_n_in, static_top_k, tokens);
+        fixture.buffer = ggml_backend_alloc_ctx_tensors(fixture.ctx, cpu);
+        if (!fixture.buffer) {
+            return fixture;
+        }
+        std::vector<int32_t> ids_data((size_t)static_top_k * tokens);
+        for (size_t index = 0; index < ids_data.size(); index++) {
+            ids_data[index] = (int32_t)(index % static_n_expert);
+        }
+        std::vector<float> acts_data(ggml_nelements(fixture.acts));
+        for (size_t index = 0; index < acts_data.size(); index++) {
+            acts_data[index] = 0.19f * std::sin((float)index * 0.023f) -
+                0.05f * std::cos((float)index * 0.037f);
+        }
+        ggml_backend_tensor_set(fixture.ids, ids_data.data(), 0,
+                ids_data.size() * sizeof(ids_data[0]));
+        ggml_backend_tensor_set(fixture.acts, acts_data.data(), 0,
+                acts_data.size() * sizeof(acts_data[0]));
+        fixture.graph = make_atomic_bundle_graph(
+                cpu, up, gate, down, fixture.acts, fixture.ids);
+        return fixture;
+    };
+    auto free_boundary = [](boundary_fixture & fixture) {
+        free_graph(fixture.graph);
+        if (fixture.buffer) {
+            ggml_backend_buffer_free(fixture.buffer);
+        }
+        if (fixture.ctx) {
+            ggml_free(fixture.ctx);
+        }
+        fixture = {};
+    };
+    boundary_fixture boundary64 = make_boundary(8);
+    boundary_fixture boundary72 = make_boundary(9);
+    ok &= boundary64.graph.graph && boundary64.graph.buffer;
+    ok &= boundary72.graph.graph && boundary72.graph.buffer;
+
+    const std::string arm = "/tmp/ggml-moe-static-boundary-arm-" +
+        std::to_string((uintptr_t)&owner);
+    std::remove(arm.c_str());
+    configure_cache(nullptr, "16");
+    set_env("GGML_CUDA_MOE_CACHE_BUDGET_MB", "16");
+    set_env("GGML_CUDA_MOE_CACHE_INSERTS", "64");
+    set_env("GGML_CUDA_MOE_CACHE_QUEUE", "256");
+    set_env("GGML_CUDA_MOE_CACHE_QUEUE_MB", "16");
+    set_env("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE", "1");
+    set_env("GGML_CUDA_MOE_EXPERT_STORE_STATIC_ARM_FILE", arm.c_str());
+    capture.clear();
+    ggml_backend_t backends[] = {cuda, cpu};
+    ggml_backend_sched_t scheduler = ggml_backend_sched_new(
+            backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
+    ok &= scheduler &&
+        ggml_backend_sched_alloc_graph(scheduler, boundary64.graph.graph);
+    for (int step = 0; ok && step < 24; step++) {
+        ok &= ggml_backend_sched_graph_compute(
+                scheduler, boundary64.graph.graph) == GGML_STATUS_SUCCESS;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (ok) {
+        FILE * file = fopen(arm.c_str(), "wb");
+        ok &= file != nullptr;
+        if (file) {
+            fclose(file);
+        }
+        // This operation still owns all three CPU source ranges, so provider
+        // end—not fill completion or plan—performs the decommit.
+        ok &= ggml_backend_sched_graph_compute(
+                scheduler, boundary64.graph.graph) == GGML_STATUS_SUCCESS;
+    }
+    if (ok) {
+        const long page_value = sysconf(_SC_PAGESIZE);
+        const uintptr_t page = (uintptr_t)page_value;
+        const uintptr_t begin = ((uintptr_t)up->data + page - 1) & ~(page - 1);
+        const uintptr_t end = ((uintptr_t)up->data + up->nb[2]) & ~(page - 1);
+        std::vector<unsigned char> resident((end - begin) / page);
+        ok &= page_value > 0 && end > begin;
+        ok &= mincore((void *)begin, end - begin, resident.data()) == 0;
+        ok &= std::none_of(resident.begin(), resident.end(),
+                [](unsigned char value) { return (value & 1) != 0; });
+    }
+
+    bool boundary64_ok = false;
+    if (ok) {
+        std::vector<float> sentinel64(
+                ggml_nelements(boundary64.graph.out), 8123.5f);
+        ggml_backend_tensor_set(boundary64.graph.out, sentinel64.data(), 0,
+                sentinel64.size() * sizeof(float));
+        boundary64_ok = ggml_backend_sched_graph_compute(
+                scheduler, boundary64.graph.graph) == GGML_STATUS_SUCCESS;
+    }
+    bool boundary72_ok = false;
+    if (ok && boundary64_ok) {
+        ggml_backend_sched_reset(scheduler);
+        ok &= ggml_backend_sched_alloc_graph(
+                scheduler, boundary72.graph.graph);
+        std::vector<float> out_sentinel(
+                ggml_nelements(boundary72.graph.out), 9123.5f);
+        std::vector<float> provider_sentinel(
+                ggml_nelements(boundary72.graph.provider_out), 9223.5f);
+        std::vector<float> stage_sentinel(
+                ggml_nelements(boundary72.graph.managed_stage_out), 9323.5f);
+        ggml_backend_tensor_set(boundary72.graph.out, out_sentinel.data(), 0,
+                out_sentinel.size() * sizeof(float));
+        ggml_backend_tensor_set(boundary72.graph.provider_out,
+                provider_sentinel.data(), 0,
+                provider_sentinel.size() * sizeof(float));
+        ggml_backend_tensor_set(boundary72.graph.managed_stage_out,
+                stage_sentinel.data(), 0,
+                stage_sentinel.size() * sizeof(float));
+        const ggml_status status = ggml_backend_sched_graph_compute(
+                scheduler, boundary72.graph.graph);
+        std::vector<float> out_actual(out_sentinel.size());
+        std::vector<float> provider_actual(provider_sentinel.size());
+        std::vector<float> stage_actual(stage_sentinel.size());
+        ggml_backend_tensor_get(boundary72.graph.out, out_actual.data(), 0,
+                out_actual.size() * sizeof(float));
+        ggml_backend_tensor_get(boundary72.graph.provider_out,
+                provider_actual.data(), 0,
+                provider_actual.size() * sizeof(float));
+        ggml_backend_tensor_get(boundary72.graph.managed_stage_out,
+                stage_actual.data(), 0,
+                stage_actual.size() * sizeof(float));
+        boundary72_ok = status != GGML_STATUS_SUCCESS &&
+            out_actual == out_sentinel &&
+            provider_actual == provider_sentinel &&
+            stage_actual == stage_sentinel;
+    }
+    ok &= boundary64_ok && boundary72_ok;
+    if (scheduler) {
+        ggml_backend_sched_free(scheduler); // restores before weights disappear
+    }
+    std::remove(arm.c_str());
+    set_env("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE", nullptr);
+    set_env("GGML_CUDA_MOE_EXPERT_STORE_STATIC_ARM_FILE", nullptr);
+    ok &= ggml_moe_expert_inventory_unregister_model(&owner) ==
+        GGML_MOE_EXPERT_STORE_OK;
+    free_boundary(boundary72);
+    free_boundary(boundary64);
+    if (weight_buffer) {
+        ggml_backend_buffer_free(weight_buffer);
+    }
+    ggml_free(weight_ctx);
+    printf("cache-static-released-rows-64: %s\n",
+            boundary64_ok ? "OK" : "FAIL");
+    printf("cache-static-released-rows-over-64-fail-closed: %s\n",
+            boundary72_ok ? "OK" : "FAIL");
+    if (!ok) {
+        fprintf(stderr, "static released-row boundary test failed\n%s",
+                capture.get().c_str());
+    }
+    return ok;
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -3729,11 +4011,28 @@ int main() {
     printf("cache-per-role-atomic-eviction: %s\n",
             per_role_eviction_ok ? "OK" : "FAIL");
     ok &= per_role_eviction_ok;
+    const bool static_slab_failure_ok =
+        ggml_moe_cache_test_static_slab_failure() != 0;
+    printf("cache-static-slab-failure-closed: %s\n",
+            static_slab_failure_ok ? "OK" : "FAIL");
+    ok &= static_slab_failure_ok;
     const bool static_pages_ok =
         ggml_moe_cache_test_static_exclusive_pages() != 0;
     printf("cache-static-exclusive-pages: %s\n",
             static_pages_ok ? "OK" : "FAIL");
     ok &= static_pages_ok;
+    const bool static_reader_barrier_ok =
+        ggml_moe_cache_test_static_reader_barrier() != 0;
+    printf("cache-static-release-reader-barrier: %s\n",
+            static_reader_barrier_ok ? "OK" : "FAIL");
+    ok &= static_reader_barrier_ok;
+    const bool static_partial_madvise_ok =
+        ggml_moe_cache_test_static_partial_madvise() != 0;
+    printf("cache-static-partial-madvise-accounting: %s\n",
+            static_partial_madvise_ok ? "OK" : "FAIL");
+    ok &= static_partial_madvise_ok;
+    ok &= run_static_inventory_rejection();
+    ok &= run_static_released_row_boundaries(cuda, cpu, capture);
     ok &= run_invalidation_hook_coverage(cpu);
     ok &= run_scenario("cache-hit", nullptr, cuda, cpu, graph, reference, capture);
     ok &= run_scenario(

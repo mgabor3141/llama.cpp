@@ -1679,6 +1679,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     std::vector<ggml_moe_static_part_desc> static_parts;
+    size_t static_expected_groups = 0;
+    size_t static_registered_groups = 0;
+    size_t static_expert_bundles = 0;
+    size_t static_rejected_groups = 0;
     if (inventory_supported) {
         auto inventory_part = [](ggml_tensor * tensor,
                                  ggml_moe_expert_inventory_field field) {
@@ -1710,6 +1714,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 !layer.ffn_down_exps) {
                 continue;
             }
+            static_expected_groups++;
             const std::array<ggml_moe_expert_inventory_part, 3> parts = {
                 inventory_part(layer.ffn_gate_exps,
                     GGML_MOE_EXPERT_INVENTORY_FIELD_FFN_GATE_EXPS),
@@ -1752,6 +1757,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         const ggml_moe_expert_store_status snapshot_status =
             ggml_moe_expert_inventory_snapshot(this, &snapshot);
         if (snapshot_status == GGML_MOE_EXPERT_STORE_OK) {
+            static_registered_groups = snapshot.groups;
+            static_expert_bundles = snapshot.expert_bundles;
+            static_rejected_groups = snapshot.rejected_groups;
             LLAMA_LOG_INFO("%s: expert inventory model=%llu groups=%zu bundles=%zu parts=%zu bytes=%.2f MiB rejected=%zu\n",
                     __func__, (unsigned long long)snapshot.model_serial,
                     snapshot.groups, snapshot.expert_bundles, snapshot.parts,
@@ -1775,6 +1783,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         const ggml_moe_static_model_desc static_model = {
             this, (int32_t)inventory_arch, (int32_t)params.load_mode,
             static_parts.data(), static_parts.size(),
+            static_expected_groups, static_registered_groups,
+            static_expert_bundles, static_rejected_groups,
         };
         if (!ggml_moe_cache.static_model_validate(&static_model)) {
             throw std::runtime_error(

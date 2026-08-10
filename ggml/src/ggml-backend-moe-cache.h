@@ -89,6 +89,10 @@ struct ggml_moe_static_model_desc {
     int32_t load_mode;
     const struct ggml_moe_static_part_desc * parts;
     size_t part_count;
+    size_t expected_groups;
+    size_t registered_groups;
+    size_t expert_bundles;
+    size_t rejected_groups;
 };
 
 struct ggml_moe_cache_api {
