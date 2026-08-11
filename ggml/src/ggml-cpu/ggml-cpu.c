@@ -1545,6 +1545,31 @@ static void ggml_compute_forward_mul_mat_id_impl(
                                 bool use_row_mask,
                                 bool allow_moe_cache) {
 
+    // Debug-only routing trace.  Use the down projection so each layer/token is
+    // recorded exactly once (gate/up/down share the same selected-expert tensor).
+    // Text keeps this deliberately easy to inspect and replay: layer n_tokens top_k ids...
+    if (params->ith == 0 && allow_moe_cache && strstr(dst->name, "ffn_moe_down") != NULL) {
+        const char * trace_path = getenv("GGML_MOE_EXPERT_TRACE");
+        if (trace_path != NULL && trace_path[0] != 0) {
+            const struct ggml_tensor * trace_ids = dst->src[2];
+            const char * dash = strrchr(dst->name, 45);
+            const int layer = dash != NULL ? atoi(dash + 1) : -1;
+            FILE * fp = fopen(trace_path, "a");
+            if (fp != NULL) {
+                fprintf(fp, "%d %" PRId64 " %" PRId64, layer, trace_ids->ne[1], trace_ids->ne[0]);
+                for (int64_t token = 0; token < trace_ids->ne[1]; ++token) {
+                    for (int64_t k = 0; k < trace_ids->ne[0]; ++k) {
+                        const int32_t id = *(const int32_t *) ((const char *) trace_ids->data +
+                                k * trace_ids->nb[0] + token * trace_ids->nb[1]);
+                        fprintf(fp, " %d", id);
+                    }
+                }
+                fputc(10, fp);
+                fclose(fp);
+            }
+        }
+    }
+
     if (use_row_mask && row_mask == 0) {
         return;
     }
