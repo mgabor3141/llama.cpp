@@ -1585,6 +1585,19 @@ bool llama_model_loader::load_all_data(
             if (ggml_backend_buffer_is_host(cur->buffer)) {
                 file->seek(weight->offs, SEEK_SET);
                 file->read_raw(cur->data, n_size);
+                if (expert_store_source && ggml_expert_store_is_buffer(cur->buffer)) {
+                    int layer = -1;
+                    if (sscanf(cur->name, "blk.%d.ffn_", &layer) != 1 || layer < 0) {
+                        throw std::runtime_error("store tensor has no routed layer identity");
+                    }
+                    for (int64_t expert = 0; expert < cur->ne[2]; ++expert) {
+                        if (!ggml_expert_model_source_add_part((ggml_expert_model_source *) expert_store_source,
+                                (uint64_t) layer, expert, weight->idx, weight->offs + expert*cur->nb[2],
+                                cur->nb[2], (const char *)cur->data + expert*cur->nb[2])) {
+                            throw std::runtime_error("failed to capture routed bundle first-read identity");
+                        }
+                    }
+                }
                 if (check_tensors) {
                     validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
                         return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
