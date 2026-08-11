@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
@@ -1263,6 +1264,7 @@ void llama_model_base::load_vocab(llama_model_loader & ml) {
 }
 
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
+    const auto m1_load_profile_start = std::chrono::steady_clock::now();
     if (ggml_expert_store_v2_enabled()) {
         std::vector<int> source_fds;
         for (const auto & file : ml.files) source_fds.push_back(file->file_id());
@@ -1845,6 +1847,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    if (getenv("LLAMA_EXPERT_STORE_PROFILE")) fprintf(stderr, "M1_LOAD_PROFILE_MS=%.3f\n", std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-m1_load_profile_start).count());
     return true;
 }
 

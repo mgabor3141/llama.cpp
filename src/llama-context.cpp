@@ -13,6 +13,7 @@
 #include "llama.h"
 
 #include "../ggml/src/ggml-backend-moe-cache.h"
+#include "../ggml/src/ggml-expert-store-v2.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -92,6 +93,7 @@ llama_context::llama_context(
     // TODO warning when creating llama_context with awkward ctx size that is not a power of 2,
     //     may need to be backend-dependent
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
+    if (ggml_expert_store_v2_enabled() && !ggml_expert_store_registration_is_complete(&model)) throw std::runtime_error("expert-store registration identity fence is incomplete at context creation");
 
     t_start_us = model.t_start_us;
     t_load_us  = model.t_load_us;

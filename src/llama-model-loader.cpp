@@ -13,6 +13,10 @@
 #include <cstdint>
 #include <cstring>
 #include <future>
+#include <functional>
+#include <thread>
+#include <deque>
+#include <condition_variable>
 #include <regex>
 
 static const size_t kiB = 1024;
@@ -1421,6 +1425,17 @@ void llama_model_loader::load_data_for(struct ggml_tensor * cur) const {
     }
 }
 
+class expert_hash_worker_pool {
+public:
+    explicit expert_hash_worker_pool(size_t n) { for (size_t i=0;i<n;++i) workers.emplace_back([this] { run(); }); }
+    ~expert_hash_worker_pool() { { std::lock_guard<std::mutex> lock(mu); stop=true; } cv.notify_all(); for(auto & w:workers)w.join(); }
+    void submit(std::function<void()> fn) { { std::lock_guard<std::mutex> lock(mu); jobs.push_back(std::move(fn)); ++pending; } cv.notify_one(); }
+    void wait() { std::unique_lock<std::mutex> lock(mu); done.wait(lock,[this]{return pending==0;}); }
+private:
+    void run(){for(;;){std::function<void()>fn;{std::unique_lock<std::mutex>lock(mu);cv.wait(lock,[this]{return stop||!jobs.empty();});if(stop&&jobs.empty())return;fn=std::move(jobs.front());jobs.pop_front();}fn();{std::lock_guard<std::mutex>lock(mu);if(--pending==0)done.notify_all();}}}
+    std::mutex mu;std::condition_variable cv,done;std::deque<std::function<void()>>jobs;std::vector<std::thread>workers;size_t pending=0;bool stop=false;
+};
+
 bool llama_model_loader::load_all_data(
         struct ggml_context * ctx,
         llama_buf_map & bufs,
@@ -1437,6 +1452,9 @@ bool llama_model_loader::load_all_data(
 
     std::vector<no_init<uint8_t>> read_buf;
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
+    std::unique_ptr<expert_hash_worker_pool> expert_hash_pool;
+    if (expert_store_source) expert_hash_pool.reset(new expert_hash_worker_pool(8));
+    int64_t expert_read_us=0, expert_hash_us=0;
 
     // 4 staging buffers for async uploads, each sized 1MB seems to be a good default for single NVMe drives.
     // NVMe raid configurations might require more / larger buffers.
@@ -1584,24 +1602,30 @@ bool llama_model_loader::load_all_data(
 
             if (ggml_backend_buffer_is_host(cur->buffer)) {
                 file->seek(weight->offs, SEEK_SET);
+                const auto expert_read_start = std::chrono::steady_clock::now();
                 file->read_raw(cur->data, n_size);
                 if (expert_store_source && ggml_expert_store_is_buffer(cur->buffer)) {
+                    expert_read_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-expert_read_start).count();
                     int layer = -1;
                     if (sscanf(cur->name, "blk.%d.ffn_", &layer) != 1 || layer < 0) {
                         throw std::runtime_error("store tensor has no routed layer identity");
                     }
                     const int source_role = strstr(cur->name, "ffn_gate_exps") ? 1 : strstr(cur->name, "ffn_up_exps") ? 2 : strstr(cur->name, "ffn_down_exps") ? 3 : 0;
                     if (!source_role) throw std::runtime_error("unknown routed expert source role");
-                    std::vector<std::future<bool>> source_hash_jobs;
+                    std::atomic<bool> source_hash_ok{true};
                     const int64_t workers = std::min<int64_t>(8, cur->ne[2]);
-                    for (int64_t worker = 0; worker < workers; ++worker) source_hash_jobs.emplace_back(std::async(std::launch::async, [this, worker, workers, cur, weight, layer, source_role] {
-                        for (int64_t expert = worker; expert < cur->ne[2]; expert += workers)
-                            if (!ggml_expert_model_source_add_part((ggml_expert_model_source *) expert_store_source,
-                                    (uint64_t) layer, expert, source_role, weight->idx, weight->offs + expert*cur->nb[2],
-                                    cur->nb[2], (const char *)cur->data + expert*cur->nb[2])) return false;
-                        return true;
-                    }));
-                    for (auto & job : source_hash_jobs) if (!job.get()) throw std::runtime_error("failed to capture routed bundle first-read identity");
+                    const int64_t chunk = (cur->ne[2] + workers - 1)/workers;
+                    const auto hash_start = std::chrono::steady_clock::now();
+                    for (int64_t worker = 0; worker < workers; ++worker) {
+                        const int64_t begin=worker*chunk,end=std::min(cur->ne[2],begin+chunk);
+                        expert_hash_pool->submit([this, begin, end, cur, weight, layer, source_role, &source_hash_ok] {
+                            for (int64_t expert=begin;expert<end;++expert) if (!ggml_expert_model_source_add_part((ggml_expert_model_source *) expert_store_source,
+                                    (uint64_t)layer,expert,source_role,weight->idx,weight->offs+expert*cur->nb[2],cur->nb[2],(const char*)cur->data+expert*cur->nb[2])) source_hash_ok=false;
+                        });
+                    }
+                    expert_hash_pool->wait();
+                    expert_hash_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-hash_start).count();
+                    if (!source_hash_ok) throw std::runtime_error("failed to capture routed bundle first-read identity");
                 }
                 if (check_tensors) {
                     validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
@@ -1720,6 +1744,7 @@ bool llama_model_loader::load_all_data(
         }
     }
 
+    if (expert_store_source) LLAMA_LOG_INFO("%s: expert-store phases read=%.3f s hash_index=%.3f s\n", __func__, expert_read_us/1e6, expert_hash_us/1e6);
     return true;
 }
 
