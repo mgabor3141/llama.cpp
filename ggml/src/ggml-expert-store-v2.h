@@ -11,6 +11,9 @@ extern "C" {
 // M1 store-owned host arena. The entire logical range has a stable virtual
 // address; residency is tracked at OS-page granularity.
 GGML_API ggml_backend_buffer_type_t ggml_backend_expert_store_buffer_type(void);
+typedef enum ggml_status (*ggml_expert_store_repack_init_fn)(struct ggml_tensor * tensor);
+typedef int (*ggml_expert_store_repack_set_fn)(struct ggml_tensor * tensor, const void * data, size_t size);
+GGML_API void ggml_expert_store_set_repack_hooks(ggml_expert_store_repack_init_fn init_fn, ggml_expert_store_repack_set_fn set_fn);
 GGML_API int ggml_expert_store_v2_enabled(void);
 GGML_API int ggml_expert_store_is_buffer(const ggml_backend_buffer_t buffer);
 GGML_API int ggml_expert_store_set_resident(ggml_backend_buffer_t buffer, size_t offset, size_t size, int resident);

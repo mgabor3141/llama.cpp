@@ -17,6 +17,7 @@
 #include <cstdio>  // for GGML_ASSERT
 
 #include "repack.h"
+#include "../ggml-expert-store-v2.h"
 
 #if defined(__GNUC__)
 #pragma GCC diagnostic ignored "-Woverlength-strings"
@@ -4742,6 +4743,9 @@ static void ggml_backend_cpu_repack_buffer_set_tensor(ggml_backend_buffer_t buff
     GGML_UNUSED(buffer);
 }
 
+static enum ggml_status expert_store_repack_init(ggml_tensor * tensor) { tensor->extra=(void*)const_cast<ggml::cpu::tensor_traits *>(ggml_repack_get_optimal_repack_type(tensor)); return GGML_STATUS_SUCCESS; }
+static int expert_store_repack_set(ggml_tensor * tensor,const void * data,size_t size) { auto traits=(ggml::cpu::repack::tensor_traits_base*)tensor->extra; return traits ? traits->repack(tensor,data,size) : -1; }
+
 static const char * ggml_backend_cpu_repack_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
     return "CPU_REPACK";
 
@@ -4775,7 +4779,7 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
         if (    op->op == GGML_OP_MUL_MAT &&
                 op->src[0]->buffer &&
                 (ggml_n_dims(op->src[0]) == 2) &&
-                op->src[0]->buffer->buft == ggml_backend_cpu_repack_buffer_type() &&
+                (op->src[0]->buffer->buft == ggml_backend_cpu_repack_buffer_type() || ggml_expert_store_is_buffer(op->src[0]->buffer)) &&
                 ggml_repack_get_optimal_repack_type(op->src[0])
                 ) {
             if (op->src[1]->buffer && !ggml_backend_buft_is_host(op->src[1]->buffer->buft)) {
@@ -4791,7 +4795,7 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
         } else if (op->op == GGML_OP_MUL_MAT_ID
                 && op->src[0]->buffer
                 && (ggml_n_dims(op->src[0]) == 3)
-                && op->src[0]->buffer->buft == ggml_backend_cpu_repack_buffer_type()
+                && (op->src[0]->buffer->buft == ggml_backend_cpu_repack_buffer_type() || ggml_expert_store_is_buffer(op->src[0]->buffer))
                 && ggml_repack_get_optimal_repack_type(op->src[0])
                 ) {
             if (op->src[1]->buffer && !ggml_backend_buft_is_host(op->src[1]->buffer->buft)) {
@@ -4809,7 +4813,7 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
 
     ggml::cpu::tensor_traits * get_tensor_traits(const struct ggml_tensor * op) override {
         if (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) {
-            if (op->src[0]->buffer && op->src[0]->buffer->buft == ggml_backend_cpu_repack_buffer_type()) {
+            if (op->src[0]->buffer && (op->src[0]->buffer->buft == ggml_backend_cpu_repack_buffer_type() || ggml_expert_store_is_buffer(op->src[0]->buffer))) {
                 return (ggml::cpu::tensor_traits *) op->src[0]->extra;
             }
         }
@@ -4819,6 +4823,7 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
 }  // namespace ggml::cpu::repack
 
 ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
+    ggml_expert_store_set_repack_hooks(expert_store_repack_init, expert_store_repack_set);
     static struct ggml_backend_buffer_type ggml_backend_cpu_buffer_type_repack = {
         /* .iface    = */ {
                            /* .get_name         = */ ggml_backend_cpu_repack_buffer_type_get_name,

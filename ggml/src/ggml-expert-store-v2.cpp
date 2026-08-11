@@ -32,6 +32,8 @@ struct expert_arena {
 
 static std::atomic<size_t> g_arena_virtual{0}, g_arena_logical{0}, g_arena_populated{0}, g_arena_metadata{0}, g_arena_descriptors{0}, g_audit_protected{0};
 static std::atomic<size_t> g_source_fds{0}, g_source_index{0}, g_source_hash_states{0};
+static ggml_expert_store_repack_init_fn g_repack_init=nullptr;static ggml_expert_store_repack_set_fn g_repack_set=nullptr;
+void ggml_expert_store_set_repack_hooks(ggml_expert_store_repack_init_fn i,ggml_expert_store_repack_set_fn s){g_repack_init=i;g_repack_set=s;}
 
 
 static expert_arena * arena_of(ggml_backend_buffer_t b) { return (expert_arena *) b->context; }
@@ -66,9 +68,9 @@ static void arena_free(ggml_backend_buffer_t b) {
     delete a;
 }
 static void * arena_base(ggml_backend_buffer_t b) { return arena_of(b)->base; }
-static enum ggml_status arena_init_tensor(ggml_backend_buffer_t, ggml_tensor *) { return GGML_STATUS_SUCCESS; }
+static enum ggml_status arena_init_tensor(ggml_backend_buffer_t, ggml_tensor * t) { return g_repack_init ? g_repack_init(t) : GGML_STATUS_SUCCESS; }
 static void arena_memset(ggml_backend_buffer_t b, ggml_tensor * t, uint8_t v, size_t o, size_t n) { require_tensor_range(b,t,o,n,"memset"); memset((char*)t->data+o,v,n); }
-static void arena_set(ggml_backend_buffer_t b, ggml_tensor * t, const void * p, size_t o, size_t n) { require_tensor_range(b,t,o,n,"set"); memcpy((char*)t->data+o,p,n); }
+static void arena_set(ggml_backend_buffer_t b, ggml_tensor * t, const void * p, size_t o, size_t n) { require_tensor_range(b,t,o,n,"set"); if(g_repack_set&&t->extra){if(o||n!=ggml_nbytes(t)||g_repack_set(t,p,n))GGML_ABORT("expert-store: repack set failed");}else memcpy((char*)t->data+o,p,n); }
 static void arena_get(ggml_backend_buffer_t b, const ggml_tensor * t, void * p, size_t o, size_t n) { require_tensor_range(b,t,o,n,"get"); memcpy(p,(char*)t->data+o,n); }
 static bool arena_cpy(ggml_backend_buffer_t b, const ggml_tensor * src, ggml_tensor * dst) {
     require_tensor_range(b,dst,0,ggml_nbytes(dst),"copy destination");
@@ -101,7 +103,7 @@ static ggml_backend_buffer_t arena_alloc(ggml_backend_buffer_type_t buft, size_t
         return ggml_backend_buffer_init(buft,arena_i,a.release(),rounded);
     } catch (...) { munmap(p,rounded); return nullptr; }
 }
-static size_t arena_alignment(ggml_backend_buffer_type_t) { return (size_t)sysconf(_SC_PAGESIZE); }
+static size_t arena_alignment(ggml_backend_buffer_type_t) { return ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type()); }
 static size_t arena_max_size(ggml_backend_buffer_type_t) { return SIZE_MAX; }
 static bool arena_host(ggml_backend_buffer_type_t) { return true; }
 static const char * arena_name(ggml_backend_buffer_type_t) { return "ExpertStoreV2Host"; }
@@ -141,7 +143,7 @@ int ggml_expert_source_identity_get(const ggml_expert_source*s,ggml_expert_sourc
 int ggml_expert_source_read(ggml_expert_source*s,uint64_t off,void*dst,size_t n,uint64_t*h){if(!s||!dst||off>s->id.size||n>s->id.size-off)return 0;size_t done=0;while(done<n){ssize_t r=pread(s->fd,(char*)dst+done,n-done,(off_t)(off+done));if(r<=0)return 0;done+=(size_t)r;}if(h)*h=XXH3_64bits(dst,n);return 1;}
 
 struct model_part { size_t file_idx; uint64_t offset; size_t size; };
-struct model_bundle { std::vector<model_part> parts; XXH3_state_t * hash_state = nullptr; uint64_t xxh3 = 0; size_t bytes = 0; int next_role = 1; };
+struct model_bundle { std::vector<model_part> parts; XXH3_state_t * hash_state=nullptr; uint64_t xxh3=0; size_t bytes=0; int next_role=1; };
 struct ggml_expert_model_source { std::vector<int> fds; std::map<std::pair<uint64_t,int64_t>,model_bundle> bundles; std::mutex mu; };
 static bool pread_full(int fd, uint64_t off, void * dst, size_t n) {
     size_t done=0; while(done<n) { ssize_t r=pread(fd,(char*)dst+done,n-done,(off_t)(off+done)); if(r<=0)return false; done+=(size_t)r; } return true;
@@ -151,19 +153,16 @@ ggml_expert_model_source * ggml_expert_model_source_create(const int * fds,size_
     auto*s=new ggml_expert_model_source;
     for(size_t i=0;i<n;++i){int d=fcntl(fds[i],F_DUPFD_CLOEXEC,3);if(d<0){ggml_expert_model_source_destroy(s);return nullptr;}s->fds.push_back(d);++g_source_fds;}return s;
 }
-void ggml_expert_model_source_destroy(ggml_expert_model_source*s){if(s){for(int fd:s->fds){close(fd);--g_source_fds;}for(const auto&kv:s->bundles){g_source_index-=sizeof(kv.first)+sizeof(model_bundle)+kv.second.parts.capacity()*sizeof(model_part);XXH3_freeState(kv.second.hash_state);if(kv.second.hash_state)g_source_hash_states-=sizeof(XXH3_state_t);}delete s;}}
+void ggml_expert_model_source_destroy(ggml_expert_model_source*s){if(s){for(int fd:s->fds){close(fd);--g_source_fds;}for(const auto&kv:s->bundles){g_source_index-=sizeof(kv.first)+sizeof(model_bundle)+kv.second.parts.capacity()*sizeof(model_part);if(kv.second.hash_state){XXH3_freeState(kv.second.hash_state);g_source_hash_states-=sizeof(XXH3_state_t);}}delete s;}}
 int ggml_expert_model_source_add_part(ggml_expert_model_source*s,uint64_t owner,int64_t expert,int role,size_t fi,uint64_t off,size_t n,const void*data){
-    if(!s||role<1||role>3||fi>=s->fds.size()||!data||!n)return 0;
-    struct stat st{};if(fstat(s->fds[fi],&st)||off>(uint64_t)st.st_size||n>(uint64_t)st.st_size-off)return 0;
-    auto key=std::make_pair(owner,expert);model_bundle * bp=nullptr;{
-        std::lock_guard<std::mutex> l(s->mu);auto it=s->bundles.find(key);bool fresh=it==s->bundles.end();if(fresh&&role!=1)return 0;if(fresh)it=s->bundles.emplace(key,model_bundle{}).first;auto &b=it->second;if(role!=b.next_role)return 0;size_t old_cap=b.parts.capacity();b.parts.push_back({fi,off,n});b.bytes+=n;if(fresh){g_source_index+=sizeof(key)+sizeof(model_bundle);b.hash_state=XXH3_createState();if(b.hash_state)g_source_hash_states+=sizeof(XXH3_state_t);if(!b.hash_state||XXH3_64bits_reset(b.hash_state)!=XXH_OK){s->bundles.erase(it);return 0;}}g_source_index+=(b.parts.capacity()-old_cap)*sizeof(model_part);++b.next_role;bp=&b;
-    }
-    if(XXH3_64bits_update(bp->hash_state,data,n)!=XXH_OK)return 0;
-    bp->xxh3=XXH3_64bits_digest(bp->hash_state);if(role==3){XXH3_freeState(bp->hash_state);bp->hash_state=nullptr;g_source_hash_states-=sizeof(XXH3_state_t);}return 1;
-}
+ if(!s||role<1||role>3||fi>=s->fds.size()||!data||!n)return 0;
+ struct stat st{};if(fstat(s->fds[fi],&st)||off>(uint64_t)st.st_size||n>(uint64_t)st.st_size-off)return 0;auto key=std::make_pair(owner,expert);model_bundle*bp=nullptr;{
+ std::lock_guard<std::mutex>l(s->mu);auto it=s->bundles.find(key);bool fresh=it==s->bundles.end();if(fresh&&role!=1)return 0;if(fresh)it=s->bundles.emplace(key,model_bundle{}).first;auto&b=it->second;if(role!=b.next_role)return 0;size_t old=b.parts.capacity();b.parts.push_back({fi,off,n});b.bytes+=n;if(fresh){g_source_index+=sizeof(key)+sizeof(model_bundle);b.hash_state=XXH3_createState();if(!b.hash_state||XXH3_64bits_reset(b.hash_state)!=XXH_OK){s->bundles.erase(it);return 0;}g_source_hash_states+=sizeof(XXH3_state_t);}g_source_index+=(b.parts.capacity()-old)*sizeof(model_part);++b.next_role;bp=&b;}
+ if(XXH3_64bits_update(bp->hash_state,data,n)!=XXH_OK)return 0;
+ bp->xxh3=XXH3_64bits_digest(bp->hash_state);if(role==3){XXH3_freeState(bp->hash_state);bp->hash_state=nullptr;g_source_hash_states-=sizeof(XXH3_state_t);}return 1;}
 int ggml_expert_model_source_recovery_read(ggml_expert_model_source*s,uint64_t owner,int64_t expert,void*dst,size_t cap,size_t*out){
     if(!s||!dst)return 0;
-    std::lock_guard<std::mutex>l(s->mu);auto it=s->bundles.find({owner,expert});if(it==s->bundles.end()||cap<it->second.bytes)return 0;size_t at=0;
+    std::lock_guard<std::mutex>l(s->mu);auto it=s->bundles.find({owner,expert});if(it==s->bundles.end()||it->second.parts.size()!=3||cap<it->second.bytes)return 0;size_t at=0;
     for(const auto&p:it->second.parts){if(!pread_full(s->fds[p.file_idx],p.offset,(char*)dst+at,p.size))return 0;at+=p.size;}uint64_t got=XXH3_64bits(dst,at);if(got!=it->second.xxh3){fprintf(stderr,"expert-store: recovery hash mismatch owner=%llu expert=%lld expected=%016llx got=%016llx\n",(unsigned long long)owner,(long long)expert,(unsigned long long)it->second.xxh3,(unsigned long long)got);return 0;}if(out)*out=at;return 1;
 }
 size_t ggml_expert_model_source_bundle_count(const ggml_expert_model_source*s){return s?s->bundles.size():0;}

@@ -281,6 +281,7 @@ llama_build_and_test(test-moe-cache-fit.cpp)
 llama_build_and_test(test-moe-expert-store.cpp)
 llama_build_and_test(test-expert-store-v2.cpp)
 llama_build(test-m1-lifecycle.cpp)
+llama_build(m1-logits-dump.cpp)
 
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model")
 llama_build_and_test(test-autorelease.cpp       LABEL "model")
