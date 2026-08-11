@@ -182,7 +182,8 @@ int ggml_expert_store_audit_hole(const void*m,int32_t layer,int64_t expert){auto
 int ggml_expert_store_registration_is_complete(const void*m){auto s=get_model(m);if(!s)return 0;std::lock_guard<std::mutex>l(s->mu);return s->expected==s->registered;}
 int ggml_expert_store_registration_validate_model(const void*m){auto s=get_model(m);if(!s)return 0;std::lock_guard<std::mutex>l(s->mu);s->closed=true;return s->expected==s->registered;}
 int ggml_expert_store_pin_tensor_read(const void*tensor,int64_t expert,ggml_expert_store_pin*p,int*role){
- if(!tensor||!p||!role)return 0;std::vector<std::shared_ptr<model_placement>>models;{std::lock_guard<std::mutex>l(g_models_mu);for(auto&kv:g_models)models.push_back(kv.second);}
+ if(!tensor||!p||!role)return 0;
+ std::vector<std::shared_ptr<model_placement>>models;{std::lock_guard<std::mutex>l(g_models_mu);for(auto&kv:g_models)models.push_back(kv.second);}
  for(auto&s:models){std::lock_guard<std::mutex>l(s->mu);if(!s->closed||!s->registered.count(tensor))continue;for(auto&be:s->bundles){if(be.first.second!=expert)continue;for(int r=0;r<3;++r){if(be.second.tensors[r]!=tensor)continue;for(auto&c:be.second.copies){if(c.id!=be.second.authority||c.retired||!c.verified)continue;++c.pins;p->layer=be.first.first;p->expert=expert;p->copy_id=c.id;p->generation=c.generation;p->tier=c.tier;for(int j=0;j<3;++j){p->parts[j]=c.parts[j];p->part_bytes[j]=be.second.bytes[j];if(!p->parts[j]){--c.pins;return 0;}}*role=r;return 1;}}}}
  return 0;
 }
