@@ -39,8 +39,9 @@ GGML_API int  ggml_expert_store_model_begin(const void * model);
 GGML_API void ggml_expert_store_model_end(const void * model);
 GGML_API int  ggml_expert_store_expect_tensor(const void * model, const void * tensor);
 GGML_API int  ggml_expert_store_register_bundle(const void * model, int32_t layer, int64_t expert,
-        const int roles[3], const void * const tensors[3], void * const canonical_parts[3], const size_t part_bytes[3]);
+        const int roles[3], const void * const tensors[3], void * const canonical_parts[3], const size_t part_bytes[3], const ggml_backend_buffer_t buffers[3], const size_t buffer_offsets[3]);
 GGML_API int  ggml_expert_store_registration_validate_model(const void * model);
+GGML_API int ggml_expert_store_audit_hole(const void * model, int32_t layer, int64_t expert);
 GGML_API int  ggml_expert_store_registration_is_complete(const void * model);
 
 struct ggml_expert_source;
@@ -64,6 +65,7 @@ GGML_API int ggml_expert_model_source_add_part(struct ggml_expert_model_source *
         int role, size_t file_idx, uint64_t offset, size_t size, const void * first_read_data);
 GGML_API int ggml_expert_model_source_recovery_read(struct ggml_expert_model_source * source, uint64_t owner, int64_t expert,
         void * dst, size_t capacity, size_t * bytes_read);
+GGML_API int ggml_expert_model_source_validate_all(struct ggml_expert_model_source * source, size_t * validated);
 GGML_API size_t ggml_expert_model_source_bundle_count(const struct ggml_expert_model_source * source);
 
 enum ggml_expert_store_tier { GGML_EXPERT_STORE_HOST = 0, GGML_EXPERT_STORE_DEVICE = 1 };

@@ -4177,6 +4177,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                     const size_t sizeof_mmid_row_mapping = sizeof(int64_t);
 
                     size += sizeof_mmid_row_mapping*ne02*(ne12 + 1);
+                    size += ne02*(sizeof(ggml_expert_store_pin)+sizeof(int)+1);
 
                     return true;
                 }
@@ -4428,7 +4429,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
         GGML_ASSERT(params->wsize >=
                 (GGML_PAD(nbw3, sizeof(int64_t)) +
-                 n_as*(ne12 + 1)*sizeof(mmid_row_mapping))
+                 n_as*(ne12 + 1)*sizeof(mmid_row_mapping) + n_as*(sizeof(ggml_expert_store_pin)+sizeof(int)+1))
                 );
 
         auto * wdata          = (char *)params->wdata;
@@ -4437,6 +4438,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         // total of [n_as][ne12 + 1] elements of type mmid_row_mapping (2*int32_t = int64_t)
         auto * matrix_row_counts = (int64_t *) (wdata_src1_end);                                        // [n_as]
         struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *) (matrix_row_counts + n_as); // [n_as][ne12]
+        auto * store_pins=(ggml_expert_store_pin*)(matrix_rows+n_as*ne12);auto * store_roles=(int*)(store_pins+n_as);auto * store_valid=(unsigned char*)(store_roles+n_as);
 
         // src1: float32 => param type
         for (int64_t i12 = 0; i12 < ne12; ++i12) {
@@ -4452,6 +4454,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         if (ith == 0) {
             // initialize matrix_row_counts
             memset(matrix_row_counts, 0, n_as * sizeof(int64_t));
+            memset(store_valid,0,n_as);
 
             // group rows by src0 matrix
             for (int32_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
@@ -4468,6 +4471,8 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         }
 
         ggml_barrier(params->threadpool);
+        if(ith==0&&ggml_expert_store_is_buffer(src0->buffer))for(int e=0;e<n_as;++e)if(matrix_row_counts[e]>0){if(!ggml_expert_store_pin_tensor_read(src0,e,&store_pins[e],&store_roles[e]))GGML_ABORT("expert-store: repack read plan pin failed");store_valid[e]=1;}
+        ggml_barrier(params->threadpool);
 
         // compute each matrix multiplication in sequence
         for (int cur_a = 0; cur_a < n_as; ++cur_a) {
@@ -4477,7 +4482,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                 continue;
             }
 
-            const auto * src0_cur = (const char *) src0->data + cur_a*nb02;
+            const auto * src0_cur = store_valid[cur_a] ? (const char*)store_pins[cur_a].parts[store_roles[cur_a]] : (const char *) src0->data + cur_a*nb02;
 
             //const int64_t nr0 = ne01; // src0 rows
             const int64_t nr1 = cne1; // src1 rows
@@ -4514,6 +4519,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                     src0_cur + src0_cur_start * nb01, src1_col, 1, src0_cur_end - src0_cur_start);
             }
         }
+        ggml_barrier(params->threadpool);if(ith==0)for(int e=0;e<n_as;++e)if(store_valid[e])ggml_expert_store_unpin_read(nullptr,&store_pins[e]);ggml_barrier(params->threadpool);
 #undef MMID_MATRIX_ROW
     }
 

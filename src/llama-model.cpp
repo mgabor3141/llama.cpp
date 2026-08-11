@@ -1771,7 +1771,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     size_t part_bytes[3] = {layer.ffn_gate_exps->nb[2], layer.ffn_up_exps->nb[2], layer.ffn_down_exps->nb[2]};
                     for (int64_t expert = 0; expert < layer.ffn_gate_exps->ne[2]; ++expert) {
                         void * canonical[3] = {(char *)layer.ffn_gate_exps->data + expert*part_bytes[0], (char *)layer.ffn_up_exps->data + expert*part_bytes[1], (char *)layer.ffn_down_exps->data + expert*part_bytes[2]};
-                        if (!ggml_expert_store_register_bundle(this, layer_index, expert, roles, tensors, canonical, part_bytes)) throw std::runtime_error("failed atomic expert bundle registration");
+                        ggml_backend_buffer_t store_buffers[3] = {layer.ffn_gate_exps->buffer, layer.ffn_up_exps->buffer, layer.ffn_down_exps->buffer};
+                        size_t store_offsets[3] = {(size_t)((char*)canonical[0]-(char*)ggml_backend_buffer_get_base(store_buffers[0])), (size_t)((char*)canonical[1]-(char*)ggml_backend_buffer_get_base(store_buffers[1])), (size_t)((char*)canonical[2]-(char*)ggml_backend_buffer_get_base(store_buffers[2]))};
+                        if (!ggml_expert_store_register_bundle(this, layer_index, expert, roles, tensors, canonical, part_bytes, store_buffers, store_offsets)) throw std::runtime_error("failed atomic expert bundle registration");
                     }
                 }
                 for (ggml_tensor * tensor : {
@@ -1818,6 +1820,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     if (ggml_expert_store_v2_enabled() && !ggml_expert_store_registration_validate_model(this)) {
         throw std::runtime_error("expert-store tensors were not registered before graph creation");
     }
+    if (ggml_expert_store_v2_enabled() && getenv("LLAMA_EXPERT_STORE_VALIDATE_SOURCE")) { size_t validated=0;if(!ggml_expert_model_source_validate_all(pimpl->expert_source,&validated)||validated!=layers.size()*hparams.n_expert)throw std::runtime_error("expert source all-bundle validation failed");fprintf(stderr,"M1_SOURCE_BUNDLES_VALIDATED=%zu\n",validated); }
+    if (const char * audit=getenv("LLAMA_EXPERT_STORE_AUDIT_HOLE")) { int layer=-1,expert=-1;if(sscanf(audit,"%d:%d",&layer,&expert)!=2||!ggml_expert_store_audit_hole(this,layer,expert))throw std::runtime_error("failed to install expert-store audit hole"); }
 
     const char * static_mode =
         getenv("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE");
