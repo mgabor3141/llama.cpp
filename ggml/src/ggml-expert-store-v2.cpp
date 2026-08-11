@@ -27,6 +27,7 @@ struct expert_arena {
     size_t protected_bytes;
     size_t page;
     std::vector<uint8_t> resident;
+    bool nohuge=false;
     std::mutex mu;
 };
 
@@ -94,10 +95,7 @@ static ggml_backend_buffer_t arena_alloc(ggml_backend_buffer_type_t buft, size_t
     void * p=mmap(nullptr,rounded,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     if (p==MAP_FAILED) return nullptr;
     try {
-#ifdef MADV_NOHUGEPAGE
-        (void)madvise(p,rounded,MADV_NOHUGEPAGE);
-#endif
-        std::unique_ptr<expert_arena> a(new expert_arena{p,rounded,size,audit_pages*page,page,std::vector<uint8_t>(rounded/page,1),{}});
+        std::unique_ptr<expert_arena> a(new expert_arena{p,rounded,size,audit_pages*page,page,std::vector<uint8_t>(rounded/page,1),false,{}});
         if(audit_pages){if(mprotect((char*)p+logical,audit_pages*page,PROT_NONE)){munmap(p,rounded);return nullptr;}for(size_t i=logical/page;i<rounded/page;++i)a->resident[i]=0;}
         g_arena_virtual+=rounded;g_arena_logical+=size;g_arena_populated+=size;g_arena_metadata+=a->resident.capacity();g_arena_descriptors+=sizeof(expert_arena);g_audit_protected+=a->protected_bytes;
         return ggml_backend_buffer_init(buft,arena_i,a.release(),rounded);
@@ -126,6 +124,9 @@ int ggml_expert_store_set_resident(ggml_backend_buffer_t b,size_t o,size_t n,int
     const size_t po=f*a->page, pn=(l-f)*a->page;
     if(resident){if(!ggml_expert_store_prepare_host_write(b,o,n))return 0;return ggml_expert_store_publish_host_write(b,o,n);}
     std::lock_guard<std::mutex> lock(a->mu);
+#ifdef MADV_NOHUGEPAGE
+    if(!a->nohuge){if(madvise(a->base,a->size,MADV_NOHUGEPAGE))return 0;a->nohuge=true;}
+#endif
     if(mprotect((char*)a->base+po,pn,PROT_NONE))return 0;
     size_t removed=0;for(size_t i=f;i<l;++i)if(a->resident[i]){a->resident[i]=0;removed+=logical_page_bytes(a,i);}g_arena_populated-=removed;
     if(madvise((char*)a->base+po,pn,MADV_DONTNEED))return 0;
