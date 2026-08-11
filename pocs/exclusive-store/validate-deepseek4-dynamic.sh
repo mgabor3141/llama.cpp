@@ -24,7 +24,7 @@ PERPLEXITY=$BUILD/bin/llama-perplexity
 [[ $MODEL == *-00001-of-00005.gguf ]] || {
     echo "MODEL must name shard 00001-of-00005" >&2; exit 2; }
 REVISION=$(git -C "$ROOT" rev-parse HEAD)
-SHORT=${REVISION:0:8}
+SHORT=$(git -C "$ROOT" rev-parse --short HEAD)
 mkdir -p "$OUT"
 # A version string alone cannot detect a stale object compiled from a dirty
 # patch. Rebuild every qualification executable and shared library from the
