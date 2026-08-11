@@ -98,8 +98,12 @@ static ggml_backend_buffer_t arena_alloc(ggml_backend_buffer_type_t buft, size_t
     try {
         std::unique_ptr<expert_arena> a(new expert_arena{p,rounded,size,audit_pages*page,page,std::vector<uint8_t>(rounded/page,1),false,{}});
         if(audit_pages){if(mprotect((char*)p+logical,audit_pages*page,PROT_NONE)){munmap(p,rounded);return nullptr;}for(size_t i=logical/page;i<rounded/page;++i)a->resident[i]=0;}
-        g_arena_virtual+=rounded;g_arena_logical+=size;g_arena_populated+=size;g_arena_metadata+=a->resident.capacity();g_arena_descriptors+=sizeof(expert_arena);g_audit_protected+=a->protected_bytes;
-        return ggml_backend_buffer_init(buft,arena_i,a.release(),rounded);
+        if(getenv("LLAMA_EXPERT_STORE_TEST_ARENA_ALLOC_THROW"))throw std::bad_alloc();
+        ggml_backend_buffer_t buffer=ggml_backend_buffer_init(buft,arena_i,a.get(),rounded);
+        if(!buffer){munmap(p,rounded);return nullptr;}
+        a.release();
+        g_arena_virtual+=rounded;g_arena_logical+=size;g_arena_populated+=size;g_arena_metadata+=rounded/page;g_arena_descriptors+=sizeof(expert_arena);g_audit_protected+=audit_pages*page;
+        return buffer;
     } catch (...) { munmap(p,rounded); return nullptr; }
 }
 static size_t arena_alignment(ggml_backend_buffer_type_t) { return ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type()); }
