@@ -5115,7 +5115,9 @@ static int moe_cache_collect(
     const int pins_per_hit = node && node->host_base2 ? 2 : 1;
     if (!node || !node->dispatched || n_hits <= 0 ||
         n_hits > moe_cache_node_rows_max ||
-        n_hits * pins_per_hit != node->n_pins ||
+        (node && node->session->config.dynamic_exclusive && !node->host_base2
+            ? n_hits * pins_per_hit > node->n_pins
+            : n_hits * pins_per_hit != node->n_pins) ||
         !dst_rows || n_out != node->n_out) {
         return 0;
     }
