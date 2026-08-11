@@ -9,6 +9,7 @@ import argparse, hashlib, json, math, os, pathlib, re, signal, subprocess, threa
 
 MIB = 1 << 20
 OVERRIDES = (
+    r"token_embd\.weight=CUDA1,"
     r"blk\.(30|34|38|42)\.ffn_(gate|up|down)_exps\.weight=CUDA0,"
     r"blk\.(31|35|39)\.ffn_(gate|up|down)_exps\.weight=CUDA1,"
     r"blk\.(32|36|40)\.ffn_(gate|up|down)_exps\.weight=CUDA2,"
@@ -127,7 +128,7 @@ def run(args, label, dynamic, port):
     else:
         env.pop("GGML_CUDA_MOE_EXPERT_STORE_DYNAMIC_EXCLUSIVE", None)
     command = [str(args.server), "-m", str(args.model), "--host", "127.0.0.1",
-        "--port", str(port), "--parallel", "1", "--load-mode", "dio",
+        "--port", str(port), "--parallel", "1", "--load-mode", "none",
         "--moe-cache", str(args.budget_mib) if dynamic else "off",
         "--n-cpu-moe", "30", "-ot", OVERRIDES, "-ngl", "99", "--fit", "off",
         "-sm", "layer", "-ts", "1,1,1,1", "-c", "8192", "-b", "4096",
