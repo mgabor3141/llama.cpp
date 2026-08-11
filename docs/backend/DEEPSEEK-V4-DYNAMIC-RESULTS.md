@@ -17,7 +17,7 @@ Implementation stack, based on reviewed `1e85ed5f0`:
 - `c24c03c6f` — final tested source and explicit input-embedding placement.
 
 Raw logs, commands, patches, JSON, cgroup output, and checksums are retained in
-`artifacts/deepseek-v4/`; `MANIFEST.sha256` covers 74 files. DSpark variables
+`artifacts/deepseek-v4/`; `MANIFEST.sha256` covers 86 files. DSpark variables
 were not enabled in any run.
 
 ## Automated CUDA tests
