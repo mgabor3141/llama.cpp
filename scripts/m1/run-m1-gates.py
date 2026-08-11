@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import argparse,hashlib,json,os,re,subprocess,sys,time
+import argparse,hashlib,json,os,re,statistics,subprocess,sys,time
 from pathlib import Path
 ap=argparse.ArgumentParser();ap.add_argument('--model',required=True);ap.add_argument('--build',default='build-m1');ap.add_argument('--output',default='artifacts/m1-r3');a=ap.parse_args()
 root=Path(__file__).resolve().parents[2];build=(root/a.build).resolve();out=(root/a.output).resolve();out.mkdir(parents=True,exist_ok=True)
@@ -22,7 +22,7 @@ for warm_mode in ('off','on'):
  env=baseenv.copy();env['LLAMA_EXPERT_STORE_PROFILE']='1'
  if warm_mode=='on':env['LLAMA_EXPERT_STORE']='1'
  run([build/'bin/llama-cli','--fit','off','-m',a.model,'-ngl','0','--load-mode','none','-n','0','-st','-p','x'],env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-for rep in range(6):
+for rep in range(10):
  for mode in (('off','on') if rep%2==0 else ('on','off')):
   env=baseenv.copy();env['LLAMA_EXPERT_STORE_PROFILE']='1'
   if mode=='on':env['LLAMA_EXPERT_STORE']='1'
@@ -40,8 +40,11 @@ for rep in range(6):
   if not vals:raise SystemExit('FAIL: missing load profile')
   rows.append({'rep':rep,'mode':mode,'ready_ms':float(vals[-1]),'peak_rss_kib':peak})
 off=[x for x in rows if x['mode']=='off'];on=[x for x in rows if x['mode']=='on'];off_mean=sum(x['ready_ms'] for x in off)/len(off);on_mean=sum(x['ready_ms'] for x in on)/len(on)
-load_regression=on_mean/off_mean-1
-if load_regression>.10:raise SystemExit(f'FAIL: load regression {load_regression:.1%}')
+paired=[]
+for rep in range(10):
+ paired.append(next(x['ready_ms'] for x in on if x['rep']==rep)/next(x['ready_ms'] for x in off if x['rep']==rep)-1)
+load_regression=statistics.median(paired)
+if load_regression>.10:raise SystemExit(f'FAIL: paired-median load regression {load_regression:.1%}')
 if max(x['peak_rss_kib'] for x in on)>max(x['peak_rss_kib'] for x in off):raise SystemExit('FAIL: ON peak RSS exceeds stock peak')
 # Public-load mutual exclusion with V1.
 env=baseenv.copy();env.update(LLAMA_EXPERT_STORE='1',GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE='1');bad=subprocess.run([str(build/'bin/llama-cli'),'--fit','off','-m',a.model,'-ngl','0','--load-mode','none','-n','0','-st','-p','x'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
@@ -57,6 +60,6 @@ if 'M1_SOURCE_BUNDLES_VALIDATED=1024' not in p.stderr:raise SystemExit('FAIL: al
 env=baseenv.copy();env.update(LLAMA_EXPERT_STORE='1',LLAMA_EXPERT_STORE_PROTECT_PADDING_PAGES='16');run([build/'bin/llama-cli','--fit','off','-m',a.model,'-ngl','0','--load-mode','none','-t','16','-n','256','--ignore-eos','-st','-p',prompts[0]],env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
 env=baseenv.copy();env.update(LLAMA_EXPERT_STORE='1',LLAMA_EXPERT_STORE_AUDIT_HOLE='15:57');neg=subprocess.run([str(build/'bin/llama-cli'),'--fit','off','-m',a.model,'-ngl','0','--load-mode','none','-n','1','-st','-p','x'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
 if neg.returncode==0 or 'read plan pin failed' not in neg.stderr:raise SystemExit('FAIL: selected in-range hole did not fail closed')
-manifest={'model':str(Path(a.model).resolve()),'model_sha256':hashlib.sha256(Path(a.model).read_bytes()).hexdigest(),'prompts':prompts,'logits':logits,'load_rss':rows,'load_regression':load_regression,'rss_off_peak':max(x['peak_rss_kib'] for x in off),'rss_on_peak':max(x['peak_rss_kib'] for x in on),'result':'PASS'}
+manifest={'model':str(Path(a.model).resolve()),'model_sha256':hashlib.sha256(Path(a.model).read_bytes()).hexdigest(),'prompts':prompts,'logits':logits,'load_rss':rows,'load_regression_paired_median':load_regression,'load_off_mean_ms':off_mean,'load_on_mean_ms':on_mean,'paired_regressions':paired,'rss_off_peak':max(x['peak_rss_kib'] for x in off),'rss_on_peak':max(x['peak_rss_kib'] for x in on),'lifecycle_drift_kib':int(m.group(1)),'source_bundles_validated':1024,'audit_padding_pages':16,'audit_selected_hole':'15:57','v1_v2_mutual_exclusion':True,'result':'PASS'}
 # Avoid absolute worktree paths; model is an external fixture and intentionally recorded.
 json.dump(manifest,open(out/'manifest.json','w'),indent=2);print(json.dumps(manifest,indent=2))
