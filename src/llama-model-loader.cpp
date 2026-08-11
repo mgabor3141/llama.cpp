@@ -1592,7 +1592,7 @@ bool llama_model_loader::load_all_data(
                     }
                     std::vector<std::future<bool>> source_hash_jobs;
                     const int64_t workers = std::min<int64_t>(8, cur->ne[2]);
-                    for (int64_t worker = 0; worker < workers; ++worker) source_hash_jobs.emplace_back(std::async(std::launch::async, [=] {
+                    for (int64_t worker = 0; worker < workers; ++worker) source_hash_jobs.emplace_back(std::async(std::launch::async, [this, worker, workers, cur, weight, layer] {
                         for (int64_t expert = worker; expert < cur->ne[2]; expert += workers)
                             if (!ggml_expert_model_source_add_part((ggml_expert_model_source *) expert_store_source,
                                     (uint64_t) layer, expert, weight->idx, weight->offs + expert*cur->nb[2],

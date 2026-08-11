@@ -143,24 +143,29 @@ static bool pread_full(int fd, uint64_t off, void * dst, size_t n) {
     size_t done=0; while(done<n) { ssize_t r=pread(fd,(char*)dst+done,n-done,(off_t)(off+done)); if(r<=0)return false; done+=(size_t)r; } return true;
 }
 ggml_expert_model_source * ggml_expert_model_source_create(const int * fds,size_t n) {
-    if(!fds||!n)return nullptr; auto*s=new ggml_expert_model_source;
+    if(!fds||!n)return nullptr;
+    auto*s=new ggml_expert_model_source;
     for(size_t i=0;i<n;++i){int d=fcntl(fds[i],F_DUPFD_CLOEXEC,3);if(d<0){ggml_expert_model_source_destroy(s);return nullptr;}s->fds.push_back(d);++g_source_fds;}return s;
 }
 void ggml_expert_model_source_destroy(ggml_expert_model_source*s){if(s){for(int fd:s->fds){close(fd);--g_source_fds;}for(const auto&kv:s->bundles){g_source_index-=sizeof(kv.first)+sizeof(model_bundle)+kv.second.parts.capacity()*sizeof(model_part);XXH3_freeState(kv.second.hash_state);if(kv.second.hash_state)g_source_hash_states-=sizeof(XXH3_state_t);}delete s;}}
 int ggml_expert_model_source_add_part(ggml_expert_model_source*s,uint64_t owner,int64_t expert,size_t fi,uint64_t off,size_t n,const void*data){
-    if(!s||fi>=s->fds.size()||!data||!n)return 0;struct stat st{};if(fstat(s->fds[fi],&st)||off>(uint64_t)st.st_size||n>(uint64_t)st.st_size-off)return 0;
+    if(!s||fi>=s->fds.size()||!data||!n)return 0;
+    struct stat st{};if(fstat(s->fds[fi],&st)||off>(uint64_t)st.st_size||n>(uint64_t)st.st_size-off)return 0;
     auto key=std::make_pair(owner,expert);model_bundle * bp=nullptr;{
         std::lock_guard<std::mutex> l(s->mu);bool fresh=!s->bundles.count(key);auto &b=s->bundles[key];size_t old_cap=b.parts.capacity();b.parts.push_back({fi,off,n});b.bytes+=n;if(fresh){g_source_index+=sizeof(key)+sizeof(model_bundle);b.hash_state=XXH3_createState();if(b.hash_state)g_source_hash_states+=sizeof(XXH3_state_t);if(!b.hash_state||XXH3_64bits_reset(b.hash_state)!=XXH_OK)return 0;}g_source_index+=(b.parts.capacity()-old_cap)*sizeof(model_part);bp=&b;
     }
-    if(XXH3_64bits_update(bp->hash_state,data,n)!=XXH_OK)return 0;bp->xxh3=XXH3_64bits_digest(bp->hash_state);return 1;
+    if(XXH3_64bits_update(bp->hash_state,data,n)!=XXH_OK)return 0;
+    bp->xxh3=XXH3_64bits_digest(bp->hash_state);return 1;
 }
 int ggml_expert_model_source_add_bundle(ggml_expert_model_source*s,uint64_t owner,int64_t expert,const size_t fi[3],const uint64_t off[3],const size_t sz[3],const void*const data[3]){
-    if(!s||!fi||!off||!sz||!data)return 0;model_bundle b;XXH3_state_t*h=XXH3_createState();if(!h||XXH3_64bits_reset(h)!=XXH_OK)return 0;
+    if(!s||!fi||!off||!sz||!data)return 0;
+    model_bundle b;XXH3_state_t*h=XXH3_createState();if(!h||XXH3_64bits_reset(h)!=XXH_OK)return 0;
     for(size_t i=0;i<3;++i){if(fi[i]>=s->fds.size()||!data[i]||!sz[i]){XXH3_freeState(h);return 0;}struct stat st{};if(fstat(s->fds[fi[i]],&st)||off[i]>(uint64_t)st.st_size||sz[i]>(uint64_t)st.st_size-off[i]){XXH3_freeState(h);return 0;}b.parts.push_back({fi[i],off[i],sz[i]});b.bytes+=sz[i];XXH3_64bits_update(h,data[i],sz[i]);}
     b.xxh3=XXH3_64bits_digest(h);XXH3_freeState(h);std::lock_guard<std::mutex>l(s->mu);auto key=std::make_pair(owner,expert);if(s->bundles.count(key))return 0;g_source_index+=sizeof(key)+sizeof(model_bundle)+b.parts.capacity()*sizeof(model_part);s->bundles.emplace(key,std::move(b));return 1;
 }
 int ggml_expert_model_source_recovery_read(ggml_expert_model_source*s,uint64_t owner,int64_t expert,void*dst,size_t cap,size_t*out){
-    if(!s||!dst)return 0;std::lock_guard<std::mutex>l(s->mu);auto it=s->bundles.find({owner,expert});if(it==s->bundles.end()||cap<it->second.bytes)return 0;size_t at=0;
+    if(!s||!dst)return 0;
+    std::lock_guard<std::mutex>l(s->mu);auto it=s->bundles.find({owner,expert});if(it==s->bundles.end()||cap<it->second.bytes)return 0;size_t at=0;
     for(const auto&p:it->second.parts){if(!pread_full(s->fds[p.file_idx],p.offset,(char*)dst+at,p.size))return 0;at+=p.size;}uint64_t got=XXH3_64bits(dst,at);if(got!=it->second.xxh3){fprintf(stderr,"expert-store: recovery hash mismatch owner=%llu expert=%lld expected=%016llx got=%016llx\n",(unsigned long long)owner,(long long)expert,(unsigned long long)it->second.xxh3,(unsigned long long)got);return 0;}if(out)*out=at;return 1;
 }
 size_t ggml_expert_model_source_bundle_count(const ggml_expert_model_source*s){return s?s->bundles.size():0;}
