@@ -1009,7 +1009,9 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
 
 struct llama_model::impl {
     impl() = default;
-    ~impl() = default;
+    ~impl() { ggml_expert_model_source_destroy(expert_source); }
+
+    ggml_expert_model_source * expert_source = nullptr;
 
     uint64_t n_elements = 0;
 
@@ -1260,6 +1262,12 @@ void llama_model_base::load_vocab(llama_model_loader & ml) {
 }
 
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
+    if (ggml_expert_store_v2_enabled()) {
+        std::vector<int> source_fds;
+        for (const auto & file : ml.files) source_fds.push_back(file->file_id());
+        pimpl->expert_source = ggml_expert_model_source_create(source_fds.data(), source_fds.size());
+        if (!pimpl->expert_source) throw std::runtime_error("failed to retain Expert Store GGUF source fds");
+    }
     const auto & split_mode   = params.split_mode;
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
     const auto & tensor_split = params.tensor_split;
@@ -1753,7 +1761,23 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 ggml_moe_expert_inventory_register(&group);
             if (status == GGML_MOE_EXPERT_STORE_OK) {
                 accepted++;
-                if (ggml_expert_store_v2_enabled()) { ggml_expert_store_registration_note(3); }
+                if (ggml_expert_store_v2_enabled()) {
+                    ggml_expert_store_registration_note(3);
+                    const std::array<ggml_tensor *, 3> source_parts = {
+                        layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps,
+                    };
+                    for (int64_t expert = 0; expert < layer.ffn_gate_exps->ne[2]; ++expert) {
+                        for (ggml_tensor * tensor : source_parts) {
+                            const auto * weight = ml.get_weight(tensor->name);
+                            if (!weight || !ggml_expert_model_source_add_part(
+                                    pimpl->expert_source, (uint64_t)(uintptr_t)this, expert,
+                                    weight->idx, weight->offs + expert*tensor->nb[2], tensor->nb[2],
+                                    (const char *)tensor->data + expert*tensor->nb[2])) {
+                                throw std::runtime_error("failed to index/hash routed expert GGUF source");
+                            }
+                        }
+                    }
+                }
                 for (ggml_tensor * tensor : {
                         layer.ffn_gate_exps,
                         layer.ffn_up_exps,
