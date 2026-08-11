@@ -1,0 +1,120 @@
+#include "ggml-expert-store-v2.h"
+#include "ggml-backend-impl.h"
+#include "ggml-impl.h"
+#include "xxhash.h"
+
+#include <atomic>
+#include <cerrno>
+#include <climits>
+#include <cstring>
+#include <fcntl.h>
+#include <mutex>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+struct expert_arena {
+    void * base;
+    size_t size;
+    size_t page;
+    std::vector<uint8_t> resident;
+    std::mutex mu;
+};
+
+static std::atomic<size_t> g_store_tensors{0};
+static std::atomic<size_t> g_registered_tensors{0};
+static std::atomic<bool> g_registration_closed{false};
+
+static expert_arena * arena_of(ggml_backend_buffer_t b) { return (expert_arena *) b->context; }
+static void range_pages(expert_arena * a, size_t off, size_t len, size_t & first, size_t & last) {
+    if (off > a->size || len > a->size - off) GGML_ABORT("expert-store: range outside arena");
+    first = off/a->page;
+    last = len ? (off + len - 1)/a->page + 1 : first;
+}
+static bool resident_locked(expert_arena * a, size_t off, size_t len) {
+    size_t first, last; range_pages(a, off, len, first, last);
+    for (size_t i = first; i < last; ++i) if (!a->resident[i]) return false;
+    return true;
+}
+static void require_tensor_range(ggml_backend_buffer_t b, const ggml_tensor * t, size_t off, size_t len, const char * op) {
+    auto * a = arena_of(b);
+    const uintptr_t base = (uintptr_t) a->base;
+    const uintptr_t data = (uintptr_t) t->data;
+    if (data < base || data - base > a->size || off > a->size - (data-base) || len > a->size-(data-base)-off) {
+        GGML_ABORT("expert-store: %s outside store arena for tensor '%s'", op, t->name);
+    }
+    std::lock_guard<std::mutex> lock(a->mu);
+    if (!resident_locked(a, data-base+off, len)) {
+        GGML_ABORT("expert-store: %s overlaps a non-host-resident range for tensor '%s' (offset=%zu size=%zu)", op, t->name, off, len);
+    }
+}
+static void arena_free(ggml_backend_buffer_t b) {
+    auto * a = arena_of(b);
+    munmap(a->base, a->size);
+    delete a;
+}
+static void * arena_base(ggml_backend_buffer_t b) { return arena_of(b)->base; }
+static enum ggml_status arena_init_tensor(ggml_backend_buffer_t, ggml_tensor *) {
+    g_store_tensors.fetch_add(1, std::memory_order_relaxed);
+    return GGML_STATUS_SUCCESS;
+}
+static void arena_memset(ggml_backend_buffer_t b, ggml_tensor * t, uint8_t v, size_t o, size_t n) { require_tensor_range(b,t,o,n,"memset"); memset((char*)t->data+o,v,n); }
+static void arena_set(ggml_backend_buffer_t b, ggml_tensor * t, const void * p, size_t o, size_t n) { require_tensor_range(b,t,o,n,"set"); memcpy((char*)t->data+o,p,n); }
+static void arena_get(ggml_backend_buffer_t b, const ggml_tensor * t, void * p, size_t o, size_t n) { require_tensor_range(b,t,o,n,"get"); memcpy(p,(char*)t->data+o,n); }
+static bool arena_cpy(ggml_backend_buffer_t b, const ggml_tensor * src, ggml_tensor * dst) {
+    require_tensor_range(b,dst,0,ggml_nbytes(dst),"copy destination");
+    if (!src->buffer || !ggml_backend_buffer_is_host(src->buffer)) return false;
+    if (ggml_expert_store_is_buffer(src->buffer)) require_tensor_range(src->buffer,src,0,ggml_nbytes(src),"copy source");
+    memcpy(dst->data,src->data,ggml_nbytes(dst)); return true;
+}
+static void arena_clear(ggml_backend_buffer_t b, uint8_t v) {
+    auto * a=arena_of(b); std::lock_guard<std::mutex> lock(a->mu);
+    if (!resident_locked(a,0,a->size)) GGML_ABORT("expert-store: clear overlaps non-host-resident pages");
+    memset(a->base,v,a->size);
+}
+static const ggml_backend_buffer_i arena_i = { arena_free, arena_base, arena_init_tensor, arena_memset, arena_set, arena_get, nullptr, nullptr, arena_cpy, arena_clear, nullptr };
+static ggml_backend_buffer_t arena_alloc(ggml_backend_buffer_type_t buft, size_t size) {
+    const size_t page=(size_t)sysconf(_SC_PAGESIZE); const size_t rounded=(size+page-1)&~(page-1);
+    void * p=mmap(nullptr,rounded,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if (p==MAP_FAILED) return nullptr;
+#ifdef MADV_NOHUGEPAGE
+    (void)madvise(p,rounded,MADV_NOHUGEPAGE);
+#endif
+    auto * a=new expert_arena{p,rounded,page,std::vector<uint8_t>(rounded/page,1),{}};
+    return ggml_backend_buffer_init(buft,arena_i,a,rounded);
+}
+static size_t arena_alignment(ggml_backend_buffer_type_t) { return (size_t)sysconf(_SC_PAGESIZE); }
+static size_t arena_max_size(ggml_backend_buffer_type_t) { return SIZE_MAX; }
+static bool arena_host(ggml_backend_buffer_type_t) { return true; }
+static const char * arena_name(ggml_backend_buffer_type_t) { return "ExpertStoreV2Host"; }
+
+ggml_backend_buffer_type_t ggml_backend_expert_store_buffer_type(void) {
+    static ggml_backend_buffer_type type = { { arena_name, arena_alloc, arena_alignment, arena_max_size, nullptr, arena_host }, nullptr, nullptr };
+    return &type;
+}
+int ggml_expert_store_v2_enabled(void) { const char * e=getenv("LLAMA_EXPERT_STORE"); return e && !strcmp(e,"1"); }
+int ggml_expert_store_is_buffer(const ggml_backend_buffer_t b) { return b && b->buft==ggml_backend_expert_store_buffer_type(); }
+size_t ggml_expert_store_page_size(void) { return (size_t)sysconf(_SC_PAGESIZE); }
+int ggml_expert_store_range_resident(const ggml_backend_buffer_t b,size_t o,size_t n) { if(!ggml_expert_store_is_buffer(b)) return 0; auto*a=arena_of(b); std::lock_guard<std::mutex> l(a->mu); return resident_locked(a,o,n); }
+int ggml_expert_store_set_resident(ggml_backend_buffer_t b,size_t o,size_t n,int resident) {
+    if(!ggml_expert_store_is_buffer(b)) return 0; auto*a=arena_of(b); size_t f,l; range_pages(a,o,n,f,l); if(f==l)return 1;
+    const size_t po=f*a->page, pn=(l-f)*a->page; std::lock_guard<std::mutex> lock(a->mu);
+    if(resident) { if(mprotect((char*)a->base+po,pn,PROT_READ|PROT_WRITE)) return 0; }
+    else { if(madvise((char*)a->base+po,pn,MADV_DONTNEED)||mprotect((char*)a->base+po,pn,PROT_NONE)) return 0; }
+    for(size_t i=f;i<l;++i)a->resident[i]=resident?1:0; return 1;
+}
+void ggml_expert_store_registration_reset(void){g_store_tensors=0;g_registered_tensors=0;g_registration_closed=false;}
+void ggml_expert_store_registration_note(size_t n){ if(g_registration_closed.load()) GGML_ABORT("expert-store: registration after graph fence"); g_registered_tensors.fetch_add(n); }
+int ggml_expert_store_registration_complete(void){return g_store_tensors.load()>0&&g_store_tensors.load()==g_registered_tensors.load();}
+int ggml_expert_store_registration_validate(void){g_registration_closed=true; if(g_store_tensors.load()!=g_registered_tensors.load()){fprintf(stderr,"expert-store: registration fence failed: tensors=%zu registered=%zu\n",g_store_tensors.load(),g_registered_tensors.load());return 0;} return 1;}
+
+struct ggml_expert_source { int fd; ggml_expert_source_identity id; };
+ggml_expert_source * ggml_expert_source_open(const char * path){
+    int fd=open(path,O_RDONLY|O_CLOEXEC); if(fd<0)return nullptr; struct stat st{}; if(fstat(fd,&st)){close(fd);return nullptr;}
+    unsigned char kb[1024]; ssize_t n=pread(fd,kb,sizeof(kb),0); if(n<0){close(fd);return nullptr;}
+    auto*s=new ggml_expert_source{fd,{(uint64_t)st.st_size,(int64_t)st.st_mtim.tv_sec,XXH3_64bits(kb,(size_t)n)}}; return s;
+}
+void ggml_expert_source_close(ggml_expert_source*s){if(s){close(s->fd);delete s;}}
+int ggml_expert_source_identity_get(const ggml_expert_source*s,ggml_expert_source_identity*out){if(!s||!out)return 0;*out=s->id;return 1;}
+int ggml_expert_source_read(ggml_expert_source*s,uint64_t off,void*dst,size_t n,uint64_t*h){if(!s||!dst||off>s->id.size||n>s->id.size-off)return 0;size_t done=0;while(done<n){ssize_t r=pread(s->fd,(char*)dst+done,n-done,(off_t)(off+done));if(r<=0)return 0;done+=(size_t)r;}if(h)*h=XXH3_64bits(dst,n);return 1;}

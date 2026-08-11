@@ -203,6 +203,10 @@ add_library(ggml-base
             ggml-backend-meta.cpp
             ggml-moe-expert-store.cpp
             ggml-moe-expert-store.h
+            ggml-expert-store-v2.cpp
+            ggml-expert-store-v2.h
+            xxhash.c
+            xxhash.h
             ggml-opt.cpp
             ggml-threading.cpp
             ggml-threading.h
