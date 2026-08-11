@@ -1,99 +1,118 @@
 # DeepSeek V4 Flash dynamic-exclusive experiment (2026-08-11)
 
-## Scope and revisions
+## Scope
 
 This stage manages only the routed MXFP4 gate/up/down tensors in the 30 layers
 selected by `--n-cpu-moe 30`. The other 13 routed layers remain ordinary static
 GPU weights. Shared experts, non-routed tensors, DSpark, loader streaming, and
 all-expert ownership are not enabled.
 
-Implementation stack, based on reviewed `1e85ed5f0`:
+The review amendments are:
 
-- `27e5e3f34` — DeepSeek inventory/release and per-device dynamic authority.
-- `d7b2996ad` — multi-device/MXFP4 tests and target harness.
-- `71f2d7e9b` — process-scoped THP opt-out for the near-capacity host load.
-- `f79e0fbb9` — per-device waiter fairness after the first 8K attempt exposed
-  fill-worker starvation behind an unfair dispatch mutex.
-- `c24c03c6f` — final tested source and explicit input-embedding placement.
+- `4a85561ad` — preserve active target routing across an unrelated model
+  unregister, add causal worker/planner fairness coverage, independently compare
+  every restored MXFP4 part byte, apply explicit THP opt-out to cache-off, and
+  correct the provider's 512 MiB transaction contract.
+- `38880e3f8` — warm both real-model arms through identical full-shape inference
+  before measurement and retain process I/O, faults, maps, FDs, commands,
+  environments, mapped runtime hashes, and quality/long-context gates.
+- `58ec27f8d`, `e40156098` — require a clean rebuild from committed source and
+  match the build's configured abbreviated revision width.
 
-Raw logs, commands, patches, JSON, cgroup output, and checksums are retained in
-`artifacts/deepseek-v4/`; `MANIFEST.sha256` covers 86 files. DSpark variables
-were not enabled in any run.
+The exact real-model rerun used committed revision
+`e401560980da75281e6af2b5b35bc4f7844e9379`. The clean-built server reported
+`version: 43 (e40156098)`. No uncommitted patch was present.
 
-## Automated CUDA tests
+## Focused CUDA evidence
 
-`build-exclusive-store-cuda/bin/test-moe-cache` passed at `f79e0fbb9` (the only
-later changes are qualification/common setup). The retained log is
-`artifacts/deepseek-v4/unit-f79e0fbb9.log`. This includes:
+`test-moe-cache` passed at the tested revision before the real-model arms. In
+addition to the existing failure-injection and multi-wave matrix, the amended
+binary reported:
 
-- MXFP4 shared-pool numerical coverage;
-- 512 MiB transactional multi-wave boundaries;
-- model-free two-device authority/spec isolation;
-- thousands of bundle exchanges;
-- failure injection for H2D, D2H, commit, each release role, slab/tracker
-  allocation, later-wave publication, teardown fail-stop, invalidation, and
-  model lifetime;
-- exact restored-weight comparisons and zero remaining teardown authority.
+- `cache-dynamic-unrelated-unregister-isolation: OK` — target T retained its
+  same-layer/tensor route after unrelated U unregister while T's deliberately
+  decommitted page remained nonresident and device-authoritative;
+- `cache-dynamic-worker-planner-fairness: OK` — lock owner, waiting planner, and
+  queue-draining worker followed the intended order;
+- `cache-mxfp4-exclusive-full-byte-restore: OK` — all three independently
+  retained MXFP4 byte arrays exactly matched after decommit and restore.
 
-## Successful four-device target probe
+Removing the production dispatch-waiter yield made the fairness test fail.
+Restoring unconditional assignment clearing made the unrelated-unregister test
+fail. The final exact-revision test log is
+`qualification-e40156098-review/unit-test-moe-cache.log`.
 
-`artifacts/deepseek-v4/startup-8k-dio-working/` is a reproducible intermediate
-probe: base `27e5e3f34` plus the retained 193-line patch (the patch became the
-next reviewed stages), binary build string `b30-27e5e3f34`. Placement was 30
-managed host layers, the remaining expert layers explicitly round-robined over
-four RTX 3090s, context 8192, ubatch 4096, parallel 1, and 1024 MiB cache/device.
-It loaded under `MemoryMax=124G`, `MemorySwapMax=0`, ran a 15-token prompt, and
-shut down cleanly.
+## Exact retained artifact
 
-Exact per-device results were:
+The retained directory is
+`artifacts/deepseek-v4/qualification-e40156098-review/`. Its 85-file
+`MANIFEST.sha256` has SHA256
+`c699d4b3da01ddf0dccbf5e8362483cf0c319d90cb017a1f08e25620967de6a4`.
+It includes the complete clean build log, source commit/archive checksum, server
+and perplexity versions and hashes, hashes of all five model shards, link-time
+libraries, actual mapped executable/runtime-library hashes from the completed
+control, full commands/environments, GPU/CPU/OS topology, and before/after proc
+and path evidence. A concise tracked copy is
+`docs/backend/DEEPSEEK-V4-DYNAMIC-MANIFEST.txt`.
 
-| CUDA | assigned bundles | bundle capacity | capacity bytes | exchanges | released bytes | teardown restored/attempted |
-|---:|---:|---:|---:|---:|---:|---:|
-| 0 | 2048 | 79 | 1,056,178,176 | 106 | 1,055,207,424 | 79/79 |
-| 1 | 2048 | 79 | 1,056,178,176 | 107 | 1,055,207,424 | 79/79 |
-| 2 | 1792 | 79 | 1,056,178,176 | 82 | 1,055,207,424 | 79/79 |
-| 3 | 1792 | 79 | 1,056,178,176 | 96 | 1,055,207,424 | 79/79 |
+Both 8K commands used identical four-GPU placement, `--n-cpu-moe 30`, context
+8192, batch/ubatch 4096, parallel 1, no-mmap loading, and the same explicit
+remaining-layer overrides. The dynamic arm differed only by the fixed
+1024 MiB/device cache and dynamic-exclusive opt-in. Both environments set a
+4096 MiB/device reserve and `GGML_CUDA_MOE_EXCLUSIVE_THP_DISABLE=1`.
+`/proc/<pid>/status` recorded `THP_enabled: 0` at readiness in both arms.
+AnonHugePages was recorded continuously: 109,051,904 bytes in control and
+104,857,600 bytes in dynamic, with no control-arm growth across the measured
+interval. These pre-existing process huge pages mean the harness's strict
+zero-AnonHugePages gate is not satisfied; they are not hidden.
 
-All devices reported zero exchange/restore failures and zero post-teardown
-device authority. Worker peak was 2, proving simultaneous independent device
-exchanges. The process restored and checksum-verified all 316 resident bundles.
-This probe is not the required 8K quality qualification and is not represented
-as one.
+## Cache-off 8K control
 
-## 8K qualification boundary
+The cache-off process reached readiness and then completed the identical
+8,033-token, one-token full-graph warmup. First use was reported separately:
+9,265,152 read bytes and 11 major faults. After that warmup, the measured
+8,033-token deterministic prompt, 16-token completion, and four fixed logit
+probes produced exactly:
 
-The cache-off arm at `f0af0a781` completed a deterministic 8,053-token prompt
-and 16-token greedy decode. It retained token IDs and logits in
-`qualification-f0af0a781/cache-off/result.json`, but already violated the strict
-post-readiness I/O gate: 79,945,728 read bytes and 78 major faults (swap was
-zero). Peak/steady RSS were 105,854,287,872 / 105,843,818,496 bytes.
+- measured process read bytes: **0**;
+- measured major faults: **0**;
+- peak swap: **0**;
+- peak/steady RSS: **104,949,354,496 bytes**;
+- process THP opt-out: **enabled** (`THP_enabled: 0`).
 
-The matching dynamic arm created all four 79-bundle pools and completed the
-first 3,957-token ubatch without an authority error. It then exceeded the
-original 1,800-second HTTP deadline while an unfair worker mutex repeatedly
-ran queued exchanges ahead of the next managed node. The harness cancelled the
-request; no successful checksummed teardown result was claimed. This mechanism
-was amended in `f79e0fbb9` and all CUDA tests passed, but subsequent identical
-cache-off startup attempts hit the host's reproducible global-OOM boundary
-while loading the 97,920 MiB managed tensor allocation:
+The retained result includes completion token IDs/probabilities plus exact
+before/after `/proc/io`, stat faults, maps, smaps rollup, status, mountinfo,
+open-FD targets/positions, process executable path, and diskstats. Thus first-use
+traffic is no longer mislabeled as measured inference traffic.
 
-- `qualification-f79e0fbb9`: global OOM during cache-off load, 101.7 GiB cgroup peak.
-- `qualification-64a133302`: global OOM during cache-off load, 120.6 GiB peak.
-- `qualification-c24c03c6f`: input embedding moved to CUDA1, leaving CPU model
-  bytes exactly 97,920 MiB (the 30 routed layers); global OOM still occurred at
-  120.6 GiB cgroup peak.
+## Dynamic 8K boundary
 
-Kernel logs classify these as `CONSTRAINT_NONE` global OOM, not provider or CUDA
-pool OOM. No swap was configured. Lowering `--n-cpu-moe` would violate this
-stage's explicit 30-layer placement, and lowering ubatch is disallowed, so the
-qualification stops here.
+The dynamic process reached readiness with zero swap, created four 79-bundle
+pools (1,056,178,176 bytes/device), and began the identical 8,033-token warmup.
+It completed the first 3,937-token graph segment but did not return the warmup
+HTTP response within the explicit 3,600-second inference deadline. This is the
+same honest large-prefill progress boundary, not an OOM or authority failure.
+The cgroup peaked at 117.2 GiB; the process itself peaked at 104,772,247,552
+bytes. Independent workers overlapped (`worker-peak=3`).
 
-## Honest outcome
+Cancellation and shutdown still completed checksummed restoration. Final
+per-device promotion/exchange counts were 371/292, 330/251, 343/264, and
+344/265. Every device reported zero failures, and every teardown restored all
+79 attempted bundles with zero device-authoritative bundles remaining. Because
+the warmup never returned, no post-warmup dynamic measurement baseline exists
+and no dynamic I/O/fault or quality pass is claimed.
 
-The implementation and focused lifetime/authority tests pass, and the small
-real target probe proves four-device MXFP4 release, exchange, independent worker
-overlap, and checksummed restoration. The required real 8K cache-off/dynamic
-pair did **not** pass the strict qualification gate. Therefore there is no
-canonical perplexity/logit-tolerance or greedy-divergence claim for a passing
-pair, and the 262,144-context startup, 10K prefill, and 250K prefill were not
-run. DSpark remains disabled.
+## Honest outcome and stop boundary
+
+The implementation/focused tests pass and the cache-off measured I/O/fault/swap
+criteria pass after an explicitly separated full-shape warmup. The required 8K
+pair does **not** pass: the dynamic arm exceeded the one-hour warmup deadline,
+and the strict zero-AnonHugePages gate also observes about 100 MiB in both
+processes despite successful process THP opt-out. There was no authority,
+checksum, restore, swap, provider, CUDA-pool, cgroup-OOM, or global-OOM defect.
+
+Because both 8K arms did not pass, canonical perplexity/logit comparison was not
+run and the conditional 262,144-context startup, 10K prefill, and 250K prefill
+were not run. Ubatch therefore remained 4096; DSpark remained disabled. The
+failure boundary is dynamic full-shape warmup completion, after one successful
+3,937-token segment and before a measured dynamic baseline.
