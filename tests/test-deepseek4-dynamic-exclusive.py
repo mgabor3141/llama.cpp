@@ -222,7 +222,7 @@ def parse_dynamic_path(text):
         "transaction_copy_bytes", "prefill_admissions", "prefill_hits",
         "prefill_exchange_skips", "prefill_exchanges", "exchange_d2h_ns",
         "exchange_h2d_ns", "exchange_checksum_ns", "dispatch_ns",
-        "collect_ns", "planner_wait_ns")
+        "collect_ns", "planner_wait_ns", "pin_high_water")
     pattern = re.compile(
         r"CUDA(\d+) dynamic-path logical-chunks=(\d+) packed-waves=(\d+) "
         r"gpu-rows=(\d+) gpu-rows-max=(\d+) transaction-reallocations=(\d+) "
@@ -231,7 +231,7 @@ def parse_dynamic_path(text):
         r"prefill-exchange-skips=(\d+) prefill-exchanges=(\d+) "
         r"exchange-d2h-ns=(\d+) exchange-h2d-ns=(\d+) "
         r"exchange-checksum-ns=(\d+) dispatch-ns=(\d+) collect-ns=(\d+) "
-        r"planner-wait-ns=(\d+)")
+        r"planner-wait-ns=(\d+) pin-high-water=(\d+)")
     for match in pattern.finditer(text):
         values = [int(value) for value in match.groups()]
         result[values[0]] = dict(zip(fields, values[1:]))
@@ -440,6 +440,8 @@ def validate_server(args, off, dynamic):
             errors.append(f"dynamic CUDA{device}: no planned/packed work")
         if value["gpu_rows_max"] > 64:
             errors.append(f"dynamic CUDA{device}: packed wave exceeded 64 rows")
+        if not (0 < value["pin_high_water"] <= 128):
+            errors.append(f"dynamic CUDA{device}: invalid pin high-water {value['pin_high_water']}")
         if value["transaction_reallocations"] > value["packed_waves"]:
             errors.append(f"dynamic CUDA{device}: excessive transaction reallocations")
         if value["transaction_copy_bytes"] > value["transaction_bytes"]:

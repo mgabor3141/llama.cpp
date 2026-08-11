@@ -4340,6 +4340,14 @@ int main(int argc, char ** argv) {
         }
         return 1;
     }
+    if (getenv("GGML_MOE_CACHE_TEST_PACKED_ONLY")) {
+        const bool packed_ok = ggml_moe_cache_test_dynamic_packed_waves() != 0;
+        printf("cache-dynamic-packed-wave-fifo-remainder: %s\n",
+                packed_ok ? "OK" : "FAIL");
+        ggml_backend_free(cuda);
+        ggml_backend_free(cpu);
+        return packed_ok ? 0 : 1;
+    }
     ggml_init_params static_params = {
         16 * ggml_tensor_overhead(),
         nullptr,
@@ -4666,6 +4674,22 @@ int main(int argc, char ** argv) {
     printf("cache-dynamic-lru-victim-order: %s\n",
             dynamic_lru_order_ok ? "OK" : "FAIL");
     ok &= dynamic_lru_order_ok;
+    set_env("GGML_CUDA_MOE_EXPERT_STORE_DYNAMIC_DECODE_TOKENS", nullptr);
+    bool dynamic_decode_threshold_ok =
+        ggml_moe_cache_test_dynamic_decode_tokens() == 8;
+    set_env("GGML_CUDA_MOE_EXPERT_STORE_DYNAMIC_DECODE_TOKENS", "6");
+    dynamic_decode_threshold_ok &=
+        ggml_moe_cache_test_dynamic_decode_tokens() == 6;
+    set_env("GGML_CUDA_MOE_EXPERT_STORE_DYNAMIC_DECODE_TOKENS", "0");
+    dynamic_decode_threshold_ok &=
+        ggml_moe_cache_test_dynamic_decode_tokens() == 8;
+    set_env("GGML_CUDA_MOE_EXPERT_STORE_DYNAMIC_DECODE_TOKENS", "65");
+    dynamic_decode_threshold_ok &=
+        ggml_moe_cache_test_dynamic_decode_tokens() == 8;
+    set_env("GGML_CUDA_MOE_EXPERT_STORE_DYNAMIC_DECODE_TOKENS", nullptr);
+    printf("cache-dynamic-decode-threshold-config: %s\n",
+            dynamic_decode_threshold_ok ? "OK" : "FAIL");
+    ok &= dynamic_decode_threshold_ok;
     const bool dynamic_packed_waves_ok =
         ggml_moe_cache_test_dynamic_packed_waves() != 0;
     printf("cache-dynamic-packed-wave-fifo-remainder: %s\n",

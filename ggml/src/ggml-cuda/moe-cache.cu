@@ -51,6 +51,10 @@ extern "C" int ggml_moe_cache_test_dynamic_packed_waves(void) {
     return 0;
 }
 
+extern "C" int ggml_moe_cache_test_dynamic_decode_tokens(void) {
+    return 0;
+}
+
 extern "C" int ggml_moe_cache_test_dynamic_prefill_phase_policy(void) {
     return 0;
 }
@@ -5325,7 +5329,15 @@ static void moe_cache_dynamic_release_all_pins(moe_cache_node & node) {
         }
     }
     node.n_pins = 0;
+    node.dispatched = false;
     node.wave_dispatched_hits = 0;
+}
+
+static void moe_cache_dynamic_rollback_wave(
+        moe_cache_node & node, size_t value_begin, size_t destination_begin) {
+    node.wave_values.resize(value_begin);
+    node.wave_destinations.resize(destination_begin);
+    moe_cache_dynamic_release_all_pins(node);
 }
 
 static ggml_moe_provider_status moe_cache_managed_wave(
@@ -5359,8 +5371,13 @@ static ggml_moe_provider_status moe_cache_managed_wave(
     const size_t value_count = (size_t)n_hits * n_out;
     float * temporary[moe_cache_node_rows_max];
     try {
+        if (node->wave_count == 2 &&
+            moe_cache_fail(*node->session, "dynamic-wave-values-alloc")) {
+            throw std::bad_alloc();
+        }
         node->wave_values.resize(value_begin + value_count);
     } catch (...) {
+        moe_cache_dynamic_rollback_wave(*node, value_begin, destination_begin);
         return GGML_MOE_PROVIDER_ERROR;
     }
     for (int index = 0; index < n_hits; index++) {
@@ -5399,15 +5416,18 @@ static ggml_moe_provider_status moe_cache_managed_wave(
         }
     }
     if (!ok) {
-        node->wave_values.resize(value_begin);
-        node->wave_destinations.resize(destination_begin);
-        node->wave_dispatched_hits = 0;
+        moe_cache_dynamic_rollback_wave(*node, value_begin, destination_begin);
         return GGML_MOE_PROVIDER_ERROR;
     }
     try {
+        if (node->wave_count == 2 &&
+            moe_cache_fail(*node->session, "dynamic-wave-destinations-alloc")) {
+            throw std::bad_alloc();
+        }
         node->wave_destinations.insert(
                 node->wave_destinations.end(), dst_rows, dst_rows + n_hits);
     } catch (...) {
+        moe_cache_dynamic_rollback_wave(*node, value_begin, destination_begin);
         return GGML_MOE_PROVIDER_ERROR;
     }
     node->wave_n_out = n_out;
@@ -6225,6 +6245,10 @@ extern "C" size_t ggml_moe_cache_test_validated_model_count(void) {
     return g_dynamic_models.size();
 }
 
+extern "C" int ggml_moe_cache_test_dynamic_decode_tokens(void) {
+    return moe_cache_read_config().dynamic_decode_tokens;
+}
+
 extern "C" int ggml_moe_cache_test_dynamic_packed_waves(void) {
     ggml_cuda_set_device(0);
     const int64_t n_in = 32;
@@ -6243,10 +6267,12 @@ extern "C" int ggml_moe_cache_test_dynamic_packed_waves(void) {
         return 0;
     }
 
-    auto run = [&](std::initializer_list<int> chunks, int expected_high_water, bool fail_second) {
+    auto run = [&](std::initializer_list<int> chunks, int expected_high_water, int failure_mode) {
         moe_cache_session session;
         session.config.dynamic_exclusive = true;
-        session.config.fail_stage = fail_second ? "dynamic-wave-2" : "";
+        session.config.fail_stage = failure_mode == 1 ? "dynamic-wave-2" :
+            failure_mode == 2 ? "dynamic-wave-values-alloc" :
+            failure_mode == 3 ? "dynamic-wave-destinations-alloc" : "";
         moe_cache_device device(0, 0);
         device.budget_limit = 1 << 20;
         moe_cache_pool pool;
@@ -6262,7 +6288,12 @@ extern "C" int ggml_moe_cache_test_dynamic_packed_waves(void) {
         for (int slot = 0; slot < n_slots; slot++) {
             pool.slots[slot].state = moe_cache_slot_state::valid;
         }
-        moe_cache_node node;
+        std::unique_ptr<moe_cache_node> node_owner(new (std::nothrow) moe_cache_node());
+        if (!node_owner) {
+            cudaFree(pool.slab);
+            return false;
+        }
+        moe_cache_node & node = *node_owner;
         node.session = &session;
         node.device = &device;
         node.pool = &pool;
@@ -6286,7 +6317,8 @@ extern "C" int ggml_moe_cache_test_dynamic_packed_waves(void) {
         bool ok = true;
         for (int hits : chunks) {
             for (int index = 0; index < hits; index++, row++) {
-                const int slot = row & 1;
+                const bool duplicate_seam = total == 127 && row == 64;
+                const int slot = duplicate_seam ? 1 : row & 1;
                 for (int value = 0; value < 32; value++) {
                     acts[row][value] = (float)(row * 32 + value + 1);
                 }
@@ -6295,7 +6327,10 @@ extern "C" int ggml_moe_cache_test_dynamic_packed_waves(void) {
                 node.pins[node.n_pins++] = {&pool, slot};
                 device.pin_high_water = std::max<long long>(device.pin_high_water, node.n_pins);
                 pending_slots.push_back(slot);
-                pending_acts.push_back(acts[row].data());
+                if (duplicate_seam) {
+                    acts[row] = acts[row - 1];
+                }
+                pending_acts.push_back(duplicate_seam ? acts[row - 1].data() : acts[row].data());
                 pending_outputs.push_back(outputs[row].data());
             }
             while (ok && pending_slots.size() >= (size_t)moe_cache_node_rows_max) {
@@ -6314,7 +6349,7 @@ extern "C" int ggml_moe_cache_test_dynamic_packed_waves(void) {
                 (int)pending_slots.size(), pending_slots.data(), pending_acts.data(),
                 pending_outputs.data()) == GGML_MOE_PROVIDER_READY;
         }
-        if (fail_second) {
+        if (failure_mode != 0) {
             ok = !ok && node.n_pins == 0 && node.wave_dispatched_hits == 0 &&
                 node.wave_values.size() == (size_t)moe_cache_node_rows_max * n_out &&
                 node.wave_destinations.size() == (size_t)moe_cache_node_rows_max;
@@ -6329,7 +6364,7 @@ extern "C" int ggml_moe_cache_test_dynamic_packed_waves(void) {
                 device.packed_gpu_rows_max == moe_cache_node_rows_max &&
                 node.wave_destinations.size() == (size_t)total;
             for (int index = 0; index < total; index++) {
-                const float scale = (float)((index & 1) + 1);
+                const float scale = (float)((total == 127 && index == 64) ? 2 : (index & 1) + 1);
                 for (int value = 0; value < 4; value++) {
                     const float expected = acts[index][value] * scale;
                     ok &= fabsf(outputs[index][value] - expected) <=
@@ -6342,20 +6377,24 @@ extern "C" int ggml_moe_cache_test_dynamic_packed_waves(void) {
             ok &= slot.readers == 0;
         }
         if (!ok) {
-            fprintf(stderr, "packed-wave probe failed total=%d fail2=%d pins=%d waves=%lld max=%lld values=%zu destinations=%zu marker=%d\n",
-                total, fail_second, node.n_pins, device.packed_waves,
+            fprintf(stderr, "packed-wave probe failed total=%d failure-mode=%d pins=%d waves=%lld max=%lld values=%zu destinations=%zu marker=%d\n",
+                total, failure_mode, node.n_pins, device.packed_waves,
                 device.packed_gpu_rows_max, node.wave_values.size(),
                 node.wave_destinations.size(), node.wave_dispatched_hits);
         }
+        session.active_nodes = 1;
+        moe_cache_end(node_owner.release());
+        ok &= session.active_nodes == 0;
         moe_cache_free_device(device);
         cudaFree(pool.slab);
         pool.slab = nullptr;
         return ok;
     };
 
-    return run({40, 40}, 80, false) && run({63, 2}, 65, false) &&
-        run({30, 40, 30}, 70, false) && run({63, 64}, 127, false) &&
-        run({40, 40}, 80, true);
+    return run({40, 40}, 80, 0) && run({63, 2}, 65, 0) &&
+        run({30, 40, 30}, 70, 0) && run({63, 64}, 127, 0) &&
+        run({40, 40}, 80, 1) && run({40, 40}, 80, 2) &&
+        run({40, 40}, 80, 3);
 }
 
 extern "C" int ggml_moe_cache_test_dynamic_wave_cap(void) {
@@ -6428,9 +6467,9 @@ extern "C" int ggml_moe_cache_test_dynamic_prefill_phase_policy(void) {
     moe_cache_dynamic_bundle_spec candidate;
     candidate.key = {UINT64_C(0x993), 1};
     candidate.type[2] = GGML_TYPE_Q4_K;
+    session.config.dynamic_decode_tokens = 6;
     bool ok = !moe_cache_dynamic_prefill(session, 6) &&
-        !moe_cache_dynamic_prefill(session, 8) &&
-        moe_cache_dynamic_prefill(session, 9);
+        moe_cache_dynamic_prefill(session, 7);
     std::lock_guard<std::mutex> lock(session.mu);
     ok &= moe_cache_dynamic_select_slot_locked(
         session, device, candidate, false) == 1; // free admission
@@ -6446,7 +6485,7 @@ extern "C" int ggml_moe_cache_test_dynamic_prefill_phase_policy(void) {
     device.shadow->bundles.emplace(second_spec.key, std::move(second_bundle));
     device.pools[0]->slots[1].state = moe_cache_slot_state::valid;
     ok &= moe_cache_dynamic_select_slot_locked(session, device, candidate,
-        !moe_cache_dynamic_prefill(session, 9)) == -1; // full prefill: no victim
+        !moe_cache_dynamic_prefill(session, 7)) == -1; // full prefill: no victim
     const int decode_victim = moe_cache_dynamic_select_slot_locked(
         session, device, candidate,
         !moe_cache_dynamic_prefill(session, 6));
