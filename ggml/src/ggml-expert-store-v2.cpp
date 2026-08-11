@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <unordered_map>
 #include <array>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -145,13 +146,14 @@ int ggml_expert_source_read(ggml_expert_source*s,uint64_t off,void*dst,size_t n,
 
 struct model_part { size_t file_idx; uint64_t offset; size_t size; };
 struct model_bundle { std::vector<model_part> parts; XXH3_state_t * hash_state=nullptr; uint64_t xxh3=0; size_t bytes=0; int next_role=1; };
-struct ggml_expert_model_source { std::vector<int> fds; std::vector<uint64_t> sizes; std::map<std::pair<uint64_t,int64_t>,model_bundle> bundles; std::mutex mu; };
+struct source_key_hash { size_t operator()(const std::pair<uint64_t,int64_t>&k)const{return (size_t)(k.first^(uint64_t)k.second*0x9e3779b97f4a7c15ULL);} };
+struct ggml_expert_model_source { std::vector<int> fds; std::vector<uint64_t> sizes; std::unordered_map<std::pair<uint64_t,int64_t>,model_bundle,source_key_hash> bundles; std::mutex mu; };
 static bool pread_full(int fd, uint64_t off, void * dst, size_t n) {
     size_t done=0; while(done<n) { ssize_t r=pread(fd,(char*)dst+done,n-done,(off_t)(off+done)); if(r<=0)return false; done+=(size_t)r; } return true;
 }
 ggml_expert_model_source * ggml_expert_model_source_create(const int * fds,size_t n) {
     if(!fds||!n)return nullptr;
-    auto*s=new ggml_expert_model_source;
+    auto*s=new ggml_expert_model_source;s->bundles.reserve(2048);
     for(size_t i=0;i<n;++i){int d=fcntl(fds[i],F_DUPFD_CLOEXEC,3);if(d<0){ggml_expert_model_source_destroy(s);return nullptr;}struct stat st{};if(fstat(d,&st)){close(d);ggml_expert_model_source_destroy(s);return nullptr;}s->fds.push_back(d);s->sizes.push_back((uint64_t)st.st_size);++g_source_fds;}return s;
 }
 void ggml_expert_model_source_destroy(ggml_expert_model_source*s){if(s){for(int fd:s->fds){close(fd);--g_source_fds;}for(const auto&kv:s->bundles){g_source_index-=sizeof(kv.first)+sizeof(model_bundle)+kv.second.parts.capacity()*sizeof(model_part);if(kv.second.hash_state){XXH3_freeState(kv.second.hash_state);g_source_hash_states-=sizeof(XXH3_state_t);}}delete s;}}
