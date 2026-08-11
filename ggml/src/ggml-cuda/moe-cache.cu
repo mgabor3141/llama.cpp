@@ -330,6 +330,7 @@ struct moe_cache_device {
     int logical;
     int physical;
     std::atomic<bool> dead{false};
+    std::atomic<int> dispatch_waiters{0};
     std::mutex dispatch_mu;
 
     std::vector<std::unique_ptr<moe_cache_pool>> pools;
@@ -2227,6 +2228,13 @@ static void moe_cache_dynamic_worker(
         // The dispatch lock is the per-device authority boundary. It excludes
         // planners on this device without serializing independent workers on
         // other CUDA devices during D2H/checksum/H2D.
+        // Do not let a queue-draining worker repeatedly reacquire an unfair
+        // mutex ahead of a managed prefill node. The selected slot remains in
+        // a safe pre-commit state while a waiting planner runs.
+        while (device->dispatch_waiters.load(std::memory_order_acquire) > 0 &&
+               !session->stopping.load()) {
+            std::this_thread::yield();
+        }
         std::unique_lock<std::mutex> device_dispatch(device->dispatch_mu);
         const int active_workers =
             session->dynamic_workers_exchanging.fetch_add(1) + 1;
@@ -3723,9 +3731,19 @@ static std::unique_lock<std::mutex> moe_cache_acquire_dispatch(
         moe_cache_session & session, moe_cache_device & device) {
     if (session.config.dynamic_exclusive) {
         // Dynamic-exclusive is supported only with --parallel 1. Serialize
-        // rather than exposing a raw host fallback while another coordinator
-        // may own decommitted, device-authoritative pages.
-        return std::unique_lock<std::mutex>(device.dispatch_mu);
+        // per device rather than exposing a raw host fallback while another
+        // coordinator may own decommitted, device-authoritative pages. Publish
+        // waiter intent so the fill worker cannot starve a large prefill node
+        // by repeatedly winning an unfair mutex.
+        device.dispatch_waiters.fetch_add(1, std::memory_order_acq_rel);
+        try {
+            std::unique_lock<std::mutex> result(device.dispatch_mu);
+            device.dispatch_waiters.fetch_sub(1, std::memory_order_acq_rel);
+            return result;
+        } catch (...) {
+            device.dispatch_waiters.fetch_sub(1, std::memory_order_acq_rel);
+            throw;
+        }
     }
     return std::unique_lock<std::mutex>(device.dispatch_mu, std::try_to_lock);
 }
