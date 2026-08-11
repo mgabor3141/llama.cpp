@@ -3882,6 +3882,7 @@ static bool run_static_released_row_boundaries(
     // released 64/128/129-row graphs exercise transactional multi-wave output.
     set_env("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE", nullptr);
     set_env("GGML_CUDA_MOE_EXPERT_STORE_DYNAMIC_EXCLUSIVE", "1");
+    set_env("GGML_CUDA_MOE_EXPERT_STORE_DYNAMIC_DECODE_TOKENS", "1");
     std::vector<int32_t> phase_ids(64);
     std::vector<std::vector<float>> phase_references(
             2, std::vector<float>(ggml_nelements(boundary64.graph.out)));
@@ -4253,6 +4254,7 @@ static bool run_static_released_row_boundaries(
     ok &= dynamic_ok;
     std::remove(arm.c_str());
     set_env("GGML_CUDA_MOE_EXPERT_STORE_DYNAMIC_EXCLUSIVE", nullptr);
+    set_env("GGML_CUDA_MOE_EXPERT_STORE_DYNAMIC_DECODE_TOKENS", nullptr);
     set_env("GGML_CUDA_MOE_EXPERT_STORE_STATIC_ARM_FILE", nullptr);
     bool model_lifetime_ok =
         ggml_moe_cache_test_validated_model_count() == 1;
@@ -4664,6 +4666,11 @@ int main(int argc, char ** argv) {
     printf("cache-dynamic-lru-victim-order: %s\n",
             dynamic_lru_order_ok ? "OK" : "FAIL");
     ok &= dynamic_lru_order_ok;
+    const bool dynamic_packed_waves_ok =
+        ggml_moe_cache_test_dynamic_packed_waves() != 0;
+    printf("cache-dynamic-packed-wave-fifo-remainder: %s\n",
+            dynamic_packed_waves_ok ? "OK" : "FAIL");
+    ok &= dynamic_packed_waves_ok;
     const bool dynamic_wave_cap_ok =
         ggml_moe_cache_test_dynamic_wave_cap() != 0;
     printf("cache-dynamic-transaction-cap-linear-growth-512mib: %s\n",

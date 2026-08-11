@@ -135,8 +135,10 @@ struct ggml_moe_cache_api {
     // Dynamic-exclusive planning remains in logical chunks of at most 64 rows;
     // sparse GPU rows are packed across chunks into waves of at most 64 actual
     // hits. Unpublished output grows geometrically under a cumulative 512 MiB
-    // provider-owned transaction cap; exceeding it is graph-fatal. Outputs
-    // and their original destinations remain private until commit.
+    // provider-owned transaction cap; exceeding it is graph-fatal. Each wave
+    // consumes the FIFO prefix that was dispatched, leaving lookahead pins in
+    // order. Outputs and destinations remain private until commit; any error
+    // releases all remaining pins and prevents publication.
     int (*managed_multiwave)(void * node);
     enum ggml_moe_provider_status (*managed_wave)(
             void * node, int wtype, int64_t n_in, int64_t n_out,
