@@ -136,7 +136,7 @@ int ggml_expert_source_identity_get(const ggml_expert_source*s,ggml_expert_sourc
 int ggml_expert_source_read(ggml_expert_source*s,uint64_t off,void*dst,size_t n,uint64_t*h){if(!s||!dst||off>s->id.size||n>s->id.size-off)return 0;size_t done=0;while(done<n){ssize_t r=pread(s->fd,(char*)dst+done,n-done,(off_t)(off+done));if(r<=0)return 0;done+=(size_t)r;}if(h)*h=XXH3_64bits(dst,n);return 1;}
 
 struct model_part { size_t file_idx; uint64_t offset; size_t size; };
-struct model_bundle { std::vector<model_part> parts; uint64_t xxh3 = 0; size_t bytes = 0; };
+struct model_bundle { std::vector<model_part> parts; XXH3_state_t * hash_state = nullptr; uint64_t xxh3 = 0; size_t bytes = 0; };
 struct ggml_expert_model_source { std::vector<int> fds; std::map<std::pair<uint64_t,int64_t>,model_bundle> bundles; std::mutex mu; };
 static bool pread_full(int fd, uint64_t off, void * dst, size_t n) {
     size_t done=0; while(done<n) { ssize_t r=pread(fd,(char*)dst+done,n-done,(off_t)(off+done)); if(r<=0)return false; done+=(size_t)r; } return true;
@@ -145,11 +145,11 @@ ggml_expert_model_source * ggml_expert_model_source_create(const int * fds,size_
     if(!fds||!n)return nullptr; auto*s=new ggml_expert_model_source;
     for(size_t i=0;i<n;++i){int d=fcntl(fds[i],F_DUPFD_CLOEXEC,3);if(d<0){ggml_expert_model_source_destroy(s);return nullptr;}s->fds.push_back(d);++g_source_fds;}return s;
 }
-void ggml_expert_model_source_destroy(ggml_expert_model_source*s){if(s){for(int fd:s->fds){close(fd);--g_source_fds;}for(const auto&kv:s->bundles)g_source_index-=sizeof(kv.first)+sizeof(model_bundle)+kv.second.parts.capacity()*sizeof(model_part);delete s;}}
+void ggml_expert_model_source_destroy(ggml_expert_model_source*s){if(s){for(int fd:s->fds){close(fd);--g_source_fds;}for(const auto&kv:s->bundles){g_source_index-=sizeof(kv.first)+sizeof(model_bundle)+kv.second.parts.capacity()*sizeof(model_part);XXH3_freeState(kv.second.hash_state);}delete s;}}
 int ggml_expert_model_source_add_part(ggml_expert_model_source*s,uint64_t owner,int64_t expert,size_t fi,uint64_t off,size_t n,const void*data){
     if(!s||fi>=s->fds.size()||!data||!n)return 0;struct stat st{};if(fstat(s->fds[fi],&st)||off>(uint64_t)st.st_size||n>(uint64_t)st.st_size-off)return 0;
     std::lock_guard<std::mutex> l(s->mu);auto key=std::make_pair(owner,expert);bool fresh=!s->bundles.count(key);auto &b=s->bundles[key];size_t old_cap=b.parts.capacity();b.parts.push_back({fi,off,n});b.bytes+=n;if(fresh)g_source_index+=sizeof(key)+sizeof(model_bundle);g_source_index+=(b.parts.capacity()-old_cap)*sizeof(model_part);
-    XXH3_state_t *h=XXH3_createState();XXH3_64bits_reset(h);for(const auto&p:b.parts){if(&p==&b.parts.back())XXH3_64bits_update(h,data,n);else{std::vector<unsigned char>tmp(p.size);if(!pread_full(s->fds[p.file_idx],p.offset,tmp.data(),p.size)){XXH3_freeState(h);return 0;}XXH3_64bits_update(h,tmp.data(),tmp.size());}}b.xxh3=XXH3_64bits_digest(h);XXH3_freeState(h);return 1;
+    if(fresh){b.hash_state=XXH3_createState();if(!b.hash_state||XXH3_64bits_reset(b.hash_state)!=XXH_OK)return 0;}if(XXH3_64bits_update(b.hash_state,data,n)!=XXH_OK)return 0;b.xxh3=XXH3_64bits_digest(b.hash_state);return 1;
 }
 int ggml_expert_model_source_recovery_read(ggml_expert_model_source*s,uint64_t owner,int64_t expert,void*dst,size_t cap,size_t*out){
     if(!s||!dst)return 0;std::lock_guard<std::mutex>l(s->mu);auto it=s->bundles.find({owner,expert});if(it==s->bundles.end()||cap<it->second.bytes)return 0;size_t at=0;
