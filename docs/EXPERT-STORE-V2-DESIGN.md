@@ -1,6 +1,8 @@
-# Expert Store V2: Unified RAM/VRAM Routed-Expert Memory (M0 Design, r2)
+# Expert Store V2: Unified RAM/VRAM Routed-Expert Memory (M0 Design, r3)
 
-Status: M0 design r2 — amended to address adversarial reviews
+Status: M0 design r3 — r2 amended per the b6eb4dc87 re-review (AMEND, three
+findings: DSpark-first ordering enforcement §6.1, per-GPU ledger minima
+§7.5, GGUF source integrity §3.5). r2 addressed adversarial reviews
 `docs/reviews/m0-review-anchor.md` (verdict REJECT) and
 `docs/reviews/m0-review-perf.md` (verdict AMEND). All review findings were
 re-verified against the tree at 972b21e3f before amendment; every HIGH finding
@@ -459,12 +461,27 @@ from loader state and owned by `llama_model` (freed in `~impl`):
   per part, copied out of `weights_map` at load time (offsets are into the
   *data section* of the split file, stable for the file's lifetime). Plus
   per-split-file: path, size, mtime, and first-KB hash captured at load.
-- **Reopenable handles.** The source stores paths, not FDs, and opens
-  on-demand (O_RDONLY, optional O_DIRECT), with an LRU cache of ≤4 open FDs.
-  On open it revalidates size+mtime+hash; mismatch (file replaced/truncated)
-  is fatal for the requesting operation — recovery reports
+- **Stable handles (r3).** The source keeps one O_RDONLY FD per split file
+  **open for the model lifetime** (a handful of FDs; the DeepSeek model is 5
+  shards). FD identity survives rename/replace/unlink of the path, so reads
+  through these FDs always hit the load-time inode — the primary defense
+  against file substitution. Only if an FD is lost (e.g. EBADF after an
+  external event) does the source reopen by path, and a reopened file is
+  validated by size+mtime+first-KB hash **as a diagnostic only**; it can
+  never establish trust by itself (see content identity below). Validation
+  mismatch is fatal for the requesting operation — recovery reports
   `SOURCE_INVALID` and the session goes graph-fatal; pass-2 load aborts model
   use. No silent re-read of changed bytes.
+- **Durable content identity (r3).** Size+mtime+hash of a reopened file is
+  spoofable and is not the trust root. Every bundle's xxh3 is captured at
+  its **first read of the actual bytes**: pass-1 staging for host-placed
+  bundles, pass-2 staging for `PENDING_LOAD` bundles (whose bytes are
+  deliberately never read in pass 1). From that moment the load-time hash is
+  the truth: every later read of that bundle (recovery, re-run of pass 2
+  after session recreate) is verified against it before publish. The
+  unavoidable residual is that a pass-2 first read itself has no prior
+  hash — it is protected by the stable-FD property above (same inode as
+  pass 1), not by content comparison.
 - **API**: `read_bundle(key, staging_buf) -> ok | io_error | source_invalid`.
   Synchronous positional `pread`; callers (pass-2 streamer, recovery) run on
   background threads. I/O errors follow §3.3 (bounded retry, then fatal).
@@ -879,12 +896,33 @@ qualification counter). Parity target: ≥ stock `--n-cpu-moe` prefill
      depend on placement anyway.
    - **Stage 2 — deferred post-reserve claim.** `sched_reserve()` invokes a
      new explicit callback `ggml_backend_sched_moe_cache_post_reserve(sched)`
-     at its end, strictly AFTER: KV allocation succeeded, worst-case pp+tg
-     graph_reserve succeeded (including the re-reserve retry paths), and
-     DSpark drafter reservation (server fit) completed. Only this callback
-     claims per-device slot arenas = `free VRAM − reserve` (default reserve
-     **3 GiB/device**, per the measured recommendation in CUDA-MOE-CACHE.md;
-     M0's 1 GiB default is withdrawn). Arenas are then fixed for the session.
+     at its end, strictly AFTER: KV allocation succeeded and worst-case pp+tg
+     graph_reserve succeeded (including the re-reserve retry paths). Only
+     this callback claims per-device slot arenas = `free VRAM − reserve −
+     outstanding registered reservations` (default reserve **3 GiB/device**,
+     per the measured recommendation in CUDA-MOE-CACHE.md; M0's 1 GiB
+     default is withdrawn). Arenas are then fixed for the session.
+   - **DSpark / external-reservation ordering (r3, review HIGH).** The
+     drafter is a separate `llama_context` owned by the server/fit layer;
+     the target's `sched_reserve` cannot observe it, so `sched_reserve`
+     placement alone does NOT order DSpark before the claim. Enforcement is
+     via a process-global **arena coordinator** (one per process, keyed by
+     device): before the target model's store session may claim, the
+     server/fit layer **pre-registers** each dependent per-device
+     reservation `{owner_tag, device, bytes}` — for DSpark, the measured
+     per-device maximum it already computes before fitting
+     (CUDA-MOE-CACHE.md "reserves the per-device maximum before fitting").
+     Registration must happen before target context creation; the server
+     owns this ordering. Target `post_reserve` then (a) subtracts all
+     registered-but-incomplete reservations from claimable bytes and (b)
+     **blocks (bounded, default 60 s) until every registered reservation
+     reports `complete` (bytes actually allocated) or `cancelled`; timeout
+     or `failed` ⇒ the target claim fails closed** (no arena, session
+     unusable, clear error) rather than claiming memory a drafter needs.
+     Teardown: a reservation owner that fails/cancels after target claim
+     releases its registration; the store does NOT grow into freed bytes
+     (arena stays fixed) — reclaim requires session recreate. Standalone
+     (non-server) use has zero registrations and claims immediately.
    - **Repeated `sched_reserve` / session recreate.** `sched_reserve` destroys
      and recreates the session (ggml-backend.cpp:1998-2003). Semantics:
      session destroy releases the arenas (device copies are dropped;
@@ -1094,40 +1132,52 @@ Inputs (measured):
 - 4-GPU DSpark measured fit: 53,636 MiB projected pool capacity, 57,671 MiB
   allocated, 3,072 MiB/device reserve recommended (`CUDA-MOE-CACHE.md`).
 
-Per-device VRAM ledger, 262K + ubatch 4096 + DSpark (balanced layer split):
+Per-GPU VRAM ledger (r3, no averages), 262K + ubatch 4096, **explicit layer
+split 12/11/11/9, DSpark sidecar on CUDA3** (draft device carries fewer
+layers; V2 does not need the 8K run's 26/7/5/5 skew, which existed to pack
+static routed layers). Per-layer unit costs seeded from the measured 8K
+breakdown: dense/attn/shared ≈ 14,011/43 = 326 MiB/layer
+(layer-proportional; embed/output amortized in), KV @262K ≈ 240.25×32/43 =
+178.8 MiB/layer (measured 8K KV skew 150.25/38.25/29.25/22.5 MiB is
+layer-proportional, confirming linearity); compute buffers measured
+1,622/1,584/1,615/1,580 MiB ≈ split-independent, budget 1,600 + rounding.
 
-| Item | MiB/device | Basis |
-|---|---:|---|
-| Physical VRAM | 24,576 | 3090 |
-| CUDA context/fragmentation | −600 | observed class |
-| Dense/attn/shared target weights | −3,503 | measured 14,011/4 |
-| KV @262K q8_0 | −1,922 | measured 240.25 MiB @8K × 32 (linear in ctx), /4; skew note below |
-| Compute buffers (ubatch 4096) | −2,048 | measured 1,622 @8K + FA growth headroom |
-| DSpark sidecar (amortized) | −512 | ≈2 GiB concentrated on draft device |
-| Reserve | −3,072 | measured recommendation |
-| Staging + act/result rings + verifier scratch | −160 | §6.1 |
-| **Slot arena (achievable)** | **≈12,750** | |
+| Item (MiB) | CUDA0 (12L) | CUDA1 (11L) | CUDA2 (11L) | CUDA3 (9L + draft) |
+|---|---:|---:|---:|---:|
+| Physical VRAM | 24,576 | 24,576 | 24,576 | 24,576 |
+| CUDA context/fragmentation | −600 | −600 | −600 | −600 |
+| Dense/attn/shared (326/layer) | −3,915 | −3,589 | −3,589 | −2,936 |
+| KV @262K q8_0 (178.8/layer) | −2,145 | −1,967 | −1,967 | −1,609 |
+| Compute buffers (ubatch 4096) | −1,622 | −1,584 | −1,615 | −1,580 |
+| DSpark sidecar | 0 | 0 | 0 | −2,048 |
+| Reserve | −3,072 | −3,072 | −3,072 | −3,072 |
+| Staging + rings + verifier | −160 | −160 | −160 | −160 |
+| **Slot arena (ledger)** | **13,062** | **13,604** | **13,573** | **12,571** |
+| per-layer arena | 1,089 | 1,237 | 1,234 | 1,397 |
 
-⇒ ≈ 12.45 GiB/device, ≈ 49.8 GiB total slot bytes (cross-check: measured
-53,636 MiB pool capacity at 8K minus ≈7.3 GiB KV growth to 262K ≈ 46.4 GiB —
-consistent; plan with the conservative **48 GiB total**). KV/dense skew
-across devices (split-dependent) shifts ±1-2 GiB between devices, not the
-total. Per-device slot bytes ~ 12,288 MiB ⇒ 963 bundles/device.
+Ledger total ≈ 52,810 MiB (51.6 GiB). Cross-check against measurement:
+53,636 MiB measured pool capacity at 8K minus KV growth 240.25×31 =
+7,448 MiB ⇒ **45.1 GiB** — the measured autofit is ≈6.5 GiB more
+pessimistic than the ledger (real-world overheads the ledger's 600 MiB line
+understates). **Plan with the measured-anchored number: 45 GiB total**,
+i.e. apply the 45.1/51.6 ≈ 0.874 haircut per device: minima ≈
+11,417/11,890/11,863/10,987 MiB ⇒ worst device ≈ 10.7 GiB, worst per-layer
+arena ≈ 952 MiB ≈ 74 bundles/layer (29 %).
 
-Coverage: 48 GiB / 137.06 GiB = **35 % of routed bytes VRAM-resident**
-(≈3,853 of 11,008 bundles). Host must hold the remainder:
-**≈89.1 GiB of experts; host expert target 89-95 GiB** (the extra is
-`KEEP_HOST_COPY` double residency, §5.4). Total host RSS target ≤ 102 GiB
-(experts + staging + non-expert host residents), ceiling 110 GiB (G-RSS) —
-below today's measured 106.3 GiB peak only at the low end; the win is
-ownership and 262K/DSpark coexistence, not a large RSS cut.
+Coverage (from the haircut minima, not averages): 45 GiB / 137.06 GiB =
+**32.8 % of routed bytes VRAM-resident** (≈3,614 of 11,008 bundles). Host
+must hold the remainder: **≈92.1 GiB of experts; host expert target
+92-97 GiB** (the extra is `KEEP_HOST_COPY` double residency, §5.4). Total
+host RSS target ≤ 105 GiB (experts + staging + non-expert host residents),
+ceiling 110 GiB (G-RSS) — comparable to today's measured 106.3 GiB peak;
+the win is ownership and 262K/DSpark coexistence, not an RSS cut.
 
 Decode projection (conservative, per token):
 - Routed traffic if all-CPU: 258 bundles × 13,369,344 B = 3.449 GB ⇒ 66.3 ms
   @52 GB/s (15.1 tok/s — matches the measured ceiling) or 98.6 ms @35 GB/s
   NUMA-degraded.
 - Hit fraction h is NOT byte coverage: reuse is heavy-tailed (8 GiB/device
-  duplicate cache measured 80-87 %). At 35 % byte coverage with
+  duplicate cache measured 80-87 %). At 32.8 % byte coverage with
   heat-optimal placement, h = 60 % is the conservative planning number,
   h = 75 % plausible; **must be measured in M3, not assumed**.
 - Fixed costs: 43 nodes × 150 µs dispatch class (upper bound pending §5.4a
@@ -1241,9 +1291,11 @@ measured value; see §2.5 for the keep-or-atomically-disable contract.
   layers as a starting map.
 - **Gates (r2, per §7.5 ledger):** G-M5-RSS: peak host RSS ≤ 110 GiB total
   process ceiling with the fully enumerated ledger (host expert bytes
-  89-95 GiB; the M0 "< 60 GiB" target is withdrawn as infeasible);
-  per-device VRAM ledger published and ≥ 11.5 GiB/device slot arena actually
-  claimed after KV(262K) + ubatch-4096 compute + DSpark + 3 GiB reserve
+  92-97 GiB; the M0 "< 60 GiB" target is withdrawn as infeasible);
+  per-GPU VRAM ledger published and, consistent with the §7.5 12/11/11/9 +
+  CUDA3-draft layout: **every device claims ≥ 10.5 GiB slot arena, total
+  ≥ 44 GiB, and every layer's arena share ≥ 900 MiB (≥70 bundles/layer)**
+  after KV(262K) + ubatch-4096 compute + DSpark + 3 GiB reserve
   (coexistence with a tiny/zero arena is a FAIL, closing the review's
   gameability hole); end-to-end non-spec decode ≥ 18 tok/s floor (target
   24, §7.5) under the pinned throughput protocol; synchronized 4-GPU
@@ -1331,7 +1383,7 @@ All findings were re-verified against the tree at 972b21e3f before amendment.
 | Anchor HIGH: pass-2 has no live loader/handles (`llama.cpp:303-352`, dangling `model->ml` at `llama-model.cpp:1270`) | Confirmed | §3.5 persistent model-owned GGUF source; §6.2 pass-2 rewritten against it; loader used only inside `llama_model_load` |
 | Anchor HIGH: `session_create` fires in `sched_reserve` before `graph_reserve`/KV | Confirmed in `llama-context.cpp::sched_reserve` (set_moe_cache precedes `memory->init_full()` and all `graph_reserve` calls) | §6.1(2) two-stage design: early session, deferred post-reserve arena claim; session-recreate + single-context fail-closed semantics defined |
 | Anchor HIGH: tier pin counters allow ABA-by-location on DEVICE→HOST return | Confirmed (CPU kernel reads `base + i*nb02` unconditionally) | §3.1 per-copy pin objects, canonical-address drain rule, deferred (not blocked) returns, stall case + convergence bound documented |
-| Anchor HIGH: <60 GiB host / 20 GB-device-slots infeasible for Q8 at 262K | Confirmed by measured anchors (137.06 GiB routed; 53,636 MiB measured pools at 8K; 3 GiB reserve) | §7.5 full per-device ledger; target changed: ~48 GiB VRAM slots (35 % coverage), host experts 89-95 GiB, RSS ceiling 110 GiB; ≥18 tok/s floor |
+| Anchor HIGH: <60 GiB host / 20 GB-device-slots infeasible for Q8 at 262K | Confirmed by measured anchors (137.06 GiB routed; 53,636 MiB measured pools at 8K; 3 GiB reserve) | §7.5 per-GPU ledger (r3: explicit 12/11/11/9 split, CUDA3 draft, minima not averages); target changed: 45 GiB VRAM slots (32.8 % coverage), host experts 92-97 GiB, RSS ceiling 110 GiB; ≥18 tok/s floor |
 | Anchor MED: one-sync overlap contradicts current coordinator transactional contract | Confirmed (ggml-cpu.c:1698-2105) | §5.1a barrier protocol; §5.1b fail-closed partial-dst contract, rollback abandoned with justification |
 | Anchor MED: deleting fused path breaks `managed_fused_begin` consumers | Confirmed (ggml-cpu.c:3468-3720; fusion default-on in llama-context.cpp:255-264) | §2.5: fused managed ops kept; atomic-disable fallback with accounted 2-5 % penalty |
 | Anchor MED: generic tensor get/set unsafe on partially resident tensors | Confirmed (ggml-backend.cpp:304-391) | §2.4(1) loud-fail buffer callbacks |
@@ -1353,3 +1405,13 @@ value is 13,369,344 B = **12.75 MiB** (13.37 decimal MB). This *lowers*
 per-token traffic to 3.449 GB (66.3 ms @52 GB/s), slightly relaxing the
 reviews' arithmetic; all r2 numbers use exact bytes. No other finding was
 found to be incorrect.
+
+r3 re-review disposition (all three confirmed against code/artifacts):
+(1) DSpark-first ordering was unenforceable from `sched_reserve` alone —
+global arena coordinator with pre-registered dependent reservations and
+fail-closed claim added in §6.1(2); (2) §7.5 averaged ledger replaced by a
+per-GPU ledger (12/11/11/9 split, CUDA3 draft) with minima-derived coverage,
+and the cross-check corrected: 53,636 MiB − 240.25×31 MiB = 45.1 GiB (r2's
+46.4/48 GiB were overstated) ⇒ plan 45 GiB; (3) §3.5 now holds split-file
+FDs for the model lifetime and roots trust in first-read content hashes;
+reopen validation is diagnostic only.
