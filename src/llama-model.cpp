@@ -38,6 +38,7 @@
 #include <numeric>
 #include <regex>
 #include <sstream>
+#include <future>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1715,6 +1716,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             return result;
         };
 
+        std::vector<std::future<bool>> source_hash_jobs;
         size_t accepted = 0;
         size_t rejected = 0;
         auto is_pageable_cpu_tensor = [](ggml_tensor * tensor) {
@@ -1766,17 +1768,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     const std::array<ggml_tensor *, 3> source_parts = {
                         layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps,
                     };
-                    for (int64_t expert = 0; expert < layer.ffn_gate_exps->ne[2]; ++expert) {
-                        for (ggml_tensor * tensor : source_parts) {
-                            const auto * weight = ml.get_weight(tensor->name);
-                            if (!weight || !ggml_expert_model_source_add_part(
-                                    pimpl->expert_source, (uint64_t)(uintptr_t)this, expert,
-                                    weight->idx, weight->offs + expert*tensor->nb[2], tensor->nb[2],
-                                    (const char *)tensor->data + expert*tensor->nb[2])) {
-                                throw std::runtime_error("failed to index/hash routed expert GGUF source");
-                            }
+                    std::array<const llama_model_loader::llama_tensor_weight *, 3> source_weights;
+                    for (size_t role = 0; role < 3; ++role) source_weights[role] = ml.get_weight(source_parts[role]->name);
+                    const uint64_t source_owner = ((uint64_t)(uintptr_t)this) ^ ((uint64_t)(uint32_t)layer_index << 32);
+                    source_hash_jobs.emplace_back(std::async(std::launch::async, [this, source_parts, source_weights, source_owner] {
+                        for (int64_t expert = 0; expert < source_parts[0]->ne[2]; ++expert) {
+                            size_t fi[3], sz[3]; uint64_t off[3]; const void * data[3];
+                            for (size_t role = 0; role < 3; ++role) { if (!source_weights[role]) return false; fi[role]=source_weights[role]->idx; sz[role]=source_parts[role]->nb[2]; off[role]=source_weights[role]->offs+expert*sz[role]; data[role]=(const char*)source_parts[role]->data+expert*sz[role]; }
+                            if (!ggml_expert_model_source_add_bundle(pimpl->expert_source, source_owner, expert, fi, off, sz, data)) return false;
                         }
-                    }
+                        return true;
+                    }));
                 }
                 for (ggml_tensor * tensor : {
                         layer.ffn_gate_exps,
@@ -1800,6 +1802,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                         ggml_moe_expert_store_status_name(status));
             }
         }
+
+        for (auto & job : source_hash_jobs) if (!job.get()) throw std::runtime_error("failed to index/hash routed expert GGUF source");
 
         struct ggml_moe_expert_inventory_snapshot snapshot = {};
         const ggml_moe_expert_store_status snapshot_status =

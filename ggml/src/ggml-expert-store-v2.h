@@ -54,6 +54,7 @@ GGML_API struct ggml_expert_model_source * ggml_expert_model_source_create(const
 GGML_API void ggml_expert_model_source_destroy(struct ggml_expert_model_source * source);
 GGML_API int ggml_expert_model_source_add_part(struct ggml_expert_model_source * source, uint64_t owner, int64_t expert,
         size_t file_idx, uint64_t offset, size_t size, const void * first_read_data);
+GGML_API int ggml_expert_model_source_add_bundle(struct ggml_expert_model_source * source, uint64_t owner, int64_t expert, const size_t file_idx[3], const uint64_t offset[3], const size_t size[3], const void * const first_read_data[3]);
 GGML_API int ggml_expert_model_source_recovery_read(struct ggml_expert_model_source * source, uint64_t owner, int64_t expert,
         void * dst, size_t capacity, size_t * bytes_read);
 GGML_API size_t ggml_expert_model_source_bundle_count(const struct ggml_expert_model_source * source);
