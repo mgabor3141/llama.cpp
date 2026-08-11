@@ -98,11 +98,13 @@ int ggml_expert_store_is_buffer(const ggml_backend_buffer_t b) { return b && b->
 size_t ggml_expert_store_page_size(void) { return (size_t)sysconf(_SC_PAGESIZE); }
 int ggml_expert_store_range_resident(const ggml_backend_buffer_t b,size_t o,size_t n) { if(!ggml_expert_store_is_buffer(b)) return 0; auto*a=arena_of(b); std::lock_guard<std::mutex> l(a->mu); return resident_locked(a,o,n); }
 int ggml_expert_store_set_resident(ggml_backend_buffer_t b,size_t o,size_t n,int resident) {
-    if(!ggml_expert_store_is_buffer(b)) return 0; auto*a=arena_of(b); size_t f,l; range_pages(a,o,n,f,l); if(f==l)return 1;
+    if (!ggml_expert_store_is_buffer(b)) return 0;
+    auto * a=arena_of(b); size_t f,l; range_pages(a,o,n,f,l); if(f==l)return 1;
     const size_t po=f*a->page, pn=(l-f)*a->page; std::lock_guard<std::mutex> lock(a->mu);
     if(resident) { if(mprotect((char*)a->base+po,pn,PROT_READ|PROT_WRITE)) return 0; }
     else { if(madvise((char*)a->base+po,pn,MADV_DONTNEED)||mprotect((char*)a->base+po,pn,PROT_NONE)) return 0; }
-    for(size_t i=f;i<l;++i)a->resident[i]=resident?1:0; return 1;
+    for(size_t i=f;i<l;++i) a->resident[i]=resident?1:0;
+    return 1;
 }
 void ggml_expert_store_registration_reset(void){g_store_tensors=0;g_registered_tensors=0;g_registration_closed=false;}
 void ggml_expert_store_registration_note(size_t n){ if(g_registration_closed.load()) GGML_ABORT("expert-store: registration after graph fence"); g_registered_tensors.fetch_add(n); }
