@@ -11,6 +11,7 @@ LONG_BUDGET_MIB=${LONG_BUDGET_MIB:-768}
 LONG_RESERVE_MIB=${LONG_RESERVE_MIB:-6144}
 TENSOR_SPLIT=${TENSOR_SPLIT:-1,1,1,1}
 LONG_TENSOR_SPLIT=${LONG_TENSOR_SPLIT:-1,1,1,1}
+BUILD_JOBS=${BUILD_JOBS:-12}
 SERVER=$BUILD/bin/llama-server
 PERPLEXITY=$BUILD/bin/llama-perplexity
 
@@ -20,11 +21,18 @@ PERPLEXITY=$BUILD/bin/llama-perplexity
     git -C "$ROOT" status --short >&2
     exit 2
 }
-[[ -x $SERVER && -x $PERPLEXITY ]]
 [[ $MODEL == *-00001-of-00005.gguf ]] || {
     echo "MODEL must name shard 00001-of-00005" >&2; exit 2; }
 REVISION=$(git -C "$ROOT" rev-parse HEAD)
 SHORT=${REVISION:0:8}
+mkdir -p "$OUT"
+# A version string alone cannot detect a stale object compiled from a dirty
+# patch. Rebuild every qualification executable and shared library from the
+# clean committed tree before hashing or executing it.
+cmake --build "$BUILD" --clean-first -j "$BUILD_JOBS" \
+    --target test-moe-cache llama-server llama-perplexity 2>&1 |
+    tee "$OUT/clean-build.log"
+[[ -x $SERVER && -x $PERPLEXITY ]]
 SERVER_VERSION=$($SERVER --version 2>&1)
 PERPLEXITY_VERSION=$($PERPLEXITY --version 2>&1)
 grep -Fq "($SHORT)" <<<"$SERVER_VERSION" || {
@@ -40,7 +48,6 @@ for index in 00001 00002 00003 00004 00005; do
     SHARDS+=("$shard")
 done
 
-mkdir -p "$OUT"
 cleanup() {
     rc=$?
     cat /proc/meminfo >"$OUT/meminfo-after.txt" || true
@@ -108,6 +115,10 @@ cat /proc/cmdline >"$OUT/kernel-cmdline.txt"
 cat /sys/kernel/mm/transparent_hugepage/enabled >"$OUT/thp-system-enabled.txt"
 cat /proc/meminfo >"$OUT/meminfo-before.txt"
 cat /proc/swaps >"$OUT/swaps.txt"
+
+# Authority/checksum defects are a hard stop before the real-model arms.
+CUDA_VISIBLE_DEVICES=0 "$BUILD/bin/test-moe-cache" 2>&1 |
+    tee "$OUT/unit-test-moe-cache.log"
 
 UNIT=moe-ds4-qual-${SHORT}-$$
 COMMAND=(
