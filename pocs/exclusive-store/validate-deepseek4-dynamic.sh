@@ -15,9 +15,11 @@ BUILD_JOBS=${BUILD_JOBS:-12}
 SERVER=$BUILD/bin/llama-server
 PERPLEXITY=$BUILD/bin/llama-perplexity
 SKIP_LONG=0
+NO_TOKEN_EMBD_OVERRIDE=0
 for arg in "$@"; do
     case "$arg" in
         --skip-long) SKIP_LONG=1 ;;
+        --no-token-embd-override) NO_TOKEN_EMBD_OVERRIDE=1 ;;
         *) echo "unknown argument: $arg" >&2; exit 2 ;;
     esac
 done
@@ -106,6 +108,7 @@ sha256sum "${SHARDS[@]}" >"$OUT/model-shards.sha256"
     echo "thp_disable_both_8k_arms=1"
     echo "dspark=disabled"
     echo "skip_long=$SKIP_LONG"
+    echo "token_embd_override=$(( ! NO_TOKEN_EMBD_OVERRIDE ))"
     date -Ins
 } >"$OUT/provenance.txt"
 env -0 >"$OUT/wrapper-environment.bin"
@@ -145,6 +148,9 @@ COMMAND=(
 )
 if (( SKIP_LONG )); then
     COMMAND+=(--skip-long)
+fi
+if (( NO_TOKEN_EMBD_OVERRIDE )); then
+    COMMAND+=(--no-token-embd-override)
 fi
 printf '%q ' systemd-run --user --unit="$UNIT" --wait --pipe --service-type=exec \
     -p MemoryAccounting=yes -p "MemoryMax=$MEMORY_MAX" -p MemorySwapMax=0 \

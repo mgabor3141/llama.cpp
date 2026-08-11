@@ -25,12 +25,16 @@ MIB = 1 << 20
 # Preexisting huge pages at readiness are not attributable to measured
 # inference. Qualification permits at most one 2 MiB THP after readiness.
 ANON_HUGE_GROWTH_MAX = 2 * MIB
-OVERRIDES = (
-    r"token_embd\.weight=CUDA1,"
+TOKEN_EMBD_OVERRIDE = r"token_embd\.weight=CUDA1,"
+EXPERT_OVERRIDES = (
     r"blk\.(30|34|38|42)\.ffn_(gate|up|down)_exps\.weight=CUDA0,"
     r"blk\.(31|35|39)\.ffn_(gate|up|down)_exps\.weight=CUDA1,"
     r"blk\.(32|36|40)\.ffn_(gate|up|down)_exps\.weight=CUDA2,"
     r"blk\.(33|37|41)\.ffn_(gate|up|down)_exps\.weight=CUDA3")
+
+
+def tensor_overrides(args):
+    return EXPERT_OVERRIDES if args.no_token_embd_override else TOKEN_EMBD_OVERRIDE + EXPERT_OVERRIDES
 LOGIT_PROMPTS = (
     "Exclusive MoE authority means",
     "A checksum restore failure must",
@@ -260,7 +264,7 @@ def server_command(args, port, dynamic, context=8192):
     return [str(args.server), "-m", str(args.model), "--host", "127.0.0.1",
         "--port", str(port), "--parallel", "1", "--load-mode", "none",
         "--moe-cache", str(args.budget_mib) if dynamic else "off",
-        "--n-cpu-moe", "30", "-ot", OVERRIDES, "-ngl", "99", "--fit", "off",
+        "--n-cpu-moe", "30", "-ot", tensor_overrides(args), "-ngl", "99", "--fit", "off",
         "-sm", "layer", "-ts", args.tensor_split, "-c", str(context),
         "-b", "4096", "-ub", "4096", "--no-warmup", "--cache-ram", "0",
         "--metrics", "-lv", "4"]
@@ -511,7 +515,7 @@ def run_perplexity(args, label, dynamic):
     command = [str(args.perplexity), "--model", str(args.model), "--file", str(corpus),
         "--chunks", "3", "-c", "512", "-b", "512", "-ub", "512",
         "--load-mode", "none", "--moe-cache", str(args.budget_mib) if dynamic else "off",
-        "--n-cpu-moe", "30", "-ot", OVERRIDES, "-ngl", "99", "--fit", "off",
+        "--n-cpu-moe", "30", "-ot", tensor_overrides(args), "-ngl", "99", "--fit", "off",
         "-sm", "layer", "-ts", args.tensor_split, "-lv", "4"]
     env = exclusive_env(args, dynamic)
     (out / "command.json").write_text(json.dumps(command, indent=2) + "\n")
@@ -563,7 +567,7 @@ def run_long_context(args):
     command = [str(args.server), "-m", str(args.model), "--host", "127.0.0.1",
         "--port", str(args.port + 2), "--parallel", "1", "--load-mode", "none",
         "--moe-cache", str(args.long_budget_mib), "--n-cpu-moe", "30",
-        "-ot", OVERRIDES, "-ngl", "99", "--fit", "off", "-sm", "layer",
+        "-ot", tensor_overrides(args), "-ngl", "99", "--fit", "off", "-sm", "layer",
         "-ts", args.long_tensor_split, "-c", "262144", "-b", "4096",
         "-ub", "4096", "--no-warmup", "--cache-ram", "0", "--metrics", "-lv", "4"]
     (out / "command.json").write_text(json.dumps(command, indent=2) + "\n")
@@ -686,6 +690,8 @@ def main():
     parser.add_argument("--reserve-mib", type=int, default=4096)
     parser.add_argument("--tensor-split", default="1,1,1,1")
     parser.add_argument("--prompt-tokens", type=int, default=8064)
+    parser.add_argument("--no-token-embd-override", action="store_true",
+                        help="omit only token_embd.weight=CUDA1; retain expert overrides")
     parser.add_argument("--logprob-atol", type=float, default=.20)
     parser.add_argument("--perplexity-relative-tolerance", type=float, default=.02)
     parser.add_argument("--load-timeout", type=int, default=2400)
