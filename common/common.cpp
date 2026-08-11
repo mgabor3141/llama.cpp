@@ -1246,25 +1246,26 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         throw std::runtime_error(
             "static-exclusive and dynamic-exclusive MoE modes are mutually exclusive");
     }
+#if defined(__linux__)
+    // The DeepSeek host allocation is close to physical RAM capacity.
+    // System-wide THP=always otherwise fragments Normal memory during the
+    // 4 KiB inference transaction buffers and can invoke the global OOM
+    // killer despite tens of GiB remaining. Dynamic-exclusive keeps its
+    // default opt-out; an explicit qualification opt-out applies to control
+    // arms independently of whether either exclusive mode is active.
+    const char * thp_env = getenv("GGML_CUDA_MOE_EXCLUSIVE_THP_DISABLE");
+    const bool thp_disable = dynamic_requested ||
+        (thp_env && strcmp(thp_env, "1") == 0);
+    if (thp_disable && prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0) {
+        throw std::runtime_error(
+            "MoE qualification could not disable transparent huge pages");
+    }
+    if (thp_disable) {
+        COM_INF("%s", "MoE qualification: transparent huge pages disabled for process allocations\n");
+    }
+#endif
     if (static_requested || dynamic_requested) {
         const char * mode = static_requested ? "static-exclusive" : "dynamic-exclusive";
-#if defined(__linux__)
-        // The DeepSeek host allocation is close to physical RAM capacity.
-        // System-wide THP=always otherwise fragments Normal memory during the
-        // 4 KiB inference transaction buffers and can invoke the global OOM
-        // killer despite tens of GiB remaining. Scope the opt-out to this
-        // explicitly requested process before model buffers are allocated.
-        const char * thp_env = getenv("GGML_CUDA_MOE_EXCLUSIVE_THP_DISABLE");
-        const bool thp_disable = dynamic_requested ||
-            (thp_env && strcmp(thp_env, "1") == 0);
-        if (thp_disable && prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0) {
-            throw std::runtime_error(
-                "exclusive MoE qualification could not disable transparent huge pages");
-        }
-        if (thp_disable) {
-            COM_INF("%s", "MoE qualification: transparent huge pages disabled for process allocations\n");
-        }
-#endif
         if (params.n_parallel != 1) {
             throw std::runtime_error(std::string(mode) +
                 " MoE requires --parallel 1");

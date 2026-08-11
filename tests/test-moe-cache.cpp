@@ -4523,6 +4523,11 @@ int main(int argc, char ** argv) {
     printf("cache-static-exclusive-pages: %s\n",
             static_pages_ok ? "OK" : "FAIL");
     ok &= static_pages_ok;
+    const bool mxfp4_full_byte_restore_ok =
+        ggml_moe_cache_test_mxfp4_full_byte_restore() != 0;
+    printf("cache-mxfp4-exclusive-full-byte-restore: %s\n",
+            mxfp4_full_byte_restore_ok ? "OK" : "FAIL");
+    ok &= mxfp4_full_byte_restore_ok;
     const bool static_reader_barrier_ok =
         ggml_moe_cache_test_static_reader_barrier() != 0;
     printf("cache-static-release-reader-barrier: %s\n",
@@ -4538,6 +4543,16 @@ int main(int argc, char ** argv) {
     printf("cache-dynamic-decommitted-contention: %s\n",
             dynamic_contention_ok ? "OK" : "FAIL");
     ok &= dynamic_contention_ok;
+    const bool dynamic_worker_fairness_ok =
+        ggml_moe_cache_test_dynamic_worker_fairness() != 0;
+    printf("cache-dynamic-worker-planner-fairness: %s\n",
+            dynamic_worker_fairness_ok ? "OK" : "FAIL");
+    ok &= dynamic_worker_fairness_ok;
+    const bool dynamic_unregister_isolation_ok =
+        ggml_moe_cache_test_dynamic_unregister_isolation() != 0;
+    printf("cache-dynamic-unrelated-unregister-isolation: %s\n",
+            dynamic_unregister_isolation_ok ? "OK" : "FAIL");
+    ok &= dynamic_unregister_isolation_ok;
     const bool dynamic_tracker_stress_ok =
         ggml_moe_cache_test_dynamic_tracker_stress() != 0;
     printf("cache-dynamic-tracker-worker-planner-stress: %s\n",

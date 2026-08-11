@@ -133,7 +133,7 @@ struct ggml_moe_cache_api {
     enum ggml_moe_provider_status (*managed_collect)(
             void * node, int n_hits, float * const * dst_rows, int64_t n_out);
     // Dynamic-exclusive nodes process managed prompts in 64-row waves. All
-    // unpublished wave outputs share a cumulative 64 MiB transactional cap;
+    // unpublished wave outputs share a cumulative 512 MiB transactional cap;
     // exceeding it is graph-fatal. Outputs remain private until commit.
     int (*managed_multiwave)(void * node);
     enum ggml_moe_provider_status (*managed_wave)(
