@@ -1,0 +1,6 @@
+constructor_failure_active_models=0
+cycle=1 loaded_rss_kib=4357668 arena_virtual=3900702720 arena_logical=3900702720 arena_populated=3900702720 residency_metadata=952320 descriptors=112 audit_protected=0 source_fds=1 source_index=172032 source_hash_states=0
+cycle=1 freed_rss_kib=244644
+cycle=2 loaded_rss_kib=4358184 arena_virtual=3900702720 arena_logical=3900702720 arena_populated=3900702720 residency_metadata=952320 descriptors=112 audit_protected=0 source_fds=1 source_index=172032 source_hash_states=0
+cycle=2 freed_rss_kib=245160
+base_rss_kib=219876 growth_cycle1_kib=24768 growth_cycle2_kib=25284 drift_kib=516

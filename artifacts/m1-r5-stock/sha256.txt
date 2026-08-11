@@ -1,0 +1,2 @@
+d06f1cc5ddf53ef2cce41c4a27672795ec1fb779efc5019773725a42ea8f6d4c  canonical.bin
+d06f1cc5ddf53ef2cce41c4a27672795ec1fb779efc5019773725a42ea8f6d4c  device.bin

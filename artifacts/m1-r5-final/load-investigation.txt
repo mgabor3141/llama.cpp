@@ -1,0 +1,24 @@
+M1 rereview load investigation
+
+Pre-run controlled state:
+loadavg: 1.19 on 32 CPUs
+memory PSI some/full avg10: 0.00/0.00
+MemAvailable: approximately 23 GiB
+production process CPU: approximately 1.1%; production left untouched
+
+Cause of r4 33-44% outliers:
+- A stale M1 llama-cli from an earlier benchmark had run for over three hours and retained 4,675,532 KiB RSS.
+- Host has no swap; kswapd0 and compaction were active.
+- The process was an abandoned M1 benchmark, not production, and was removed before controlled measurement.
+- Six-pair diagnostics after cleanup showed the old implementation consistently around 18-21% slower, generally 0 major faults and 0 model disk read_bytes. Thus the extreme outliers were reclaim/compaction interference, while the remaining stable cost was the second 3.72-GiB source hashing traversal.
+
+Optimization:
+- Hash complete bundle identities from a transient model-owned read-only mapping concurrently with tensor loading.
+- Repack consumes the same mapped bytes, eliminating the staging copy and duplicate traversal.
+- Drop each mapped tensor range only after both its role hash and repack read finish.
+- Unmap all capture mappings before model readiness; recovery remains FD-based.
+
+Final 20-pair controlled result is in manifest.json:
+10% trimmed paired mean: -20.10815333478577%
+one-sided 95% upper bound: -19.626126328195478%
+range of all paired regressions: -23.2992% to -17.7120%

@@ -1,0 +1,6 @@
+stock_kernel_config=GGML_CPU_REPACK=OFF
+hole=layer15:all experts
+hole_result=loud fail at stock read-plan pin
+device_copy=layer15:all experts, canonical host demoted
+canonical_device_logits=bitwise identical
+result=PASS

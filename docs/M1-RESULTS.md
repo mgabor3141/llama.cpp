@@ -1,38 +1,58 @@
-# Expert Store V2 M1 final results (review amendments)
+# Expert Store V2 M1 final results after rereview
 
-This section supersedes the pre-review qualification and artifacts from `b841fb8d1`. Reviews are preserved in `docs/reviews/m1-review-anchor.md` and `docs/reviews/m1-review-tests.md`.
+This qualification supersedes the r4 results. The AMEND review is committed as `docs/reviews/m1-rereview.md` (`9a8c4caaf`). Fixture SHA-256: `8c310f1435a1222338fd2d3d974975be9cd908180b644bab0c2a94da1ac32f3f`. Production was observed only and remained running.
 
-Fixture SHA-256: `8c310f1435a1222338fd2d3d974975be9cd908180b644bab0c2a94da1ac32f3f`. Production remained running and no GPU was used. The reproducible gate is:
+## Rereview findings
 
-```sh
-scripts/m1/run-m1-gates.py --model /opt/ai/cache/llama.cpp/olmoe-1b-7b-q4km/olmoe-1b-7b-0924-instruct-q4_k_m.gguf
-scripts/m1/run-unit-asan.sh build-m1-asan
-```
+| Finding | Resolution | Result |
+|---|---|---|
+| Stock CPU MUL_MAT_ID read plan | The stock kernel now allocates pin, role and validity workspace by `n_as`, not `MOE_CACHE_MAX_TOPK`. Thread 0 builds the plan only after final row grouping. A store tensor cannot use `src0->data`; every active expert must have an authoritative pinned location. Partial-plan failure releases every acquired pin after a worker barrier, and successful reads retain pins until all workers cross the release barrier. | **PASS** |
+| Stock-kernel test gap | `scripts/m1/run-stock-kernel-gate.sh` configures `GGML_CPU_REPACK=OFF`. Protecting every expert in layer 15 fails with `expert-store: stock read plan pin failed for expert 0`. A separate run publishes copied layer-15 locations as DEVICE, demotes their canonical host ranges, and produces bitwise-identical logits. Stock ASAN also passes. | **PASS** |
+| Load-time evidence | Estimator and acceptance rule were committed in `57ed03914` before the measured run: 20 warmed alternating pairs, 10% trimmed mean of paired regressions, winsorized one-sided 95% t upper bound; PASS requires point <=10% and upper bound <=15%. Final point estimate is **-20.11%**, upper bound **-19.63%**. | **PASS** |
+| Arena allocation failure | `expert_arena` ownership remains in a `unique_ptr` through backend-buffer descriptor creation. Counters are incremented only after the backend descriptor durably owns the arena. Exceptions and null returns unmap and leave every ledger class unchanged. An injected descriptor-stage failure test compares the complete report before/after. | **PASS** |
+| Constructor failure registration | Constructor-local RAII removes the model registration unless construction completes. The lifecycle test injects a throw immediately after `model_begin` and observes `constructor_failure_active_models=0` before two normal cycles. | **PASS** |
 
-## Final gates
+## Load-time investigation and final numbers
+
+The r4 33–44% pairs were not page-cache misses in the model fixture. During investigation, a stale three-hour M1 `llama-cli` process retained 4,675,532 KiB on this no-swap host while `kswapd0`/compaction were active alongside production. Removing that abandoned benchmark and running idle diagnostics eliminated the extreme bidirectional outliers. With the old implementation under otherwise idle conditions, ON was still consistently about 18–21% slower: major faults were normally zero and model disk `read_bytes` was zero, identifying the mandatory second 3.72-GiB hash traversal—not storage I/O—as the remaining intrinsic cost.
+
+The loader was then changed rather than weakening the statistic. A transient read-only source mapping is established from the model-owned duplicate FD. Eight workers hash complete gate/up/down bundles while normal tensor loading proceeds. Store tensor repack reads the same mapped source bytes, removing the staging copy and duplicate source traversal. Each tensor range is dropped with `MADV_DONTNEED` only after its hash role and repack read complete; all mappings are gone before readiness. Recovery continues to use the retained O_RDONLY FD and independently verifies XXH3.
+
+Controlled-run preconditions: load1 1.19 on 32 CPUs, memory PSI 0.00, approximately 23 GiB available, production approximately 1.1% CPU. All 20 paired regressions were between -23.30% and -17.71%; there are no residual 33–44% outliers.
+
+| Statistic | Value |
+|---|---:|
+| OFF arithmetic mean | 1,539.431 ms |
+| ON arithmetic mean | 1,227.975 ms |
+| Predeclared 10% trimmed paired mean | **-20.108%** |
+| One-sided 95% upper confidence bound | **-19.626%** |
+| Acceptance | point <=10%, upper <=15% — **PASS** |
+
+## Final gate table
 
 | Gate | Result | Evidence |
 |---|---|---|
-| Real per-copy placement | **PASS** | Model-scoped bundle table owns authoritative and retired copy objects. Read plans return copy ID, generation, tier, three non-null locations and sizes. Both stock and CPU-repack MUL_MAT_ID paths pin before their first read and unpin after the worker barrier. Prepared copy tickets reject null locations; publish retires the exact source; deletion and canonical reuse are deferred until exact-copy pins drain. |
-| Registration identity/order | **PASS** | Expected and registered tensor identity sets are per model. Context construction revalidates the closed fence. Duplicate, malformed, reordered role registration and late registration are tested. A second live model is not reset or clobbered. |
-| Generic callback contract | **PASS** | `ggml_backend_tensor_copy` excludes store sources from the host raw-pointer shortcut. Synthetic holes test get, set, memset, source copy, destination copy, and clear diagnostics. |
-| Residency safety and ledger | **PASS** | Demotion applies `PROT_NONE` before discard, remains nonresident if discard fails, updates page-clipped populated bytes, and delays `MADV_NOHUGEPAGE` until the first partial-residency transition. Host return is prepare-write then publish. Allocation arithmetic, exceptions, audit `mprotect`, and mmap cleanup fail closed. |
-| Persistent GGUF source | **PASS** | One model-lifetime O_RDONLY FD per split; canonical gate/up/down offsets and whole-bundle XXH3 captured in streaming role order. Hash states are freed after role 3. Recovery re-reads and verifies. `LLAMA_EXPERT_STORE_VALIDATE_SOURCE=1` verified all 1,024 fixture bundles; the reflink tamper probe remains passing. |
-| Bitwise logits | **PASS** | Three routing-diverse prompts, every full float logit at every prompt position. OFF and ON files are each 8,451,096 bytes with identical SHA-256 `4fbe0bcc3e4decddd9967d5c1dccd4f32925f6a29766bf3ce21d9a2600118e1b`. The runner generates and byte-compares them. |
-| Load time | **PASS** | Ten warmed, alternating paired runs; paired-median regression **9.51%**, below 10%. OFF arithmetic mean 2,930.96 ms; ON 3,254.90 ms. Per-pair ratios are committed in the manifest. This no-swap host showed large symmetric reclaim outliers, so the runner uses a predeclared paired median rather than an order-biased unpaired mean. |
-| RSS | **PASS** | Literal milestone criterion: ON peak 4,908,448 KiB <= stock peak 4,908,616 KiB. No tolerance substitution. |
-| Lifecycle/ledger | **PASS** | Same process, two cycles; post-free drift 440 KiB. Loaded ledger: arena 3,900,702,720 B; residency metadata 952,320 B; descriptor 112 B; source index 172,032 B; one FD; retained hash states 0. |
-| Audit | **PASS** | Full 256-token generation with 16 protected tail pages per arena. In addition, an in-range protected `(layer 15, expert 57)` negative control is routed and fails at read-plan pin with the store diagnostic, before GEMV dereference; this closes the prior raw-repack-path gap. |
-| Concurrency | **PASS** | Four concurrent readers with 200 alternating prepared/published HOST/DEVICE metadata copies; all generation-qualified pins unpin their exact copy and no null location is observed. |
-| V1/V2 exclusion | **PASS** | Public load with both modes fails closed; focused runner accepts either the CLI preflight rejection or model-level mutual-exclusion rejection. |
-| Unit tests | **PASS** | Release tests pass repeatedly, including source role/offset, malformed atomic bundle, callback, copy, residency-ledger and concurrency probes. Existing V1 store suite remains green. |
-| ASAN | **PASS** | Fresh CPU-only Debug ASAN build; both expert-store suites pass with leak detection and `halt_on_error=1`. |
-| Perplexity/default-off | **PASS** | Existing perplexity smoke remains `1.0092 +/- 0.00497`; production sampling trace instrumentation was removed entirely. Default routing tensor creation order remains unchanged when the flag is off. |
+| Stock and repack generation-qualified reads | **PASS** | Stock protected-hole/device-copy gate; main selected-hole gate; exact-copy release barriers. |
+| >64-expert workspace safety | **PASS** | All stock pin arrays are `n_as` workspace allocations and workspace sizing includes each dynamic array; no expert-indexed pin storage remains capped at 64. |
+| Full-logit parity | **PASS** | OFF/ON each 8,451,096 bytes, identical SHA-256 `4fbe0bcc3e4decddd9967d5c1dccd4f32925f6a29766bf3ce21d9a2600118e1b`. Stock canonical/device copies also match SHA-256 `d06f1cc5ddf53ef2cce41c4a27672795ec1fb779efc5019773725a42ea8f6d4c`. |
+| Load time | **PASS** | Point -20.108%; one-sided 95% upper -19.626%. |
+| Peak RSS | **PASS** | ON 4,927,604 KiB <= OFF 4,932,096 KiB. |
+| Source ranges/roles/identity | **PASS** | All 1,024 bundles re-read from retained FD and verified; async synthetic range/recovery and fixture tamper tests pass. Capture mappings are removed before readiness. |
+| Arena failure/ledger | **PASS** | Injected allocation failure leaves ownership and all counters unchanged. |
+| Constructor failure/lifecycle | **PASS** | No stale model after injected throw; two-cycle drift 516 KiB; all persistent store ledger classes return to zero. |
+| Audit | **PASS** | 256-token padding audit; selected in-range repack hole; all-layer-expert stock hole. |
+| Concurrency/publication | **PASS** | Existing four-reader/200-publication stress remains green. |
+| V1/V2 exclusion and default-off | **PASS** | Public load rejects both modes; default paths unchanged. |
+| Release tests | **PASS** | Expert Store V2 and existing MoE store suites pass. |
+| ASAN | **PASS** | Main CPU Debug ASAN suites and stock non-repack graph gate pass with leak detection and `halt_on_error=1`. |
+| Perplexity | **PASS** | `PPL = 1.0092 +/- 0.00497`. |
 
-Committed evidence is under `artifacts/m1-r4-final/`; large generated logit binaries are deliberately omitted because the committed runner regenerates and verifies them.
+Reproducers:
 
-## Review disputes / clarifications
+```sh
+scripts/m1/run-m1-gates.py --model <fixture> --output artifacts/m1-r5-final
+scripts/m1/run-stock-kernel-gate.sh <fixture> build-m1-stock artifacts/m1-r5-stock
+scripts/m1/run-unit-asan.sh build-m1-asan-r5
+```
 
-* The anchor correctly identified the original standalone copy store, host-copy bypass, false ledger, process-global count fence, and unsafe transition ordering. Those implementations were replaced, not waived.
-* The review was also correct that tail padding alone was insufficient. Tail protection is retained for overrun/whole-buffer detection, while the selected in-range hole is now a fail-closed negative control through the same repacked runtime path used by OLMoE.
-* Load measurements are paired because process-wide memory reclaim creates strong order effects on this no-swap production host. The committed ten-pair raw values include both positive and negative outliers; paired median is the robust central measurement. No timing phase is excluded from the readiness marker.
+Committed evidence is under `artifacts/m1-r5-final/` and `artifacts/m1-r5-stock/`. Generated logit binaries are omitted; the committed runners regenerate and byte-compare them.

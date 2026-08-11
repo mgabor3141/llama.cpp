@@ -1,0 +1,298 @@
+{
+  "model": "/opt/ai/cache/llama.cpp/olmoe-1b-7b-q4km/olmoe-1b-7b-0924-instruct-q4_k_m.gguf",
+  "pre_run_load1": 1.19,
+  "cpu_count": 32,
+  "model_sha256": "8c310f1435a1222338fd2d3d974975be9cd908180b644bab0c2a94da1ac32f3f",
+  "prompts": [
+    "Explain Rayleigh scattering and why sunsets are red.",
+    "Prove carefully that the sum of two even integers is even.",
+    "Diagnose a slow Linux server using CPU, memory, storage, and network evidence."
+  ],
+  "logits": {
+    "off": {
+      "sha256": "4fbe0bcc3e4decddd9967d5c1dccd4f32925f6a29766bf3ce21d9a2600118e1b",
+      "bytes": 8451096
+    },
+    "on": {
+      "sha256": "4fbe0bcc3e4decddd9967d5c1dccd4f32925f6a29766bf3ce21d9a2600118e1b",
+      "bytes": 8451096
+    }
+  },
+  "load_rss": [
+    {
+      "rep": 0,
+      "mode": "off",
+      "ready_ms": 1540.875,
+      "peak_rss_kib": 4922520
+    },
+    {
+      "rep": 0,
+      "mode": "on",
+      "ready_ms": 1219.233,
+      "peak_rss_kib": 4921052
+    },
+    {
+      "rep": 1,
+      "mode": "on",
+      "ready_ms": 1247.08,
+      "peak_rss_kib": 4924908
+    },
+    {
+      "rep": 1,
+      "mode": "off",
+      "ready_ms": 1551.02,
+      "peak_rss_kib": 4924360
+    },
+    {
+      "rep": 2,
+      "mode": "off",
+      "ready_ms": 1572.501,
+      "peak_rss_kib": 4925408
+    },
+    {
+      "rep": 2,
+      "mode": "on",
+      "ready_ms": 1207.909,
+      "peak_rss_kib": 4917424
+    },
+    {
+      "rep": 3,
+      "mode": "on",
+      "ready_ms": 1217.645,
+      "peak_rss_kib": 4921216
+    },
+    {
+      "rep": 3,
+      "mode": "off",
+      "ready_ms": 1541.83,
+      "peak_rss_kib": 4931444
+    },
+    {
+      "rep": 4,
+      "mode": "off",
+      "ready_ms": 1531.221,
+      "peak_rss_kib": 4901220
+    },
+    {
+      "rep": 4,
+      "mode": "on",
+      "ready_ms": 1223.509,
+      "peak_rss_kib": 4923172
+    },
+    {
+      "rep": 5,
+      "mode": "on",
+      "ready_ms": 1225.081,
+      "peak_rss_kib": 4926784
+    },
+    {
+      "rep": 5,
+      "mode": "off",
+      "ready_ms": 1509.938,
+      "peak_rss_kib": 4922312
+    },
+    {
+      "rep": 6,
+      "mode": "off",
+      "ready_ms": 1541.07,
+      "peak_rss_kib": 4928512
+    },
+    {
+      "rep": 6,
+      "mode": "on",
+      "ready_ms": 1242.565,
+      "peak_rss_kib": 4927604
+    },
+    {
+      "rep": 7,
+      "mode": "on",
+      "ready_ms": 1252.992,
+      "peak_rss_kib": 4924980
+    },
+    {
+      "rep": 7,
+      "mode": "off",
+      "ready_ms": 1534.984,
+      "peak_rss_kib": 4912452
+    },
+    {
+      "rep": 8,
+      "mode": "off",
+      "ready_ms": 1535.065,
+      "peak_rss_kib": 4926376
+    },
+    {
+      "rep": 8,
+      "mode": "on",
+      "ready_ms": 1226.115,
+      "peak_rss_kib": 4921100
+    },
+    {
+      "rep": 9,
+      "mode": "on",
+      "ready_ms": 1211.522,
+      "peak_rss_kib": 4926788
+    },
+    {
+      "rep": 9,
+      "mode": "off",
+      "ready_ms": 1507.131,
+      "peak_rss_kib": 4932096
+    },
+    {
+      "rep": 10,
+      "mode": "off",
+      "ready_ms": 1519.53,
+      "peak_rss_kib": 4931384
+    },
+    {
+      "rep": 10,
+      "mode": "on",
+      "ready_ms": 1215.747,
+      "peak_rss_kib": 4926744
+    },
+    {
+      "rep": 11,
+      "mode": "on",
+      "ready_ms": 1219.582,
+      "peak_rss_kib": 4926828
+    },
+    {
+      "rep": 11,
+      "mode": "off",
+      "ready_ms": 1536.519,
+      "peak_rss_kib": 4931424
+    },
+    {
+      "rep": 12,
+      "mode": "off",
+      "ready_ms": 1606.977,
+      "peak_rss_kib": 4931448
+    },
+    {
+      "rep": 12,
+      "mode": "on",
+      "ready_ms": 1232.564,
+      "peak_rss_kib": 4927500
+    },
+    {
+      "rep": 13,
+      "mode": "on",
+      "ready_ms": 1233.001,
+      "peak_rss_kib": 4925208
+    },
+    {
+      "rep": 13,
+      "mode": "off",
+      "ready_ms": 1544.349,
+      "peak_rss_kib": 4913144
+    },
+    {
+      "rep": 14,
+      "mode": "off",
+      "ready_ms": 1537.23,
+      "peak_rss_kib": 4916388
+    },
+    {
+      "rep": 14,
+      "mode": "on",
+      "ready_ms": 1247.224,
+      "peak_rss_kib": 4917388
+    },
+    {
+      "rep": 15,
+      "mode": "on",
+      "ready_ms": 1237.723,
+      "peak_rss_kib": 4923304
+    },
+    {
+      "rep": 15,
+      "mode": "off",
+      "ready_ms": 1504.136,
+      "peak_rss_kib": 4921584
+    },
+    {
+      "rep": 16,
+      "mode": "off",
+      "ready_ms": 1530.643,
+      "peak_rss_kib": 4918904
+    },
+    {
+      "rep": 16,
+      "mode": "on",
+      "ready_ms": 1210.873,
+      "peak_rss_kib": 4926848
+    },
+    {
+      "rep": 17,
+      "mode": "on",
+      "ready_ms": 1230.277,
+      "peak_rss_kib": 4926988
+    },
+    {
+      "rep": 17,
+      "mode": "off",
+      "ready_ms": 1574.447,
+      "peak_rss_kib": 4923300
+    },
+    {
+      "rep": 18,
+      "mode": "off",
+      "ready_ms": 1541.308,
+      "peak_rss_kib": 4924052
+    },
+    {
+      "rep": 18,
+      "mode": "on",
+      "ready_ms": 1231.519,
+      "peak_rss_kib": 4926968
+    },
+    {
+      "rep": 19,
+      "mode": "on",
+      "ready_ms": 1227.342,
+      "peak_rss_kib": 4926860
+    },
+    {
+      "rep": 19,
+      "mode": "off",
+      "ready_ms": 1527.836,
+      "peak_rss_kib": 4931460
+    }
+  ],
+  "load_estimator": "20 alternating pairs; 10% trimmed mean of paired regressions; winsorized one-sided t CI",
+  "load_regression_trimmed_mean": -0.2010815333478577,
+  "load_regression_upper95": -0.19626126328195478,
+  "load_off_mean_ms": 1539.4305,
+  "load_on_mean_ms": 1227.97515,
+  "paired_regressions": [
+    -0.20873983937697738,
+    -0.19596136735825465,
+    -0.23185486050565307,
+    -0.2102598859796475,
+    -0.20095858141966438,
+    -0.18865476595727781,
+    -0.19369983193495421,
+    -0.1837100582155905,
+    -0.20126183581802726,
+    -0.19614021607942522,
+    -0.1999190539179877,
+    -0.20626949617935075,
+    -0.23299213367708438,
+    -0.20160468909553475,
+    -0.18865491826206882,
+    -0.1771202869953249,
+    -0.20891220225748264,
+    -0.21859738689203245,
+    -0.2009909764952884,
+    -0.19667948654174916
+  ],
+  "rss_off_peak": 4932096,
+  "rss_on_peak": 4927604,
+  "lifecycle_drift_kib": 516,
+  "source_bundles_validated": 1024,
+  "audit_padding_pages": 16,
+  "audit_selected_hole": "15:57",
+  "v1_v2_mutual_exclusion": true,
+  "result": "PASS"
+}
