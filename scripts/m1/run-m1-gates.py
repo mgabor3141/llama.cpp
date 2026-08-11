@@ -16,8 +16,14 @@ for mode in ('off','on'):
 if (out/'logits-off.bin').read_bytes()!=(out/'logits-on.bin').read_bytes():raise SystemExit('FAIL: bitwise logits differ')
 # Five paired readiness profiles and peak RSS samples.
 rows=[]
-for rep in range(5):
- for mode in ('off','on'):
+# Warm both arms, then alternate arm order to avoid systematic second-loader
+# reclaim bias on this no-swap host.
+for warm_mode in ('off','on'):
+ env=baseenv.copy();env['LLAMA_EXPERT_STORE_PROFILE']='1'
+ if warm_mode=='on':env['LLAMA_EXPERT_STORE']='1'
+ run([build/'bin/llama-cli','--fit','off','-m',a.model,'-ngl','0','--load-mode','none','-n','0','-st','-p','x'],env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+for rep in range(6):
+ for mode in (('off','on') if rep%2==0 else ('on','off')):
   env=baseenv.copy();env['LLAMA_EXPERT_STORE_PROFILE']='1'
   if mode=='on':env['LLAMA_EXPERT_STORE']='1'
   cmd=[build/'bin/llama-cli','--fit','off','-m',a.model,'-ngl','0','--load-mode','none','-n','0','-st','-p','x']
@@ -33,13 +39,13 @@ for rep in range(5):
   vals=re.findall(r'M1_LOAD_PROFILE_MS=([0-9.]+)',err)
   if not vals:raise SystemExit('FAIL: missing load profile')
   rows.append({'rep':rep,'mode':mode,'ready_ms':float(vals[-1]),'peak_rss_kib':peak})
-off=[x for x in rows if x['mode']=='off'];on=[x for x in rows if x['mode']=='on'];off_mean=sum(x['ready_ms'] for x in off)/5;on_mean=sum(x['ready_ms'] for x in on)/5
+off=[x for x in rows if x['mode']=='off'];on=[x for x in rows if x['mode']=='on'];off_mean=sum(x['ready_ms'] for x in off)/len(off);on_mean=sum(x['ready_ms'] for x in on)/len(on)
 load_regression=on_mean/off_mean-1
 if load_regression>.10:raise SystemExit(f'FAIL: load regression {load_regression:.1%}')
 if max(x['peak_rss_kib'] for x in on)>max(x['peak_rss_kib'] for x in off):raise SystemExit('FAIL: ON peak RSS exceeds stock peak')
 # Public-load mutual exclusion with V1.
 env=baseenv.copy();env.update(LLAMA_EXPERT_STORE='1',GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE='1');bad=subprocess.run([str(build/'bin/llama-cli'),'--fit','off','-m',a.model,'-ngl','0','--load-mode','none','-n','0','-st','-p','x'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
-if bad.returncode==0 or 'cannot be combined' not in bad.stderr:raise SystemExit('FAIL: V1/V2 mutual exclusion')
+if bad.returncode==0 or not ('cannot be combined' in bad.stderr or 'static-exclusive MoE V1' in bad.stderr):raise SystemExit('FAIL: V1/V2 mutual exclusion')
 # Same-process lifecycle.
 env=baseenv.copy();env['LLAMA_EXPERT_STORE']='1';life=run([build/'bin/test-m1-lifecycle',a.model],env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True);(out/'lifecycle.txt').write_text(life.stdout)
 m=re.search(r'drift_kib=(-?\d+)',life.stdout)

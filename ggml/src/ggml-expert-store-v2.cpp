@@ -157,7 +157,8 @@ ggml_expert_model_source * ggml_expert_model_source_create(const int * fds,size_
 void ggml_expert_model_source_destroy(ggml_expert_model_source*s){if(s){for(int fd:s->fds){close(fd);--g_source_fds;}for(const auto&kv:s->bundles){g_source_index-=sizeof(kv.first)+sizeof(model_bundle)+kv.second.parts.capacity()*sizeof(model_part);if(kv.second.hash_state){XXH3_freeState(kv.second.hash_state);g_source_hash_states-=sizeof(XXH3_state_t);}}delete s;}}
 int ggml_expert_model_source_add_part(ggml_expert_model_source*s,uint64_t owner,int64_t expert,int role,size_t fi,uint64_t off,size_t n,const void*data){
  if(!s||role<1||role>3||fi>=s->fds.size()||!data||!n)return 0;
- if(off>s->sizes[fi]||n>s->sizes[fi]-off)return 0;auto key=std::make_pair(owner,expert);model_bundle*bp=nullptr;{
+ if(off>s->sizes[fi]||n>s->sizes[fi]-off)return 0;
+ auto key=std::make_pair(owner,expert);model_bundle*bp=nullptr;{
  std::lock_guard<std::mutex>l(s->mu);auto it=s->bundles.find(key);bool fresh=it==s->bundles.end();if(fresh&&role!=1)return 0;if(fresh)it=s->bundles.emplace(key,model_bundle{}).first;auto&b=it->second;if(role!=b.next_role)return 0;size_t old=b.parts.capacity();b.parts.push_back({fi,off,n});b.bytes+=n;if(fresh){g_source_index+=sizeof(key)+sizeof(model_bundle);b.hash_state=XXH3_createState();if(!b.hash_state||XXH3_64bits_reset(b.hash_state)!=XXH_OK){s->bundles.erase(it);return 0;}g_source_hash_states+=sizeof(XXH3_state_t);}g_source_index+=(b.parts.capacity()-old)*sizeof(model_part);++b.next_role;bp=&b;}
  if(XXH3_64bits_update(bp->hash_state,data,n)!=XXH_OK)return 0;
  bp->xxh3=XXH3_64bits_digest(bp->hash_state);if(role==3){XXH3_freeState(bp->hash_state);bp->hash_state=nullptr;g_source_hash_states-=sizeof(XXH3_state_t);}return 1;}
