@@ -1,0 +1,28 @@
+{
+  "model_sha256": "8c310f1435a1222338fd2d3d974975be9cd908180b644bab0c2a94da1ac32f3f",
+  "greedy": true,
+  "n_tokens": 256,
+  "prompts": [
+    {
+      "prompt": "Output the letter A separated by spaces repeatedly. Output nothing else.",
+      "off_tokens": "/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/artifacts/m1-parity/prompt-0-off.tokens.json",
+      "off_wall_s": 6.22743243095465,
+      "on_tokens": "/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/artifacts/m1-parity/prompt-0-on.tokens.json",
+      "on_wall_s": 21.407715465000365
+    },
+    {
+      "prompt": "Repeat the word blue separated by commas forever.",
+      "off_tokens": "/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/artifacts/m1-parity/prompt-1-off.tokens.json",
+      "off_wall_s": 6.166669265017845,
+      "on_tokens": "/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/artifacts/m1-parity/prompt-1-on.tokens.json",
+      "on_wall_s": 21.27689867198933
+    },
+    {
+      "prompt": "Repeat the word green separated by semicolons forever.",
+      "off_tokens": "/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/artifacts/m1-parity/prompt-2-off.tokens.json",
+      "off_wall_s": 6.872949035023339,
+      "on_tokens": "/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/artifacts/m1-parity/prompt-2-on.tokens.json",
+      "on_wall_s": 20.603486160049215
+    }
+  ]
+}

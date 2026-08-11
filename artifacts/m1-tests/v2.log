@@ -1,0 +1,16 @@
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:55: expert-store: get overlaps a non-host-resident range for tensor 'synthetic.experts' (offset=4096 size=1)
+warning: The current terminal doesn't support styling.  Styled output might not appear as expected.
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/usr/lib/libthread_db.so.1".
+0x00007fa53789405e in ?? () from /usr/lib/libc.so.6
+#0  0x00007fa53789405e in ?? () from /usr/lib/libc.so.6
+#1  0x00007fa537894084 in ?? () from /usr/lib/libc.so.6
+#2  0x00007fa53790494f in wait4 () from /usr/lib/libc.so.6
+#3  0x00007fa541d2457b in ggml_print_backtrace () from /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/build-m1/bin/libggml-base.so.0
+#4  0x00007fa541d2470e in ggml_abort () from /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/build-m1/bin/libggml-base.so.0
+#5  0x00007fa541d63f3e in require_tensor_range(ggml_backend_buffer*, ggml_tensor const*, unsigned long, unsigned long, char const*) [clone .isra.0] () from /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/build-m1/bin/libggml-base.so.0
+#6  0x00007fa541d6405c in arena_get(ggml_backend_buffer*, ggml_tensor const*, void*, unsigned long, unsigned long) () from /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/build-m1/bin/libggml-base.so.0
+#7  0x000055626f5956c4 in main ()
+[Inferior 1 (process 2652707) detached]
+expert-store: recovery hash mismatch owner=9 expert=4 expected=e7a76f7d829df37b got=45b7308cf9b9bc19
+Expert Store V2 tests: OK

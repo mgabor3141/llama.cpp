@@ -1,0 +1,62 @@
+[
+  {
+    "rep": 0,
+    "mode": "off",
+    "wall_s": 2.611644969030749,
+    "peak_rss_kib": 4905792
+  },
+  {
+    "rep": 0,
+    "mode": "on",
+    "wall_s": 11.125534457038157,
+    "peak_rss_kib": 4938516
+  },
+  {
+    "rep": 1,
+    "mode": "off",
+    "wall_s": 2.7616023069713265,
+    "peak_rss_kib": 4911944
+  },
+  {
+    "rep": 1,
+    "mode": "on",
+    "wall_s": 12.166981726011727,
+    "peak_rss_kib": 4938432
+  },
+  {
+    "rep": 2,
+    "mode": "off",
+    "wall_s": 2.9554973309859633,
+    "peak_rss_kib": 4905900
+  },
+  {
+    "rep": 2,
+    "mode": "on",
+    "wall_s": 8.140347661974374,
+    "peak_rss_kib": 4938356
+  },
+  {
+    "rep": 3,
+    "mode": "off",
+    "wall_s": 2.5416628459934145,
+    "peak_rss_kib": 4905892
+  },
+  {
+    "rep": 3,
+    "mode": "on",
+    "wall_s": 12.725994600041304,
+    "peak_rss_kib": 4938368
+  },
+  {
+    "rep": 4,
+    "mode": "off",
+    "wall_s": 4.603913901024498,
+    "peak_rss_kib": 4917544
+  },
+  {
+    "rep": 4,
+    "mode": "on",
+    "wall_s": 16.15360908600269,
+    "peak_rss_kib": 4938444
+  }
+]

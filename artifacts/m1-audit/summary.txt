@@ -1,0 +1,2 @@
+protected_padding_pages_per_arena=16
+result=PASS

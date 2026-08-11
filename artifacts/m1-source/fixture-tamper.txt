@@ -1,0 +1,1 @@
+fixture_expert_offset=169841120 bytes=1179648 tamper_detected=1

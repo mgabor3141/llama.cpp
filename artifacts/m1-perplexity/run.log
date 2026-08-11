@@ -1,0 +1,14 @@
+0.00.122.673 E ggml_cuda_init: failed to initialize CUDA: no CUDA-capable device is detected
+warning: no usable GPU found, --gpu-layers option will be ignored
+warning: one possible reason is that llama.cpp was compiled without GPU support
+warning: consult docs/build.md for compilation instructions
+0.02.123.683 W llama_context: n_ctx is not divisible by n_seq_max - rounding down to 4096
+0.02.217.332 I 
+0.02.217.426 I system_info: n_threads = 16 (n_threads_batch = 16) / 32 | CUDA : ARCHS = 860 | USE_GRAPHS = 1 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | 
+0.02.217.440 I perplexity: tokenizing the input ..
+0.02.219.479 I perplexity: tokenization took 2.036 ms
+0.02.219.525 I perplexity: calculating perplexity over 1 chunks, n_ctx=128, batch_size=2048, n_seq=16
+0.02.883.452 I perplexity: 0.66 seconds per pass - ETA 0.00 minutes
+[1]1.0092,
+0.02.886.879 I Final estimate: PPL = 1.0092 +/- 0.00506
+
