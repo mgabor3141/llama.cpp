@@ -72,6 +72,7 @@ struct ggml_expert_store_pin {
     enum ggml_expert_store_tier tier; void * parts[3]; size_t part_bytes[3];
 };
 struct ggml_expert_store_ticket { int32_t layer; int64_t expert; uint64_t generation; uint64_t serial; enum ggml_expert_store_tier tier; void * parts[3]; };
+GGML_API int ggml_expert_store_pin_tensor_read(const void * tensor, int64_t expert, struct ggml_expert_store_pin * pin, int * role);
 GGML_API int ggml_expert_store_pin_read(const void * model, int32_t layer, int64_t expert, struct ggml_expert_store_pin * pin);
 GGML_API int ggml_expert_store_unpin_read(const void * model, const struct ggml_expert_store_pin * pin);
 GGML_API int ggml_expert_store_prepare_copy(const void * model, int32_t layer, int64_t expert,
