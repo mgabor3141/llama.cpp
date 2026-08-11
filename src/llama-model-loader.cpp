@@ -1,4 +1,5 @@
 #include "llama-model-loader.h"
+#include "../ggml/src/ggml-expert-store-v2.h"
 
 #include "ggml-alloc.h"
 #include "ggml.h"
@@ -1166,8 +1167,18 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         ggml_backend_buffer_type_t buft = nullptr;
 
+        // V2 is an explicit OLMoE-only M1 path. Routed tensors receive their
+        // own host-flavored buffer group; all other tensors retain normal
+        // selection and mmap behavior.
+        if (ggml_expert_store_v2_enabled() && get_arch() == LLM_ARCH_OLMOE &&
+                (tn.tensor == LLM_TENSOR_FFN_GATE_EXPS ||
+                 tn.tensor == LLM_TENSOR_FFN_UP_EXPS ||
+                 tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS)) {
+            buft = ggml_backend_expert_store_buffer_type();
+        }
+
         // check overrides
-        if (tensor_buft_overrides) {
+        if (!buft && tensor_buft_overrides) {
             std::string tensor_name = tn.str();
             for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
                 std::regex pattern(overrides->pattern);

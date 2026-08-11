@@ -1,4 +1,5 @@
 #include "llama-model.h"
+#include "../ggml/src/ggml-expert-store-v2.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -1046,6 +1047,7 @@ struct llama_model::impl {
 };
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
+    if (ggml_expert_store_v2_enabled()) { ggml_expert_store_registration_reset(); }
     if (params.tensor_split != nullptr) {
         // llama_model_params stores tensor_split as a borrowed pointer, but the model
         // may need it later for tensor-parallel KV-cache split metadata.
@@ -1713,8 +1715,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
             ggml_backend_buffer_t buffer = tensor->view_src
                 ? tensor->view_src->buffer : tensor->buffer;
-            return buffer && ggml_backend_buffer_get_type(buffer) ==
-                ggml_backend_cpu_buffer_type();
+            return buffer && (ggml_backend_buffer_get_type(buffer) ==
+                ggml_backend_cpu_buffer_type() || ggml_expert_store_is_buffer(buffer));
         };
         for (int32_t layer_index = 0;
              layer_index < (int32_t)layers.size(); layer_index++) {
@@ -1751,6 +1753,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 ggml_moe_expert_inventory_register(&group);
             if (status == GGML_MOE_EXPERT_STORE_OK) {
                 accepted++;
+                if (ggml_expert_store_v2_enabled()) { ggml_expert_store_registration_note(3); }
                 for (ggml_tensor * tensor : {
                         layer.ffn_gate_exps,
                         layer.ffn_up_exps,
@@ -1762,8 +1765,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                         tensor ? tensor->data : nullptr,
                         tensor ? ggml_nbytes(tensor) : 0,
                         tensor ? (int32_t)tensor->type : -1,
-                        buffer && ggml_backend_buffer_get_type(buffer) ==
-                            ggml_backend_cpu_buffer_type(),
+                        buffer && (ggml_backend_buffer_get_type(buffer) ==
+                            ggml_backend_cpu_buffer_type() || ggml_expert_store_is_buffer(buffer)),
                     });
                 }
             } else {
@@ -1792,6 +1795,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    if (ggml_expert_store_v2_enabled() && !ggml_expert_store_registration_validate()) {
+        throw std::runtime_error("expert-store tensors were not registered before graph creation");
+    }
+
     const char * static_mode =
         getenv("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE");
     const char * dynamic_mode =
@@ -1800,6 +1807,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         static_mode && strcmp(static_mode, "1") == 0;
     const bool dynamic_requested =
         dynamic_mode && strcmp(dynamic_mode, "1") == 0;
+    if (ggml_expert_store_v2_enabled() && (static_requested || dynamic_requested)) {
+        throw std::runtime_error("Expert Store V2 cannot be combined with V1 exclusive cache modes");
+    }
     if (static_requested || dynamic_requested) {
         if (!ggml_moe_cache.static_model_validate) {
             throw std::runtime_error(
