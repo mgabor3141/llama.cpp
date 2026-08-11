@@ -1,15 +1,25 @@
 #include "../ggml/src/ggml-expert-store-v2.h"
 #include "ggml.h"
+#include "gguf.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/wait.h>
+#include <sys/ioctl.h>
+#include <linux/fs.h>
+#include <vector>
+#include <string>
 #include <unistd.h>
 
 static int fails;
 static void ok(bool v,const char*m){if(!v){fprintf(stderr,"FAIL: %s\n",m);++fails;}}
-int main(){
+int main(int argc,char**argv){
+    if(argc==4&&std::string(argv[1])=="--fixture-tamper"){
+        int in=open(argv[2],O_RDONLY),out=open(argv[3],O_CREAT|O_TRUNC|O_RDWR,0600);if(in<0||out<0||ioctl(out,FICLONE,in))return 10;close(in);
+        gguf_init_params gp={true,nullptr};gguf_context*g=gguf_init_from_file(argv[3],gp);if(!g)return 11;size_t off=0,n=0;for(int i=0;i<gguf_get_n_tensors(g);++i)if(strstr(gguf_get_tensor_name(g,i),"ffn_gate_exps.weight")){off=gguf_get_data_offset(g)+gguf_get_tensor_offset(g,i);n=gguf_get_tensor_size(g,i)/64;break;}gguf_free(g);if(!n)return 12;
+        std::vector<unsigned char>data(n),recovery(n);if(pread(out,data.data(),n,off)!=(ssize_t)n)return 13;int fds[]={out};auto*src=ggml_expert_model_source_create(fds,1);if(!src||!ggml_expert_model_source_add_part(src,0,0,0,off,n,data.data()))return 14;unsigned char x=data[0]^1;if(pwrite(out,&x,1,off)!=1)return 15;size_t got=0;int accepted=ggml_expert_model_source_recovery_read(src,0,0,recovery.data(),recovery.size(),&got);ggml_expert_model_source_destroy(src);close(out);unlink(argv[3]);printf("fixture_expert_offset=%zu bytes=%zu tamper_detected=%d\n",off,n,!accepted);return accepted?16:0;
+    }
     const size_t page=ggml_expert_store_page_size();
     auto * b=ggml_backend_buft_alloc_buffer(ggml_backend_expert_store_buffer_type(),4*page);
     ok(b&&ggml_backend_buffer_is_host(b),"arena is host-flavored");
