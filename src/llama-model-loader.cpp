@@ -1456,13 +1456,14 @@ bool llama_model_loader::load_all_data(
     std::unique_ptr<expert_hash_worker_pool> expert_hash_pool;
     if (expert_store_source) expert_hash_pool.reset(new expert_hash_worker_pool(8));
     int64_t expert_read_us=0, expert_hash_us=0;
-    auto capture_expert_source = [&](ggml_tensor * cur, const llama_tensor_weight * weight, const void * identity_data) {
+    auto capture_expert_source = [&](ggml_tensor * cur, const llama_tensor_weight * weight, const void * identity_data, bool set_store_tensor=false) {
         ggml_backend_buffer_t tensor_buffer = cur->view_src ? cur->view_src->buffer : cur->buffer;
         if (!expert_store_source || !ggml_expert_store_is_buffer(tensor_buffer)) return;
         ++m1_store_seen; int layer=-1; if(sscanf(cur->name,"blk.%d.ffn_",&layer)!=1||layer<0) throw std::runtime_error("store tensor has no routed layer identity");
         const int role=strstr(cur->name,"ffn_gate_exps")?1:strstr(cur->name,"ffn_up_exps")?2:strstr(cur->name,"ffn_down_exps")?3:0;if(!role)throw std::runtime_error("unknown routed expert source role");
         std::atomic<bool> source_hash_ok{true};const int64_t workers=std::min<int64_t>(8,cur->ne[2]),chunk=(cur->ne[2]+workers-1)/workers;const auto start=std::chrono::steady_clock::now();
         for(int64_t worker=0;worker<workers;++worker){const int64_t begin=worker*chunk,end=std::min(cur->ne[2],begin+chunk);expert_hash_pool->submit([this,begin,end,cur,weight,layer,role,identity_data,&source_hash_ok]{for(int64_t expert=begin;expert<end;++expert)if(!ggml_expert_model_source_add_part((ggml_expert_model_source*)expert_store_source,(uint64_t)layer,expert,role,weight->idx,weight->offs+expert*cur->nb[2],cur->nb[2],(const char*)identity_data+expert*cur->nb[2]))source_hash_ok=false;});}
+        if(set_store_tensor)ggml_backend_tensor_set(cur,identity_data,0,ggml_nbytes(cur));
         expert_hash_pool->wait();expert_hash_us+=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();if(!source_hash_ok)throw std::runtime_error("failed to capture routed bundle first-read identity");
     };
 
@@ -1607,7 +1608,7 @@ bool llama_model_loader::load_all_data(
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
             }
-            capture_expert_source(cur, weight, data);
+            capture_expert_source(cur, weight, data, false);
         } else {
             const auto & file = files.at(weight->idx);
 
@@ -1616,8 +1617,7 @@ bool llama_model_loader::load_all_data(
                 const auto expert_read_start = std::chrono::steady_clock::now();
                 if (ggml_expert_store_is_buffer(cur->buffer)) {
                     read_buf.resize(n_size); file->read_raw(read_buf.data(), n_size);
-                    capture_expert_source(cur, weight, read_buf.data());
-                    ggml_backend_tensor_set(cur, read_buf.data(), 0, n_size);
+                    capture_expert_source(cur, weight, read_buf.data(), true);
                 } else file->read_raw(cur->data, n_size);
                 expert_read_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-expert_read_start).count();
                 if (check_tensors) {
