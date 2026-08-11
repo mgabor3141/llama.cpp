@@ -19,11 +19,15 @@
 struct expert_arena {
     void * base;
     size_t size;
+    size_t logical_size;
+    size_t protected_bytes;
     size_t page;
     std::vector<uint8_t> resident;
     std::mutex mu;
 };
 
+static std::atomic<size_t> g_arena_virtual{0}, g_arena_logical{0}, g_arena_populated{0}, g_arena_metadata{0}, g_audit_protected{0};
+static std::atomic<size_t> g_source_fds{0}, g_source_index{0};
 static std::atomic<size_t> g_store_tensors{0};
 static std::atomic<size_t> g_registered_tensors{0};
 static std::atomic<bool> g_registration_closed{false};
@@ -53,6 +57,8 @@ static void require_tensor_range(ggml_backend_buffer_t b, const ggml_tensor * t,
 }
 static void arena_free(ggml_backend_buffer_t b) {
     auto * a = arena_of(b);
+    g_arena_virtual-=a->size; g_arena_logical-=a->logical_size;
+    g_arena_populated-=a->logical_size; g_arena_metadata-=a->resident.capacity(); g_audit_protected-=a->protected_bytes;
     munmap(a->base, a->size);
     delete a;
 }
@@ -77,13 +83,18 @@ static void arena_clear(ggml_backend_buffer_t b, uint8_t v) {
 }
 static const ggml_backend_buffer_i arena_i = { arena_free, arena_base, arena_init_tensor, arena_memset, arena_set, arena_get, nullptr, nullptr, arena_cpy, arena_clear, nullptr };
 static ggml_backend_buffer_t arena_alloc(ggml_backend_buffer_type_t buft, size_t size) {
-    const size_t page=(size_t)sysconf(_SC_PAGESIZE); const size_t rounded=(size+page-1)&~(page-1);
+    const size_t page=(size_t)sysconf(_SC_PAGESIZE); const size_t logical=(size+page-1)&~(page-1);
+    size_t audit_pages=0; if(const char*e=getenv("LLAMA_EXPERT_STORE_PROTECT_PADDING_PAGES")) audit_pages=strtoull(e,nullptr,10);
+    if(audit_pages>1024 || audit_pages>(SIZE_MAX-logical)/page) GGML_ABORT("expert-store: invalid padding audit page count");
+    const size_t rounded=logical+audit_pages*page;
     void * p=mmap(nullptr,rounded,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     if (p==MAP_FAILED) return nullptr;
 #ifdef MADV_NOHUGEPAGE
     (void)madvise(p,rounded,MADV_NOHUGEPAGE);
 #endif
-    auto * a=new expert_arena{p,rounded,page,std::vector<uint8_t>(rounded/page,1),{}};
+    auto * a=new expert_arena{p,rounded,size,audit_pages*page,page,std::vector<uint8_t>(rounded/page,1),{}};
+    if(audit_pages){mprotect((char*)p+logical,audit_pages*page,PROT_NONE);for(size_t i=logical/page;i<rounded/page;++i)a->resident[i]=0;}
+    g_arena_virtual+=rounded;g_arena_logical+=size;g_arena_populated+=size;g_arena_metadata+=a->resident.capacity();g_audit_protected+=a->protected_bytes;
     return ggml_backend_buffer_init(buft,arena_i,a,rounded);
 }
 static size_t arena_alignment(ggml_backend_buffer_type_t) { return (size_t)sysconf(_SC_PAGESIZE); }
@@ -98,6 +109,7 @@ ggml_backend_buffer_type_t ggml_backend_expert_store_buffer_type(void) {
 int ggml_expert_store_v2_enabled(void) { const char * e=getenv("LLAMA_EXPERT_STORE"); return e && !strcmp(e,"1"); }
 int ggml_expert_store_is_buffer(const ggml_backend_buffer_t b) { return b && b->buft==ggml_backend_expert_store_buffer_type(); }
 size_t ggml_expert_store_page_size(void) { return (size_t)sysconf(_SC_PAGESIZE); }
+void ggml_expert_store_memory_report_get(ggml_expert_store_memory_report*r){if(!r)return;*r={g_arena_virtual.load(),g_arena_logical.load(),g_arena_populated.load(),g_arena_metadata.load(),g_store_tensors.load()*sizeof(void*),g_audit_protected.load(),g_source_fds.load(),g_source_index.load()};}
 int ggml_expert_store_range_resident(const ggml_backend_buffer_t b,size_t o,size_t n) { if(!ggml_expert_store_is_buffer(b)) return 0; auto*a=arena_of(b); std::lock_guard<std::mutex> l(a->mu); return resident_locked(a,o,n); }
 int ggml_expert_store_set_resident(ggml_backend_buffer_t b,size_t o,size_t n,int resident) {
     if (!ggml_expert_store_is_buffer(b)) return 0;
@@ -131,12 +143,12 @@ static bool pread_full(int fd, uint64_t off, void * dst, size_t n) {
 }
 ggml_expert_model_source * ggml_expert_model_source_create(const int * fds,size_t n) {
     if(!fds||!n)return nullptr; auto*s=new ggml_expert_model_source;
-    for(size_t i=0;i<n;++i){int d=fcntl(fds[i],F_DUPFD_CLOEXEC,3);if(d<0){ggml_expert_model_source_destroy(s);return nullptr;}s->fds.push_back(d);}return s;
+    for(size_t i=0;i<n;++i){int d=fcntl(fds[i],F_DUPFD_CLOEXEC,3);if(d<0){ggml_expert_model_source_destroy(s);return nullptr;}s->fds.push_back(d);++g_source_fds;}return s;
 }
-void ggml_expert_model_source_destroy(ggml_expert_model_source*s){if(s){for(int fd:s->fds)close(fd);delete s;}}
+void ggml_expert_model_source_destroy(ggml_expert_model_source*s){if(s){for(int fd:s->fds){close(fd);--g_source_fds;}for(const auto&kv:s->bundles)g_source_index-=sizeof(kv.first)+sizeof(model_bundle)+kv.second.parts.capacity()*sizeof(model_part);delete s;}}
 int ggml_expert_model_source_add_part(ggml_expert_model_source*s,uint64_t owner,int64_t expert,size_t fi,uint64_t off,size_t n,const void*data){
     if(!s||fi>=s->fds.size()||!data||!n)return 0;struct stat st{};if(fstat(s->fds[fi],&st)||off>(uint64_t)st.st_size||n>(uint64_t)st.st_size-off)return 0;
-    std::lock_guard<std::mutex> l(s->mu);auto &b=s->bundles[{owner,expert}];b.parts.push_back({fi,off,n});b.bytes+=n;
+    std::lock_guard<std::mutex> l(s->mu);auto key=std::make_pair(owner,expert);bool fresh=!s->bundles.count(key);auto &b=s->bundles[key];size_t old_cap=b.parts.capacity();b.parts.push_back({fi,off,n});b.bytes+=n;if(fresh)g_source_index+=sizeof(key)+sizeof(model_bundle);g_source_index+=(b.parts.capacity()-old_cap)*sizeof(model_part);
     XXH3_state_t *h=XXH3_createState();XXH3_64bits_reset(h);for(const auto&p:b.parts){if(&p==&b.parts.back())XXH3_64bits_update(h,data,n);else{std::vector<unsigned char>tmp(p.size);if(!pread_full(s->fds[p.file_idx],p.offset,tmp.data(),p.size)){XXH3_freeState(h);return 0;}XXH3_64bits_update(h,tmp.data(),tmp.size());}}b.xxh3=XXH3_64bits_digest(h);XXH3_freeState(h);return 1;
 }
 int ggml_expert_model_source_recovery_read(ggml_expert_model_source*s,uint64_t owner,int64_t expert,void*dst,size_t cap,size_t*out){

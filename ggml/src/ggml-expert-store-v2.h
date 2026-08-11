@@ -16,6 +16,17 @@ GGML_API int ggml_expert_store_is_buffer(const ggml_backend_buffer_t buffer);
 GGML_API int ggml_expert_store_set_resident(ggml_backend_buffer_t buffer, size_t offset, size_t size, int resident);
 GGML_API int ggml_expert_store_range_resident(const ggml_backend_buffer_t buffer, size_t offset, size_t size);
 GGML_API size_t ggml_expert_store_page_size(void);
+struct ggml_expert_store_memory_report {
+    size_t arena_virtual_bytes;
+    size_t arena_logical_bytes;
+    size_t arena_populated_bytes;
+    size_t residency_metadata_bytes;
+    size_t descriptor_bytes;
+    size_t protected_audit_bytes;
+    size_t source_fd_count;
+    size_t source_index_bytes;
+};
+GGML_API void ggml_expert_store_memory_report_get(struct ggml_expert_store_memory_report * report);
 
 // Registration fence used by session creation. Store tensors are counted at
 // init_tensor and must be registered before a graph/session can be created.
