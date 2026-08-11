@@ -182,6 +182,7 @@ struct model_placement { std::mutex mu; bool closed=false; std::set<const void*>
 static std::mutex g_models_mu;
 static std::map<const void*,std::shared_ptr<model_placement>> g_models;
 static std::shared_ptr<model_placement> get_model(const void*m){std::lock_guard<std::mutex>l(g_models_mu);auto i=g_models.find(m);return i==g_models.end()?nullptr:i->second;}
+size_t ggml_expert_store_model_count(void){std::lock_guard<std::mutex>l(g_models_mu);return g_models.size();}
 int ggml_expert_store_model_begin(const void*m){if(!m)return 0;std::lock_guard<std::mutex>l(g_models_mu);return g_models.emplace(m,std::make_shared<model_placement>()).second;}
 void ggml_expert_store_model_end(const void*m){std::lock_guard<std::mutex>l(g_models_mu);g_models.erase(m);}
 int ggml_expert_store_expect_tensor(const void*m,const void*t){auto s=get_model(m);if(!s||!t)return 0;std::lock_guard<std::mutex>l(s->mu);if(s->closed)return 0;return s->expected.insert(t).second;}

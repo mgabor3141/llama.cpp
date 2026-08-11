@@ -35,6 +35,7 @@ struct ggml_expert_store_memory_report {
 GGML_API void ggml_expert_store_memory_report_get(struct ggml_expert_store_memory_report * report);
 
 // Model-scoped identity fence and real bundle placement table.
+GGML_API size_t ggml_expert_store_model_count(void);
 GGML_API int  ggml_expert_store_model_begin(const void * model);
 GGML_API void ggml_expert_store_model_end(const void * model);
 GGML_API int  ggml_expert_store_expect_tensor(const void * model, const void * tensor);

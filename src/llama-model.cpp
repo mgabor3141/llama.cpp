@@ -1050,7 +1050,16 @@ struct llama_model::impl {
 };
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
-    if (ggml_expert_store_v2_enabled() && !ggml_expert_store_model_begin(this)) throw std::runtime_error("failed to create model-scoped expert store");
+    struct registration_guard {
+        const llama_model * model;
+        bool armed;
+        ~registration_guard() { if (armed) ggml_expert_store_model_end(model); }
+    } guard{this, false};
+    if (ggml_expert_store_v2_enabled()) {
+        if (!ggml_expert_store_model_begin(this)) throw std::runtime_error("failed to create model-scoped expert store");
+        guard.armed = true;
+        if (getenv("LLAMA_EXPERT_STORE_TEST_THROW_AFTER_MODEL_BEGIN")) throw std::runtime_error("injected failure after expert store model_begin");
+    }
     if (params.tensor_split != nullptr) {
         // llama_model_params stores tensor_split as a borrowed pointer, but the model
         // may need it later for tensor-parallel KV-cache split metadata.
@@ -1058,6 +1067,7 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
         this->params.tensor_split = pimpl->tensor_split_owned.data();
     }
     pimpl->has_tensor_overrides = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
+    guard.armed = false;
 }
 
 llama_model::~llama_model() {
