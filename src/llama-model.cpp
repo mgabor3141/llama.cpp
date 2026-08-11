@@ -1049,7 +1049,7 @@ struct llama_model::impl {
 };
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
-    if (ggml_expert_store_v2_enabled()) { ggml_expert_store_registration_reset(); }
+    if (ggml_expert_store_v2_enabled() && !ggml_expert_store_model_begin(this)) throw std::runtime_error("failed to create model-scoped expert store");
     if (params.tensor_split != nullptr) {
         // llama_model_params stores tensor_split as a borrowed pointer, but the model
         // may need it later for tensor-parallel KV-cache split metadata.
@@ -1060,6 +1060,7 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    ggml_expert_store_model_end(this);
     (void) ggml_moe_expert_inventory_unregister_model(this);
     for (auto * lora : loras) {
         delete lora;
@@ -1763,7 +1764,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (status == GGML_MOE_EXPERT_STORE_OK) {
                 accepted++;
                 if (ggml_expert_store_v2_enabled()) {
-                    ggml_expert_store_registration_note(3);
+                    const int roles[3] = {1, 2, 3};
+                    const void * tensors[3] = {layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps};
+                    size_t part_bytes[3] = {layer.ffn_gate_exps->nb[2], layer.ffn_up_exps->nb[2], layer.ffn_down_exps->nb[2]};
+                    for (int64_t expert = 0; expert < layer.ffn_gate_exps->ne[2]; ++expert) {
+                        void * canonical[3] = {(char *)layer.ffn_gate_exps->data + expert*part_bytes[0], (char *)layer.ffn_up_exps->data + expert*part_bytes[1], (char *)layer.ffn_down_exps->data + expert*part_bytes[2]};
+                        if (!ggml_expert_store_register_bundle(this, layer_index, expert, roles, tensors, canonical, part_bytes)) throw std::runtime_error("failed atomic expert bundle registration");
+                    }
                 }
                 for (ggml_tensor * tensor : {
                         layer.ffn_gate_exps,
@@ -1806,7 +1813,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    if (ggml_expert_store_v2_enabled() && !ggml_expert_store_registration_validate()) {
+    if (ggml_expert_store_v2_enabled() && !ggml_expert_store_registration_validate_model(this)) {
         throw std::runtime_error("expert-store tensors were not registered before graph creation");
     }
 
@@ -1843,9 +1850,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     const buft_list_t * buft_list_layer = tn.bid == -1 ? nullptr : pimpl->dev_layer.at(tn.bid).buft_list;
-    return ml.create_tensor(
+    ggml_tensor * tensor = ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
         tn, ne, flags);
+    if (tensor && ggml_expert_store_v2_enabled() && arch == LLM_ARCH_OLMOE &&
+            (tn.tensor == LLM_TENSOR_FFN_GATE_EXPS || tn.tensor == LLM_TENSOR_FFN_UP_EXPS || tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS) &&
+            !ggml_expert_store_expect_tensor(this, tensor)) throw std::runtime_error("duplicate or late store tensor identity");
+    return tensor;
 }
 
 std::string llama_model::arch_name() const {

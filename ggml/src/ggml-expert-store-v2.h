@@ -14,6 +14,8 @@ GGML_API ggml_backend_buffer_type_t ggml_backend_expert_store_buffer_type(void);
 GGML_API int ggml_expert_store_v2_enabled(void);
 GGML_API int ggml_expert_store_is_buffer(const ggml_backend_buffer_t buffer);
 GGML_API int ggml_expert_store_set_resident(ggml_backend_buffer_t buffer, size_t offset, size_t size, int resident);
+GGML_API int ggml_expert_store_prepare_host_write(ggml_backend_buffer_t buffer, size_t offset, size_t size);
+GGML_API int ggml_expert_store_publish_host_write(ggml_backend_buffer_t buffer, size_t offset, size_t size);
 GGML_API int ggml_expert_store_range_resident(const ggml_backend_buffer_t buffer, size_t offset, size_t size);
 GGML_API size_t ggml_expert_store_page_size(void);
 struct ggml_expert_store_memory_report {
@@ -29,12 +31,14 @@ struct ggml_expert_store_memory_report {
 };
 GGML_API void ggml_expert_store_memory_report_get(struct ggml_expert_store_memory_report * report);
 
-// Registration fence used by session creation. Store tensors are counted at
-// init_tensor and must be registered before a graph/session can be created.
-GGML_API void ggml_expert_store_registration_reset(void);
-GGML_API void ggml_expert_store_registration_note(size_t tensors);
-GGML_API int  ggml_expert_store_registration_complete(void);
-GGML_API int  ggml_expert_store_registration_validate(void);
+// Model-scoped identity fence and real bundle placement table.
+GGML_API int  ggml_expert_store_model_begin(const void * model);
+GGML_API void ggml_expert_store_model_end(const void * model);
+GGML_API int  ggml_expert_store_expect_tensor(const void * model, const void * tensor);
+GGML_API int  ggml_expert_store_register_bundle(const void * model, int32_t layer, int64_t expert,
+        const int roles[3], const void * const tensors[3], void * const canonical_parts[3], const size_t part_bytes[3]);
+GGML_API int  ggml_expert_store_registration_validate_model(const void * model);
+GGML_API int  ggml_expert_store_registration_is_complete(const void * model);
 
 struct ggml_expert_source;
 struct ggml_expert_source_identity {
@@ -54,25 +58,26 @@ struct ggml_expert_model_source;
 GGML_API struct ggml_expert_model_source * ggml_expert_model_source_create(const int * fds, size_t n_files);
 GGML_API void ggml_expert_model_source_destroy(struct ggml_expert_model_source * source);
 GGML_API int ggml_expert_model_source_add_part(struct ggml_expert_model_source * source, uint64_t owner, int64_t expert,
-        size_t file_idx, uint64_t offset, size_t size, const void * first_read_data);
-GGML_API int ggml_expert_model_source_add_bundle(struct ggml_expert_model_source * source, uint64_t owner, int64_t expert, const size_t file_idx[3], const uint64_t offset[3], const size_t size[3], const void * const first_read_data[3]);
+        int role, size_t file_idx, uint64_t offset, size_t size, const void * first_read_data);
 GGML_API int ggml_expert_model_source_recovery_read(struct ggml_expert_model_source * source, uint64_t owner, int64_t expert,
         void * dst, size_t capacity, size_t * bytes_read);
 GGML_API size_t ggml_expert_model_source_bundle_count(const struct ggml_expert_model_source * source);
 
-// Per-copy pin mechanism used by M1 tests and by later migration milestones.
-struct ggml_expert_copy_store;
-struct ggml_expert_copy_pin { uint64_t copy_id; uint64_t generation; int tier; };
-GGML_API struct ggml_expert_copy_store * ggml_expert_copy_store_create(void);
-GGML_API void ggml_expert_copy_store_destroy(struct ggml_expert_copy_store * store);
-GGML_API int ggml_expert_copy_store_register_host(struct ggml_expert_copy_store * store, uint64_t key, void * canonical);
-GGML_API int ggml_expert_copy_store_pin(struct ggml_expert_copy_store * store, uint64_t key, struct ggml_expert_copy_pin * pin);
-GGML_API int ggml_expert_copy_store_unpin(struct ggml_expert_copy_store * store, uint64_t key, const struct ggml_expert_copy_pin * pin);
-GGML_API int ggml_expert_copy_store_publish_device(struct ggml_expert_copy_store * store, uint64_t key);
-// Returns 0 while a retired canonical HOST copy is pinned, 1 after a new HOST
-// copy may safely occupy that address. This operation never waits.
-GGML_API int ggml_expert_copy_store_try_demote_host(struct ggml_expert_copy_store * store, uint64_t key);
-GGML_API uint64_t ggml_expert_copy_store_generation(struct ggml_expert_copy_store * store, uint64_t key);
+enum ggml_expert_store_tier { GGML_EXPERT_STORE_HOST = 0, GGML_EXPERT_STORE_DEVICE = 1 };
+struct ggml_expert_store_pin {
+    int32_t layer; int64_t expert; uint64_t copy_id; uint64_t generation;
+    enum ggml_expert_store_tier tier; void * parts[3]; size_t part_bytes[3];
+};
+struct ggml_expert_store_ticket { int32_t layer; int64_t expert; uint64_t generation; uint64_t serial; enum ggml_expert_store_tier tier; void * parts[3]; };
+GGML_API int ggml_expert_store_pin_read(const void * model, int32_t layer, int64_t expert, struct ggml_expert_store_pin * pin);
+GGML_API int ggml_expert_store_unpin_read(const void * model, const struct ggml_expert_store_pin * pin);
+GGML_API int ggml_expert_store_prepare_copy(const void * model, int32_t layer, int64_t expert,
+        enum ggml_expert_store_tier tier, void * const parts[3], struct ggml_expert_store_ticket * ticket);
+GGML_API int ggml_expert_store_publish_copy(const void * model, const struct ggml_expert_store_ticket * ticket);
+GGML_API int ggml_expert_store_cancel_copy(const void * model, const struct ggml_expert_store_ticket * ticket);
+GGML_API int ggml_expert_store_try_reclaim(const void * model, int32_t layer, int64_t expert);
+GGML_API int ggml_expert_store_try_prepare_canonical_host(const void * model, int32_t layer, int64_t expert,
+        struct ggml_expert_store_ticket * ticket);
 
 #ifdef __cplusplus
 }

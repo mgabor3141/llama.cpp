@@ -12,6 +12,9 @@
 #include <fcntl.h>
 #include <mutex>
 #include <map>
+#include <memory>
+#include <set>
+#include <array>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -29,9 +32,7 @@ struct expert_arena {
 
 static std::atomic<size_t> g_arena_virtual{0}, g_arena_logical{0}, g_arena_populated{0}, g_arena_metadata{0}, g_arena_descriptors{0}, g_audit_protected{0};
 static std::atomic<size_t> g_source_fds{0}, g_source_index{0}, g_source_hash_states{0};
-static std::atomic<size_t> g_store_tensors{0};
-static std::atomic<size_t> g_registered_tensors{0};
-static std::atomic<bool> g_registration_closed{false};
+
 
 static expert_arena * arena_of(ggml_backend_buffer_t b) { return (expert_arena *) b->context; }
 static void range_pages(expert_arena * a, size_t off, size_t len, size_t & first, size_t & last) {
@@ -58,16 +59,14 @@ static void require_tensor_range(ggml_backend_buffer_t b, const ggml_tensor * t,
 }
 static void arena_free(ggml_backend_buffer_t b) {
     auto * a = arena_of(b);
+    size_t populated=0;for(size_t i=0;i<a->resident.size();++i)if(a->resident[i]){size_t begin=i*a->page;if(begin<a->logical_size)populated+=std::min(a->page,a->logical_size-begin);}
     g_arena_virtual-=a->size; g_arena_logical-=a->logical_size;
-    g_arena_populated-=a->logical_size; g_arena_metadata-=a->resident.capacity(); g_arena_descriptors-=sizeof(expert_arena); g_audit_protected-=a->protected_bytes;
+    g_arena_populated-=populated; g_arena_metadata-=a->resident.capacity(); g_arena_descriptors-=sizeof(expert_arena); g_audit_protected-=a->protected_bytes;
     munmap(a->base, a->size);
     delete a;
 }
 static void * arena_base(ggml_backend_buffer_t b) { return arena_of(b)->base; }
-static enum ggml_status arena_init_tensor(ggml_backend_buffer_t, ggml_tensor *) {
-    g_store_tensors.fetch_add(1, std::memory_order_relaxed);
-    return GGML_STATUS_SUCCESS;
-}
+static enum ggml_status arena_init_tensor(ggml_backend_buffer_t, ggml_tensor *) { return GGML_STATUS_SUCCESS; }
 static void arena_memset(ggml_backend_buffer_t b, ggml_tensor * t, uint8_t v, size_t o, size_t n) { require_tensor_range(b,t,o,n,"memset"); memset((char*)t->data+o,v,n); }
 static void arena_set(ggml_backend_buffer_t b, ggml_tensor * t, const void * p, size_t o, size_t n) { require_tensor_range(b,t,o,n,"set"); memcpy((char*)t->data+o,p,n); }
 static void arena_get(ggml_backend_buffer_t b, const ggml_tensor * t, void * p, size_t o, size_t n) { require_tensor_range(b,t,o,n,"get"); memcpy(p,(char*)t->data+o,n); }
@@ -84,19 +83,23 @@ static void arena_clear(ggml_backend_buffer_t b, uint8_t v) {
 }
 static const ggml_backend_buffer_i arena_i = { arena_free, arena_base, arena_init_tensor, arena_memset, arena_set, arena_get, nullptr, nullptr, arena_cpy, arena_clear, nullptr };
 static ggml_backend_buffer_t arena_alloc(ggml_backend_buffer_type_t buft, size_t size) {
-    const size_t page=(size_t)sysconf(_SC_PAGESIZE); const size_t logical=(size+page-1)&~(page-1);
+    const size_t page=(size_t)sysconf(_SC_PAGESIZE);
+    if (!size || size > SIZE_MAX-(page-1)) return nullptr;
+    const size_t logical=(size+page-1)&~(page-1);
     size_t audit_pages=0; if(const char*e=getenv("LLAMA_EXPERT_STORE_PROTECT_PADDING_PAGES")) audit_pages=strtoull(e,nullptr,10);
-    if(audit_pages>1024 || audit_pages>(SIZE_MAX-logical)/page) GGML_ABORT("expert-store: invalid padding audit page count");
+    if(audit_pages>1024 || audit_pages>(SIZE_MAX-logical)/page) return nullptr;
     const size_t rounded=logical+audit_pages*page;
     void * p=mmap(nullptr,rounded,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     if (p==MAP_FAILED) return nullptr;
+    try {
 #ifdef MADV_NOHUGEPAGE
-    (void)madvise(p,rounded,MADV_NOHUGEPAGE);
+        (void)madvise(p,rounded,MADV_NOHUGEPAGE);
 #endif
-    auto * a=new expert_arena{p,rounded,size,audit_pages*page,page,std::vector<uint8_t>(rounded/page,1),{}};
-    if(audit_pages){mprotect((char*)p+logical,audit_pages*page,PROT_NONE);for(size_t i=logical/page;i<rounded/page;++i)a->resident[i]=0;}
-    g_arena_virtual+=rounded;g_arena_logical+=size;g_arena_populated+=size;g_arena_metadata+=a->resident.capacity();g_arena_descriptors+=sizeof(expert_arena);g_audit_protected+=a->protected_bytes;
-    return ggml_backend_buffer_init(buft,arena_i,a,rounded);
+        std::unique_ptr<expert_arena> a(new expert_arena{p,rounded,size,audit_pages*page,page,std::vector<uint8_t>(rounded/page,1),{}});
+        if(audit_pages){if(mprotect((char*)p+logical,audit_pages*page,PROT_NONE)){munmap(p,rounded);return nullptr;}for(size_t i=logical/page;i<rounded/page;++i)a->resident[i]=0;}
+        g_arena_virtual+=rounded;g_arena_logical+=size;g_arena_populated+=size;g_arena_metadata+=a->resident.capacity();g_arena_descriptors+=sizeof(expert_arena);g_audit_protected+=a->protected_bytes;
+        return ggml_backend_buffer_init(buft,arena_i,a.release(),rounded);
+    } catch (...) { munmap(p,rounded); return nullptr; }
 }
 static size_t arena_alignment(ggml_backend_buffer_type_t) { return (size_t)sysconf(_SC_PAGESIZE); }
 static size_t arena_max_size(ggml_backend_buffer_type_t) { return SIZE_MAX; }
@@ -112,19 +115,20 @@ int ggml_expert_store_is_buffer(const ggml_backend_buffer_t b) { return b && b->
 size_t ggml_expert_store_page_size(void) { return (size_t)sysconf(_SC_PAGESIZE); }
 void ggml_expert_store_memory_report_get(ggml_expert_store_memory_report*r){if(!r)return;*r={g_arena_virtual.load(),g_arena_logical.load(),g_arena_populated.load(),g_arena_metadata.load(),g_arena_descriptors.load(),g_audit_protected.load(),g_source_fds.load(),g_source_index.load(),g_source_hash_states.load()};}
 int ggml_expert_store_range_resident(const ggml_backend_buffer_t b,size_t o,size_t n) { if(!ggml_expert_store_is_buffer(b)) return 0; auto*a=arena_of(b); std::lock_guard<std::mutex> l(a->mu); return resident_locked(a,o,n); }
+static size_t logical_page_bytes(const expert_arena * a,size_t page_index){size_t begin=page_index*a->page;if(begin>=a->logical_size)return 0;return std::min(a->page,a->logical_size-begin);}
+int ggml_expert_store_prepare_host_write(ggml_backend_buffer_t b,size_t o,size_t n){if(!ggml_expert_store_is_buffer(b))return 0;auto*a=arena_of(b);size_t f,l;range_pages(a,o,n,f,l);std::lock_guard<std::mutex>lock(a->mu);return mprotect((char*)a->base+f*a->page,(l-f)*a->page,PROT_READ|PROT_WRITE)==0;}
+int ggml_expert_store_publish_host_write(ggml_backend_buffer_t b,size_t o,size_t n){if(!ggml_expert_store_is_buffer(b))return 0;auto*a=arena_of(b);size_t f,l;range_pages(a,o,n,f,l);std::lock_guard<std::mutex>lock(a->mu);size_t added=0;for(size_t i=f;i<l;++i)if(!a->resident[i]){a->resident[i]=1;added+=logical_page_bytes(a,i);}g_arena_populated+=added;return 1;}
 int ggml_expert_store_set_resident(ggml_backend_buffer_t b,size_t o,size_t n,int resident) {
     if (!ggml_expert_store_is_buffer(b)) return 0;
     auto * a=arena_of(b); size_t f,l; range_pages(a,o,n,f,l); if(f==l)return 1;
-    const size_t po=f*a->page, pn=(l-f)*a->page; std::lock_guard<std::mutex> lock(a->mu);
-    if(resident) { if(mprotect((char*)a->base+po,pn,PROT_READ|PROT_WRITE)) return 0; }
-    else { if(madvise((char*)a->base+po,pn,MADV_DONTNEED)||mprotect((char*)a->base+po,pn,PROT_NONE)) return 0; }
-    for(size_t i=f;i<l;++i) a->resident[i]=resident?1:0;
+    const size_t po=f*a->page, pn=(l-f)*a->page;
+    if(resident){if(!ggml_expert_store_prepare_host_write(b,o,n))return 0;return ggml_expert_store_publish_host_write(b,o,n);}
+    std::lock_guard<std::mutex> lock(a->mu);
+    if(mprotect((char*)a->base+po,pn,PROT_NONE))return 0;
+    size_t removed=0;for(size_t i=f;i<l;++i)if(a->resident[i]){a->resident[i]=0;removed+=logical_page_bytes(a,i);}g_arena_populated-=removed;
+    if(madvise((char*)a->base+po,pn,MADV_DONTNEED))return 0;
     return 1;
 }
-void ggml_expert_store_registration_reset(void){g_store_tensors=0;g_registered_tensors=0;g_registration_closed=false;}
-void ggml_expert_store_registration_note(size_t n){ if(g_registration_closed.load()) GGML_ABORT("expert-store: registration after graph fence"); g_registered_tensors.fetch_add(n); }
-int ggml_expert_store_registration_complete(void){return g_store_tensors.load()>0&&g_store_tensors.load()==g_registered_tensors.load();}
-int ggml_expert_store_registration_validate(void){g_registration_closed=true; if(g_store_tensors.load()!=g_registered_tensors.load()){fprintf(stderr,"expert-store: registration fence failed: tensors=%zu registered=%zu\n",g_store_tensors.load(),g_registered_tensors.load());return 0;} return 1;}
 
 struct ggml_expert_source { int fd; ggml_expert_source_identity id; };
 ggml_expert_source * ggml_expert_source_open(const char * path){
@@ -137,7 +141,7 @@ int ggml_expert_source_identity_get(const ggml_expert_source*s,ggml_expert_sourc
 int ggml_expert_source_read(ggml_expert_source*s,uint64_t off,void*dst,size_t n,uint64_t*h){if(!s||!dst||off>s->id.size||n>s->id.size-off)return 0;size_t done=0;while(done<n){ssize_t r=pread(s->fd,(char*)dst+done,n-done,(off_t)(off+done));if(r<=0)return 0;done+=(size_t)r;}if(h)*h=XXH3_64bits(dst,n);return 1;}
 
 struct model_part { size_t file_idx; uint64_t offset; size_t size; };
-struct model_bundle { std::vector<model_part> parts; XXH3_state_t * hash_state = nullptr; uint64_t xxh3 = 0; size_t bytes = 0; };
+struct model_bundle { std::vector<model_part> parts; XXH3_state_t * hash_state = nullptr; uint64_t xxh3 = 0; size_t bytes = 0; int next_role = 1; };
 struct ggml_expert_model_source { std::vector<int> fds; std::map<std::pair<uint64_t,int64_t>,model_bundle> bundles; std::mutex mu; };
 static bool pread_full(int fd, uint64_t off, void * dst, size_t n) {
     size_t done=0; while(done<n) { ssize_t r=pread(fd,(char*)dst+done,n-done,(off_t)(off+done)); if(r<=0)return false; done+=(size_t)r; } return true;
@@ -148,20 +152,14 @@ ggml_expert_model_source * ggml_expert_model_source_create(const int * fds,size_
     for(size_t i=0;i<n;++i){int d=fcntl(fds[i],F_DUPFD_CLOEXEC,3);if(d<0){ggml_expert_model_source_destroy(s);return nullptr;}s->fds.push_back(d);++g_source_fds;}return s;
 }
 void ggml_expert_model_source_destroy(ggml_expert_model_source*s){if(s){for(int fd:s->fds){close(fd);--g_source_fds;}for(const auto&kv:s->bundles){g_source_index-=sizeof(kv.first)+sizeof(model_bundle)+kv.second.parts.capacity()*sizeof(model_part);XXH3_freeState(kv.second.hash_state);if(kv.second.hash_state)g_source_hash_states-=sizeof(XXH3_state_t);}delete s;}}
-int ggml_expert_model_source_add_part(ggml_expert_model_source*s,uint64_t owner,int64_t expert,size_t fi,uint64_t off,size_t n,const void*data){
-    if(!s||fi>=s->fds.size()||!data||!n)return 0;
+int ggml_expert_model_source_add_part(ggml_expert_model_source*s,uint64_t owner,int64_t expert,int role,size_t fi,uint64_t off,size_t n,const void*data){
+    if(!s||role<1||role>3||fi>=s->fds.size()||!data||!n)return 0;
     struct stat st{};if(fstat(s->fds[fi],&st)||off>(uint64_t)st.st_size||n>(uint64_t)st.st_size-off)return 0;
     auto key=std::make_pair(owner,expert);model_bundle * bp=nullptr;{
-        std::lock_guard<std::mutex> l(s->mu);bool fresh=!s->bundles.count(key);auto &b=s->bundles[key];size_t old_cap=b.parts.capacity();b.parts.push_back({fi,off,n});b.bytes+=n;if(fresh){g_source_index+=sizeof(key)+sizeof(model_bundle);b.hash_state=XXH3_createState();if(b.hash_state)g_source_hash_states+=sizeof(XXH3_state_t);if(!b.hash_state||XXH3_64bits_reset(b.hash_state)!=XXH_OK)return 0;}g_source_index+=(b.parts.capacity()-old_cap)*sizeof(model_part);bp=&b;
+        std::lock_guard<std::mutex> l(s->mu);auto it=s->bundles.find(key);bool fresh=it==s->bundles.end();if(fresh&&role!=1)return 0;if(fresh)it=s->bundles.emplace(key,model_bundle{}).first;auto &b=it->second;if(role!=b.next_role)return 0;size_t old_cap=b.parts.capacity();b.parts.push_back({fi,off,n});b.bytes+=n;if(fresh){g_source_index+=sizeof(key)+sizeof(model_bundle);b.hash_state=XXH3_createState();if(b.hash_state)g_source_hash_states+=sizeof(XXH3_state_t);if(!b.hash_state||XXH3_64bits_reset(b.hash_state)!=XXH_OK){s->bundles.erase(it);return 0;}}g_source_index+=(b.parts.capacity()-old_cap)*sizeof(model_part);++b.next_role;bp=&b;
     }
     if(XXH3_64bits_update(bp->hash_state,data,n)!=XXH_OK)return 0;
-    bp->xxh3=XXH3_64bits_digest(bp->hash_state);return 1;
-}
-int ggml_expert_model_source_add_bundle(ggml_expert_model_source*s,uint64_t owner,int64_t expert,const size_t fi[3],const uint64_t off[3],const size_t sz[3],const void*const data[3]){
-    if(!s||!fi||!off||!sz||!data)return 0;
-    model_bundle b;XXH3_state_t*h=XXH3_createState();if(!h||XXH3_64bits_reset(h)!=XXH_OK)return 0;
-    for(size_t i=0;i<3;++i){if(fi[i]>=s->fds.size()||!data[i]||!sz[i]){XXH3_freeState(h);return 0;}struct stat st{};if(fstat(s->fds[fi[i]],&st)||off[i]>(uint64_t)st.st_size||sz[i]>(uint64_t)st.st_size-off[i]){XXH3_freeState(h);return 0;}b.parts.push_back({fi[i],off[i],sz[i]});b.bytes+=sz[i];XXH3_64bits_update(h,data[i],sz[i]);}
-    b.xxh3=XXH3_64bits_digest(h);XXH3_freeState(h);std::lock_guard<std::mutex>l(s->mu);auto key=std::make_pair(owner,expert);if(s->bundles.count(key))return 0;g_source_index+=sizeof(key)+sizeof(model_bundle)+b.parts.capacity()*sizeof(model_part);s->bundles.emplace(key,std::move(b));return 1;
+    bp->xxh3=XXH3_64bits_digest(bp->hash_state);if(role==3){XXH3_freeState(bp->hash_state);bp->hash_state=nullptr;g_source_hash_states-=sizeof(XXH3_state_t);}return 1;
 }
 int ggml_expert_model_source_recovery_read(ggml_expert_model_source*s,uint64_t owner,int64_t expert,void*dst,size_t cap,size_t*out){
     if(!s||!dst)return 0;
@@ -170,14 +168,23 @@ int ggml_expert_model_source_recovery_read(ggml_expert_model_source*s,uint64_t o
 }
 size_t ggml_expert_model_source_bundle_count(const ggml_expert_model_source*s){return s?s->bundles.size():0;}
 
-struct copy_obj { uint64_t id,generation; int tier; uint32_t pins; bool retired; void*loc; };
-struct copy_entry { uint64_t generation=1; uint64_t authority=0; void*canonical=nullptr; std::vector<copy_obj> copies; };
-struct ggml_expert_copy_store { std::mutex mu; std::map<uint64_t,copy_entry> entries; uint64_t next_id=1; };
-ggml_expert_copy_store*ggml_expert_copy_store_create(){return new ggml_expert_copy_store;}
-void ggml_expert_copy_store_destroy(ggml_expert_copy_store*s){delete s;}
-int ggml_expert_copy_store_register_host(ggml_expert_copy_store*s,uint64_t k,void*c){if(!s||!c)return 0;std::lock_guard<std::mutex>l(s->mu);if(s->entries.count(k))return 0;copy_entry e;e.canonical=c;e.authority=s->next_id;e.copies.push_back({s->next_id++,1,0,0,false,c});s->entries.emplace(k,std::move(e));return 1;}
-int ggml_expert_copy_store_pin(ggml_expert_copy_store*s,uint64_t k,ggml_expert_copy_pin*p){if(!s||!p)return 0;std::lock_guard<std::mutex>l(s->mu);auto it=s->entries.find(k);if(it==s->entries.end())return 0;for(auto&c:it->second.copies)if(c.id==it->second.authority&&!c.retired){++c.pins;*p={c.id,c.generation,c.tier};return 1;}return 0;}
-int ggml_expert_copy_store_unpin(ggml_expert_copy_store*s,uint64_t k,const ggml_expert_copy_pin*p){if(!s||!p)return 0;std::lock_guard<std::mutex>l(s->mu);auto it=s->entries.find(k);if(it==s->entries.end())return 0;for(auto&c:it->second.copies)if(c.id==p->copy_id&&c.generation==p->generation&&c.tier==p->tier&&c.pins){--c.pins;return 1;}return 0;}
-int ggml_expert_copy_store_publish_device(ggml_expert_copy_store*s,uint64_t k){if(!s)return 0;std::lock_guard<std::mutex>l(s->mu);auto it=s->entries.find(k);if(it==s->entries.end())return 0;auto&e=it->second;for(auto&c:e.copies)if(c.id==e.authority)c.retired=true;++e.generation;e.authority=s->next_id;e.copies.push_back({s->next_id++,e.generation,1,0,false,nullptr});return 1;}
-int ggml_expert_copy_store_try_demote_host(ggml_expert_copy_store*s,uint64_t k){if(!s)return 0;std::lock_guard<std::mutex>l(s->mu);auto it=s->entries.find(k);if(it==s->entries.end())return 0;auto&e=it->second;for(const auto&c:e.copies)if(c.tier==0&&c.retired&&c.pins)return 0;e.copies.erase(std::remove_if(e.copies.begin(),e.copies.end(),[](const copy_obj&c){return c.retired&&!c.pins;}),e.copies.end());for(auto&c:e.copies)if(c.id==e.authority)c.retired=true;++e.generation;e.authority=s->next_id;e.copies.push_back({s->next_id++,e.generation,0,0,false,e.canonical});return 1;}
-uint64_t ggml_expert_copy_store_generation(ggml_expert_copy_store*s,uint64_t k){if(!s)return 0;std::lock_guard<std::mutex>l(s->mu);auto it=s->entries.find(k);return it==s->entries.end()?0:it->second.generation;}
+struct placement_copy { uint64_t id=0,generation=0; ggml_expert_store_tier tier=GGML_EXPERT_STORE_HOST; std::array<void*,3> parts{}; uint32_t pins=0; bool retired=false,verified=true; };
+struct placement_bundle { std::array<const void*,3> tensors{}; std::array<void*,3> canonical{}; std::array<size_t,3> bytes{}; uint64_t generation=1,authority=0; std::vector<placement_copy> copies; bool preparing=false; ggml_expert_store_ticket prepared{}; };
+struct model_placement { std::mutex mu; bool closed=false; std::set<const void*> expected,registered; std::map<std::pair<int32_t,int64_t>,placement_bundle> bundles; uint64_t next_copy=1,next_ticket=1; };
+static std::mutex g_models_mu;
+static std::map<const void*,std::shared_ptr<model_placement>> g_models;
+static std::shared_ptr<model_placement> get_model(const void*m){std::lock_guard<std::mutex>l(g_models_mu);auto i=g_models.find(m);return i==g_models.end()?nullptr:i->second;}
+int ggml_expert_store_model_begin(const void*m){if(!m)return 0;std::lock_guard<std::mutex>l(g_models_mu);return g_models.emplace(m,std::make_shared<model_placement>()).second;}
+void ggml_expert_store_model_end(const void*m){std::lock_guard<std::mutex>l(g_models_mu);g_models.erase(m);}
+int ggml_expert_store_expect_tensor(const void*m,const void*t){auto s=get_model(m);if(!s||!t)return 0;std::lock_guard<std::mutex>l(s->mu);if(s->closed)return 0;return s->expected.insert(t).second;}
+int ggml_expert_store_register_bundle(const void*m,int32_t layer,int64_t expert,const int roles[3],const void*const tensors[3],void*const canonical[3],const size_t bytes[3]){auto s=get_model(m);if(!s||!roles||!tensors||!canonical||!bytes)return 0;std::lock_guard<std::mutex>l(s->mu);if(s->closed||roles[0]!=1||roles[1]!=2||roles[2]!=3)return 0;for(int i=0;i<3;++i)if(!tensors[i]||!canonical[i]||!bytes[i]||!s->expected.count(tensors[i]))return 0;if(tensors[0]==tensors[1]||tensors[0]==tensors[2]||tensors[1]==tensors[2])return 0;auto key=std::make_pair(layer,expert);if(s->bundles.count(key))return 0;placement_bundle b;b.tensors={tensors[0],tensors[1],tensors[2]};b.canonical={canonical[0],canonical[1],canonical[2]};b.bytes={bytes[0],bytes[1],bytes[2]};b.authority=s->next_copy;b.copies.push_back({s->next_copy++,1,GGML_EXPERT_STORE_HOST,b.canonical,0,false,true});s->bundles.emplace(key,std::move(b));for(int j=0;j<3;++j)s->registered.insert(tensors[j]);return 1;}
+int ggml_expert_store_registration_is_complete(const void*m){auto s=get_model(m);if(!s)return 0;std::lock_guard<std::mutex>l(s->mu);return s->expected==s->registered;}
+int ggml_expert_store_registration_validate_model(const void*m){auto s=get_model(m);if(!s)return 0;std::lock_guard<std::mutex>l(s->mu);s->closed=true;return s->expected==s->registered;}
+int ggml_expert_store_pin_read(const void*m,int32_t layer,int64_t expert,ggml_expert_store_pin*p){auto s=get_model(m);if(!s||!p)return 0;std::lock_guard<std::mutex>l(s->mu);if(!s->closed)return 0;auto i=s->bundles.find({layer,expert});if(i==s->bundles.end())return 0;for(auto&c:i->second.copies)if(c.id==i->second.authority&&!c.retired&&c.verified){++c.pins;p->layer=layer;p->expert=expert;p->copy_id=c.id;p->generation=c.generation;p->tier=c.tier;for(int j=0;j<3;++j){p->parts[j]=c.parts[j];p->part_bytes[j]=i->second.bytes[j];if(!p->parts[j]){--c.pins;return 0;}}return 1;}return 0;}
+int ggml_expert_store_unpin_read(const void*m,const ggml_expert_store_pin*p){auto s=get_model(m);if(!s||!p)return 0;std::lock_guard<std::mutex>l(s->mu);auto i=s->bundles.find({p->layer,p->expert});if(i==s->bundles.end())return 0;for(auto&c:i->second.copies)if(c.id==p->copy_id&&c.generation==p->generation&&c.tier==p->tier&&c.pins){--c.pins;return 1;}return 0;}
+int ggml_expert_store_prepare_copy(const void*m,int32_t layer,int64_t expert,ggml_expert_store_tier tier,void*const parts[3],ggml_expert_store_ticket*t){auto s=get_model(m);if(!s||!parts||!t)return 0;for(int j=0;j<3;++j)if(!parts[j])return 0;std::lock_guard<std::mutex>l(s->mu);auto i=s->bundles.find({layer,expert});if(i==s->bundles.end()||i->second.preparing)return 0;auto&b=i->second;b.preparing=true;b.prepared={layer,expert,b.generation,s->next_ticket++,tier,{parts[0],parts[1],parts[2]}};*t=b.prepared;return 1;}
+static bool ticket_eq(const ggml_expert_store_ticket&a,const ggml_expert_store_ticket&b){return a.layer==b.layer&&a.expert==b.expert&&a.generation==b.generation&&a.serial==b.serial&&a.tier==b.tier;}
+int ggml_expert_store_publish_copy(const void*m,const ggml_expert_store_ticket*t){auto s=get_model(m);if(!s||!t)return 0;std::lock_guard<std::mutex>l(s->mu);auto i=s->bundles.find({t->layer,t->expert});if(i==s->bundles.end())return 0;auto&b=i->second;if(!b.preparing||!ticket_eq(b.prepared,*t)||b.generation!=t->generation)return 0;for(auto&c:b.copies)if(c.id==b.authority)c.retired=true;++b.generation;b.authority=s->next_copy;b.copies.push_back({s->next_copy++,b.generation,t->tier,{t->parts[0],t->parts[1],t->parts[2]},0,false,true});b.preparing=false;return 1;}
+int ggml_expert_store_cancel_copy(const void*m,const ggml_expert_store_ticket*t){auto s=get_model(m);if(!s||!t)return 0;std::lock_guard<std::mutex>l(s->mu);auto i=s->bundles.find({t->layer,t->expert});if(i==s->bundles.end()||!i->second.preparing||!ticket_eq(i->second.prepared,*t))return 0;i->second.preparing=false;return 1;}
+int ggml_expert_store_try_reclaim(const void*m,int32_t layer,int64_t expert){auto s=get_model(m);if(!s)return 0;std::lock_guard<std::mutex>l(s->mu);auto i=s->bundles.find({layer,expert});if(i==s->bundles.end())return 0;auto&v=i->second.copies;v.erase(std::remove_if(v.begin(),v.end(),[](const placement_copy&c){return c.retired&&!c.pins;}),v.end());return 1;}
+int ggml_expert_store_try_prepare_canonical_host(const void*m,int32_t layer,int64_t expert,ggml_expert_store_ticket*t){auto s=get_model(m);if(!s||!t)return 0;std::array<void*,3>parts{};{std::lock_guard<std::mutex>l(s->mu);auto i=s->bundles.find({layer,expert});if(i==s->bundles.end())return 0;for(const auto&c:i->second.copies)if(c.tier==GGML_EXPERT_STORE_HOST&&c.retired&&c.pins)return 0;parts=i->second.canonical;}void*raw[3]={parts[0],parts[1],parts[2]};return ggml_expert_store_prepare_copy(m,layer,expert,GGML_EXPERT_STORE_HOST,raw,t);}

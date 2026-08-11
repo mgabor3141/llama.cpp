@@ -14,6 +14,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-moe-cache.h"
 #include "ggml-moe-expert-store.h"
+#include "ggml-expert-store-v2.h"
 
 // Optional MoE expert cache function table, populated by a supporting backend.
 struct ggml_moe_cache_api ggml_moe_cache = {};
@@ -544,7 +545,7 @@ void ggml_backend_tensor_copy(const struct ggml_tensor * src, struct ggml_tensor
 
     ggml_backend_buffer_t src_buf = src->view_src ? src->view_src->buffer : src->buffer;
     ggml_backend_buffer_t dst_buf = dst->view_src ? dst->view_src->buffer : dst->buffer;
-    if (ggml_backend_buffer_is_host(src_buf)) {
+    if (ggml_backend_buffer_is_host(src_buf) && !ggml_expert_store_is_buffer(src_buf)) {
         ggml_backend_tensor_set(dst, src->data, 0, ggml_nbytes(src));
     } else if (ggml_backend_buffer_is_host(dst_buf)) {
         ggml_backend_moe_cache_invalidate_buffer(
