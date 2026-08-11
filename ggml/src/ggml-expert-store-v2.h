@@ -25,6 +25,7 @@ struct ggml_expert_store_memory_report {
     size_t protected_audit_bytes;
     size_t source_fd_count;
     size_t source_index_bytes;
+    size_t source_hash_state_bytes;
 };
 GGML_API void ggml_expert_store_memory_report_get(struct ggml_expert_store_memory_report * report);
 
