@@ -1,6 +1,11 @@
-# Expert Store V2: Unified RAM/VRAM Routed-Expert Memory (M0 Design)
+# Expert Store V2: Unified RAM/VRAM Routed-Expert Memory (M0 Design, r2)
 
-Status: M0 design, approved-for-review. No implementation in this document.
+Status: M0 design r2 — amended to address adversarial reviews
+`docs/reviews/m0-review-anchor.md` (verdict REJECT) and
+`docs/reviews/m0-review-perf.md` (verdict AMEND). All review findings were
+re-verified against the tree at 972b21e3f before amendment; every HIGH finding
+was confirmed and is resolved below. Appendix B maps findings → resolutions.
+No implementation in this document.
 Scope: Linux, CUDA, `parallel=1`, explicit opt-in (`LLAMA_EXPERT_STORE=1` or
 equivalent CLI flag). Branch baseline: `poc/exclusive-store-v1`.
 
@@ -43,9 +48,10 @@ Measured on the target rig, this architecture hits three walls:
 
 1. **RSS wall.** The loader materializes *all* routed experts in host RAM
    before the cache can claim any (DeepSeek V4 Flash Q8 routed experts total
-   ~100+ GB > 125 GiB RAM; today only survivable because 13 layers are frozen
-   GPU-static, ~44.6 GB, leaving 30 CPU layers and RSS ~105 GB, no headroom,
-   no swap). madvise decommit claws pages back *after* the fact and creates
+   137.06 GiB > 125 GiB RAM; today only survivable because 13 layers are
+   frozen GPU-static (13 × 3.187 GiB = 41.4 GiB), leaving 30 CPU layers
+   (97,920 MiB measured CPU model buffer) and service peak RSS 106.3 GiB
+   measured, no headroom, no swap). madvise decommit claws pages back *after* the fact and creates
    the teardown-restore obligation.
 2. **Synchronous exchange wall.** `moe_cache_dynamic_worker` holds
    `session->mu` around commit and the planner *blocks inference* waiting for
@@ -57,8 +63,11 @@ Measured on the target rig, this architecture hits three walls:
    `ith == 0` serial section of the CPU coordinator; other CPU threads wait at
    the barrier instead of chewing RAM rows concurrently. Decode is therefore
    min(CPU ceiling, GPU path) instead of a true split. CPU decode ceiling is
-   bandwidth-bound at ~15-16 tok/s (top6 × 43 layers × 13.4 MiB ≈ 3.4 GB/token
-   against ~52 GB/s quad-channel).
+   bandwidth-bound at ~15-16 tok/s (top6 × 43 layers × 13,369,344 B =
+   3.449 GB/token against ~52 GB/s quad-channel ⇒ 66.3 ms ⇒ 15.1 tok/s,
+   matching measurement; at NUMA-degraded 35 GB/s it is 98.6 ms ⇒ 10.1 tok/s
+   — the two-die 1950X can and will degrade toward this without explicit
+   binding, §6.4).
 
 ### 0.2 Hardware envelope (design targets)
 
@@ -67,9 +76,10 @@ Measured on the target rig, this architecture hits three walls:
 | GPUs | 4× RTX 3090 24 GB, patched P2P |
 | CPU | Threadripper 1950X (16C/32T, 2 NUMA dies) |
 | RAM | 125 GiB, ~52 GB/s effective, **no swap** |
-| Model | DeepSeek V4 Flash Q8: 43 routed layers × 256 experts, top-6 |
-| Bundle | gate+up+down atomic, ~13.4 MiB (Q8), 4.25 MiB (MXFP4) |
-| Routed total | ~100+ GB — **host cannot hold all experts** |
+| Model | DeepSeek V4 Flash Q8: 43 layers (all routed) × 256 experts, top-6 |
+| Bundle | gate+up+down atomic; Q8 = 3 × 4,456,448 B = 13,369,344 B (12.75 MiB); MXFP4 ≈ 4.25 MiB |
+| Routed total (Q8) | 43 × 256 × 13,369,344 B = **137.06 GiB** — host cannot hold all experts |
+| Measured host peak today | 106.3 GiB (8K qualification, `DEEPSEEK-V4-8K-QUALIFICATION-54e73c6b7.md`) |
 | Known-good | 8 GiB duplicate cache → 80-87 % hit rate |
 | Exchange | 4.25 MiB H2D+D2H ≈ 1.5 ms |
 
@@ -140,17 +150,31 @@ allocation — each expert-slice lives wherever the placement table says.
 descriptor region, but make it semantically a handle, valid only through the
 store API for per-expert access.** Concretely:
 
-- The store allocates, per routed tensor, a **host slab arena** sized to the
-  bundles whose initial placement is HOST, plus a small **descriptor page**.
-  `tensor->data` points at the arena base *as if* the tensor were fully
-  resident; `tensor->buffer` is a new buffer type
-  `ggml_backend_expert_store_buffer_type()` (host-flavored:
-  `ggml_backend_buffer_is_host() == true`,
-  usage `GGML_BACKEND_BUFFER_USAGE_WEIGHTS`).
-- **Expert slices that are host-resident are at their natural offset**
-  (`i * nb02`, exactly what the stock CPU path computes). Slices that are
-  device-resident are *unmapped or poisoned* in the arena — the pages are
-  never populated, so RSS only pays for host-resident bundles.
+- The store reserves, per routed tensor, the **full logical address range**
+  (`ggml_nbytes(tensor)`) as anonymous `PROT_READ|PROT_WRITE` mmap, plus a
+  small **descriptor page**. `tensor->data` points at the range base;
+  `tensor->buffer` is a new buffer type
+  `ggml_backend_expert_store_buffer_type()` (usage
+  `GGML_BACKEND_BUFFER_USAGE_WEIGHTS`).
+- **Honest virtual-memory model (r2).** This is *sparse physical ownership of
+  a fully reserved virtual range*, not a compact "slab sized to host
+  bundles". Invariants:
+  - The virtual reservation is created once at tensor creation and is
+    immutable (address, length) for the model lifetime. Expert `i`'s host
+    address is always `base + i*nb02` — the **canonical address** — because
+    the stock CPU kernel computes exactly that (`ggml-cpu.c:2013-2048`).
+  - Physical pages exist only under host-resident bundles. Device-resident
+    bundles' ranges are released with `MADV_FREE` (contents undefined until
+    rewritten; the store never reads a range it has freed — repopulation is
+    always a full-bundle write from staging before publish).
+  - THP/hugepages: the arena is `MADV_NOHUGEPAGE` in V1. A 12.75 MiB bundle
+    spans 2 MiB THP boundaries unaligned; letting khugepaged collapse pages
+    would make `MADV_FREE` granularity and RSS accounting unpredictable.
+    Bundle ranges are not page-aligned in general; `MADV_FREE` is applied to
+    the interior page-aligned subrange, and the ≤1 boundary page at each end
+    stays resident (≤8 KiB/bundle overhead, accounted in the ledger).
+  - RSS accounting therefore counts *populated bundle bytes + boundary
+    pages*, and gate G-RSS audits it against `/proc/self/smaps` (§7.1).
 - All access to expert `i` goes through
   `expert_store_pin_read(key) → {tier, ptr_or_slot, generation}`. The stock
   offset arithmetic is only legal after a HOST-tier pin.
@@ -195,10 +219,10 @@ normal path). Revisit in a post-V1 "mmap host tier" experiment (§10, Q7).
    scope, must hard-fail); `ggml_backend_tensor_get` from user API.
    Mitigation: the arena's unpopulated pages are `PROT_NONE`-mapped in debug
    builds so any stray dereference faults loudly instead of reading zeros.
-2. **The CPU coordinator remains the single runtime consumer** of routed
-   expert bytes on the host. If a future fused path (`fused_begin`,
-   `moe-cache.cu:5527`) or a repack path reads outside the pin protocol, it
-   reads garbage for device-resident bundles. Mitigation: the provider
+2. **The CPU coordinator (unfused + fused, §2.5) remains the only runtime
+   consumer** of routed expert bytes on the host. If any other path (e.g. a
+   repack path) reads outside the pin protocol, it reads garbage for
+   device-resident bundles. Mitigation: the provider
    `classify` hook (`ggml-backend-moe-cache.h:113`) is kept and becomes
    mandatory — unmanaged fallback to raw pointers is removed for store tensors
    (ERROR is graph-fatal, never fall back; this contract already exists:
@@ -209,6 +233,64 @@ normal path). Revisit in a post-V1 "mmap host tier" experiment (§10, Q7).
 4. **Graph reuse / `view_src`**: routed tensors must never be views
    (`src0->view_src` check already exists in the coordinator, ggml-cpu.c
    ~L1708). Enforced at registration.
+
+### 2.4 Buffer contract and registration ordering (r2, review-mandated)
+
+The anchor review is correct that a "host-flavored buft" alone is a public
+buffer-contract violation: `ggml_backend_tensor_get/set` assert
+`tensor->data` and pass `data + offset` straight to buffer callbacks
+(`ggml-backend.cpp:304-391`), and scheduler protection for managed tensors is
+an **inventory lookup by `tensor->data`** (`ggml-backend.cpp:978-993`,
+1162-1177), not a buft property. Unregistered store tensors would be silently
+copied through the generic path (`ggml-backend.cpp:1509-1527`). V2 therefore
+specifies:
+
+1. **Loud-fail buffer callbacks.** The expert-store buffer implements
+   `get_tensor`/`set_tensor`/`cpy_tensor`/`memset_tensor` callbacks that
+   consult the placement table. Any access overlapping a byte range that is
+   not host-resident-and-verified **aborts with a diagnostic**
+   (`GGML_ABORT`), never reads poison, never silently materializes.
+   `check_tensors` validation runs per-bundle during streaming (before
+   placement commit), so it never hits this path. `llama_model_quantize`,
+   model save, and LoRA on expert tensors hard-fail at entry when store mode
+   is on (documented limitation).
+2. **Registration-before-graph guarantee.** Bundle registration for *every*
+   routed tensor completes inside `load_tensors` (pass 1, §6.1), i.e.
+   strictly before `llama_context` construction and thus before any
+   `ggml_backend_sched` graph build. `session_create` verifies the invariant:
+   if any tensor with the store buft is absent from the inventory, session
+   creation fails hard (no fallback). `PENDING_LOAD` bundles are *registered*
+   (visible to the scheduler's managed-tensor exception) even though their
+   bytes arrive in pass 2; only reads block.
+3. **`ggml_backend_buffer_is_host()` returns true** — required so the
+   scheduler assigns MUL_MAT_ID to the CPU backend — but the callbacks above
+   make every non-coordinator access either correct (fully host-resident
+   range) or fatal. The coordinator itself accesses bytes only through pins.
+
+### 2.5 Fused CPU MoE path (r2, review-mandated)
+
+M0 said `fused_begin` is deleted; the review showed this breaks a live
+consumer: `ggml_moe_cache_can_fuse` (ggml-cpu.c:3468+) fuses eligible
+gate/up MUL_MAT_ID+GLU groups whenever `fused_begin` is set, and
+inventory-managed tensors entering fusion **require** `managed_fused_begin`
+or the node graph-fails (ggml-cpu.c:3698-3720). DeepSeek V4 fusion is default
+on (`llama-context.cpp:255-264`, probed during reserve at L505-577), and it
+is worth a measured 2.18 % (target-only) / 5.37 % (DSpark multi-token)
+isolated gain (`CUDA-MOE-CACHE.md`).
+
+Resolution: **the store keeps supporting fused managed ops.** The provider
+publishes `managed_fused_begin` implemented on the same snapshot/pin plan as
+the unfused path (one plan covering the gate+up pair; both bundles pinned
+together — they are the same bundle by construction, gate/up/down are
+atomic). The overlap structure of §5 applies unchanged: fused waves enqueue
+non-blocking, CPU rows compute the fused gate×up×GLU on host bytes.
+If M2 profiling shows fused-managed overlap is not ready in time, the
+fallback is to **atomically disable CPU MoE fusion for store-managed tensors
+at registration** (clear `fused_begin` eligibility for those tensors before
+any graph build — same ordering guarantee as §2.4(2), so no stale
+callback/eligibility combination can exist), and every M5 throughput
+comparison must then carry the measured fusion penalty (≈2-5 %) explicitly
+in both arms.
 
 ---
 
@@ -222,26 +304,62 @@ prevents partial-authority reads).
 ### 3.1 Per-bundle record (placement table entry)
 
 ```
+bundle_copy {                          // r2: per-copy object, NOT a tier counter
+    copy_id         u64                // unique for the life of the store
+    tier            HOST | DEVICE(device_id)
+    loc             canonical host offset | device slot
+    generation      u64                // generation that published this copy
+    pins            u32                // readers pinned on THIS copy
+    verified        bool
+    retired         bool               // no new pins; awaiting drain + delete
+}
+
 bundle_entry {
     key             {model_serial, layer, expert}
     parts[3]        {role, bytes, type}          // gate/up/down
-    host_loc        {arena_id, offset} | NONE
-    dev_loc         {device, slot}     | NONE
-    authority       HOST | DEVICE                // which copy is truth
+    copies[]        bundle_copy (≤3 live: authoritative + ≤2 retired draining)
+    authority       copy_id                      // exactly one, invariant I1
     state           see §3.2
     generation      u64, bumped on every authority/location change
-    pin_host, pin_dev  u32 reader counts
     xxh3            u64 content hash (whole bundle, computed at load)
-    heat            decayed access counter (policy-owned field)
+    heat            policy-owned signals (§6.5: decode/spec/verify split)
     flags           {verify_pending, recovery_count}
+    file_ref        {file_idx, offs, size}       // durable GGUF index, §3.5
 }
 ```
+
+**r2 pin/ABA redesign (review HIGH).** M0's `pin_host/pin_dev` tier counters
+could not distinguish readers of an old host copy from readers of a new host
+copy after a DEVICE→HOST return, enabling ABA-by-location. Rules now:
+
+- Pins attach to a `bundle_copy` (`copy_id`), never to a tier. Unpin
+  decrements that copy's count; deferred delete requires *that copy's* pins
+  to reach zero. Generation is recorded in the pin token for audit.
+- **A tier location may not be reused while any pins remain on the retired
+  copy that occupied it.** For device slots this is per-slot bookkeeping
+  (slot stays out of the free list until drain).
+- **Canonical-host-address rule.** The CPU kernel reads
+  `base + i*nb02` unconditionally, so a bundle's HOST copy has exactly one
+  possible address. A bundle demoted back to HOST **reoccupies its canonical
+  address**, and that address must be fully drained (old host copy retired,
+  pins == 0, `MADV_FREE`d) before the DOWNLOADING write may begin. A
+  DEVICE→HOST migration that cannot drain yet is **deferred** (requeued by
+  the engine on its next cycle), never blocked-on — preserving I5.
+- **Policy stall case (acknowledged).** Under churn (promote e, then demote e
+  while a long node still pins the old host copy) the demotion is deferred
+  for the duration of that node. Convergence bound: pins are node-scoped
+  (taken at plan, released at end, gate G-PIN asserts zero at node end), so a
+  deferral lasts at most one node execution (~ms) plus one engine cycle;
+  desired-map convergence is delayed, never deadlocked. A `deferred_returns`
+  counter is exported and G-STALL runs include forced promote/demote churn.
+- ≤3 live copies per bundle bounds memory: one authoritative + at most one
+  retired per tier still draining.
 
 This evolves the existing `ggml-moe-expert-store.cpp` records (locations enum,
 tickets, pins). Differences from V1: (1) `authority` is explicit rather than
 implied by location; (2) an unverified-copy state exists; (3) checksums are
 xxh3 (vendored, ~1 file) instead of FNV — FNV at L1351 is fine for tests but
-too collision-weak and too slow per-byte to verify 13.4 MiB bundles on the
+too collision-weak and too slow per-byte to verify 12.75 MiB bundles on the
 background path.
 
 ### 3.2 States and transitions
@@ -283,7 +401,7 @@ Key properties:
   completion (cudaEvent for H2D/D2H, memcpy return for host-host), *before*
   checksum verification. Verification runs on a background verifier thread
   (device-side xxh3 kernel for device copies, CPU xxh3 for host copies) and
-  is throughput-batched. Rationale: verify latency (13.4 MiB hash) must not
+  is throughput-batched. Rationale: verify latency (12.75 MiB hash) must not
   sit on the migration critical path; corruption is expected-zero and handled
   by rollback.
 - **Deferred delete**: the stale source copy is freed only after (1) verify
@@ -292,12 +410,23 @@ Key properties:
   `commit_pending` reader-drain *blocking wait inside the worker holding
   session->mu* (moe-cache.cu L2391-2400) with a non-blocking deferred-free
   list scanned by the migration engine.
-- **Unverified is readable.** An unverified published copy may serve reads.
-  If verify later fails, affected generations are recorded and the qualifier
-  flags the run (§7). We accept the window because the copy engine
-  (cudaMemcpy) failing silently while reporting success is not a failure mode
-  we design the hot path around; verify exists to detect it, count it, and
-  recover, not to prevent the first read.
+- **Unverified is readable — explicit correctness stance (r2).** An
+  unverified published copy may serve reads. The correctness claim for this
+  window is **detection with bounded blast radius, not prevention**: if the
+  copy engine corrupts bytes while reporting success, tokens emitted between
+  publish and verify-fail may have been influenced by corrupt weights and
+  cannot be retracted. On verify-fail the store (1) rolls back authority,
+  (2) records the affected `(key, generation)` and the token-position window
+  during which it was pinned, (3) marks the run tainted — the qualifier and
+  the stats line surface this, and server mode logs it per request. Blast
+  radius is bounded by verify latency (duty-cycled, §4.5; bound enforced by
+  gate G-VERIFY-LAT: p99 publish→verify ≤ a configured token budget).
+  Anyone needing strict pre-read verification can set
+  `--expert-store-verify=strict` (verify before publish; costs migration
+  latency, not decode latency). Parity gates (G-PARITY) are claims about the
+  *absence* of corruption events, not about behavior under corruption; the
+  fault-injection gate (G-FAULT, §7.4) asserts detection-after-use works and
+  is honest about being detection.
 
 ### 3.3 Failure transitions
 
@@ -306,7 +435,7 @@ Key properties:
 | H2D/D2H `cudaMemcpyAsync`/event error | `fail(ticket)` → source-authority state restored, destination slot reset (like `moe_cache_slot_reset`, moe-cache.cu L1835), migration retried later by engine |
 | Verify mismatch on destination | rollback to source authority; if source already deleted (must be impossible by deferred delete — assert), or source verify also fails → `RECOVERING` |
 | Host page corruption detected (verify of host source before delete of dev copy) | authority flips to the surviving good copy; if none → `RECOVERING` |
-| `RECOVERING` | re-open GGUF (loader keeps file handles + per-bundle `{file_idx, offs, size}` from `llama_model_loader::weights_map`), `read_raw` into staging, place per current desired map, verify against load-time xxh3, increment `recovery_count`. **Qualification gate: recovery_count == 0** over the full test matrix; nonzero means a real bug. |
+| `RECOVERING` | read the bundle from the **persistent GGUF source** (§3.5) into staging, place per current desired map, verify against load-time xxh3, increment `recovery_count`. **Qualification gate: recovery_count == 0** over the full test matrix; nonzero means a real bug. |
 | Device lost / CUDA fatal | session fatal (as today: `moe_cache_fail` semantics, ERROR is graph-fatal). No silent degradation in V1. |
 
 ### 3.4 Reader interaction with `RECOVERING`
@@ -314,6 +443,38 @@ Key properties:
 Decode: plan-time `pin_read` on a `RECOVERING` bundle blocks the planner up to
 a bounded wait (default 50 ms) then graph-fatal. Prefill: same. Recovery is a
 never-in-steady-state event; we do not design a fast path for it.
+
+### 3.5 Persistent GGUF source (r2, review HIGH)
+
+M0 claimed pass-2/recovery could use "loader file handles + weights_map".
+Confirmed false: `llama_model_loader ml` is a stack object inside
+`llama_model_load` (`src/llama.cpp:303-352`) destroyed before any context
+exists; `model->ml = &ml` (`src/llama-model.cpp:1270`) dangles after load;
+GGUF files and `weights_map` are loader-owned (`llama-model-loader.h:85-91`).
+There is no resumable-load object. V2 therefore introduces a **model-owned
+persistent source**, `llama_expert_gguf_source`, built during `load_tensors`
+from loader state and owned by `llama_model` (freed in `~impl`):
+
+- **Durable index.** For every registered bundle: `{file_idx, offs, size}`
+  per part, copied out of `weights_map` at load time (offsets are into the
+  *data section* of the split file, stable for the file's lifetime). Plus
+  per-split-file: path, size, mtime, and first-KB hash captured at load.
+- **Reopenable handles.** The source stores paths, not FDs, and opens
+  on-demand (O_RDONLY, optional O_DIRECT), with an LRU cache of ≤4 open FDs.
+  On open it revalidates size+mtime+hash; mismatch (file replaced/truncated)
+  is fatal for the requesting operation — recovery reports
+  `SOURCE_INVALID` and the session goes graph-fatal; pass-2 load aborts model
+  use. No silent re-read of changed bytes.
+- **API**: `read_bundle(key, staging_buf) -> ok | io_error | source_invalid`.
+  Synchronous positional `pread`; callers (pass-2 streamer, recovery) run on
+  background threads. I/O errors follow §3.3 (bounded retry, then fatal).
+- **Lifetime & multi-context semantics.** The source lives exactly as long as
+  the model. It is context-independent: pass-2 streaming (§6.2) is triggered
+  by the *first* context's post-reserve callback but reads only model-owned
+  state; concurrent contexts serialize on the source's mutex; a second
+  `sched_reserve` never re-runs pass 2 (a `pass2_done` latch in the model).
+- The stack `llama_model_loader` is used only within `llama_model_load`, as
+  today. Nothing in V2 references it afterwards.
 
 ---
 
@@ -355,10 +516,13 @@ never-in-steady-state event; we do not design a fast path for it.
              state=*_PUBLISHED_UNVERIFIED, move old copy to
              deferred_delete list with its residual pin count. Release lock.
              ⇒ Linearization point = this table-lock critical section.
-4. VERIFY    background: hash dst, compare to bundle xxh3. Pass → clear
-             verify_pending. Fail → §3.3 rollback (re-acquire lock, swap
-             authority back if source still on deferred list — it always is,
-             delete requires verify-pass).
+4. VERIFY    background, placement per §4.5: H2D copies are hashed on the
+             PINNED SOURCE during staging (CPU, bytes already in cache; no
+             device readback); device-side full-bundle hash is optional/
+             sampled. D2H copies are hashed on the host destination.
+             Pass → clear verify_pending. Fail → §3.3 rollback (re-acquire
+             lock, swap authority back if source still on deferred list — it
+             always is, delete requires verify-pass).
 5. DELETE    when verify passed AND old-copy pins == 0: free slot / arena
              range (host arena: MADV_FREE the range — this is arena-internal
              bookkeeping, NOT the V1 decommit-of-loader-memory pattern; no
@@ -385,24 +549,60 @@ concept (`ggml_moe_cache_test_mixed_route_bundle_pin_guard`) carries over.
 
 ### 4.4 Ordering, bounding, rate limiting
 
-- **Bounded in-flight window:** per device, at most `W` migrations
-  outstanding (default `W=4`) and at most `B` bytes in staging (default
-  64 MiB ring). One prepared-but-uncopied queue of bounded length; policy
-  re-diffs rather than queueing deep.
-- **Rate limit / foreground yield:** engine tracks a token bucket in
-  bytes/sec per PCIe direction per device. During an active MUL_MAT_ID window
-  on that device (signaled by session enter/exit, cf. `session_enter/leave`,
-  ggml-backend-moe-cache.h L164-168), the bucket rate drops to a decode-safe
-  trickle (default: 0 during decode graph execution, refill between tokens;
-  configurable to a small nonzero for long decodes). This replaces V1's
-  `moe_cache_dynamic_yield_to_dispatch_waiter` (L2216) with an explicit
-  budget rather than lock-fairness heuristics.
+- **Global admission (r2, review-mandated).** Per-device token buckets are
+  insufficient on this platform: the four GPUs share CPU root-complex /
+  Infinity-Fabric paths on the 1950X, and four per-device buckets can all
+  refill between tokens and burst simultaneously (4 × 12.75 MiB ≈ 51 MiB of
+  coincident DMA). Admission is therefore a **single global admitter** that
+  models shared paths: per-direction global byte budget, per-NUMA-node
+  budget, and per-device budget must all admit before a copy is issued.
+- **Non-preemptible DMA risk (acknowledged).** Low-priority CUDA streams do
+  not preempt an issued DMA; setting rate to zero after `session_enter`
+  cannot recall a transfer already occupying a link or copy engine. The
+  limiter therefore controls *issue*, and issues are sized so the worst
+  in-flight residue is one bundle per device (≈1.5 ms class). Rules:
+  - **W = 1 in-flight migration per device while a decode session is
+    active**; W may rise (default 4) only when no session is active
+    (idle/between requests) or during explicit bulk phases (pass-2 load,
+    prefill-frozen windows where policy permits).
+  - **Guard interval:** no new copy is issued within `T_guard` (default:
+    EWMA of inter-token gap minus expected copy time, floor 2 ms) before the
+    expected next `session_enter`; the engine predicts token cadence from the
+    session enter/leave stream.
+  - **No new transfer once `session_enter` is observed**, per device and
+    globally, until `session_leave`.
+  - Migration D2H shares direction with foreground result D2H, and migration
+    H2D with activation H2D — the global admitter accounts both against the
+    decode-window prohibition above.
+  - Gate: M3 adds a **synchronized 4-GPU burst p99 test** (§9 M3) that forces
+    all four devices' queues full and asserts decode p99 inter-token time
+    under the G-STALL bound.
+- **Bounded staging:** at most `B` bytes in staging (default 64 MiB ring per
+  device). One prepared-but-uncopied queue of bounded length; policy re-diffs
+  rather than queueing deep.
 - **Victim selection** never blocks: only unpinned `*_ONLY`-state bundles are
   eligible (same as `select_slot` contract in ggml-moe-expert-store.h L169).
   Pinned victims are skipped, not waited for — the desired map will be
   reconverged next cycle.
 
-### 4.5 Why not transactional multi-bundle moves
+### 4.5 Verify placement and duty cycle (r2)
+
+- **H2D (host→device promote):** hash the pinned staging copy on the CPU
+  while the bytes are cache-hot from the staging memcpy — near-free versus a
+  separate pass, no device readback, no SM interference. The device copy is
+  additionally verified by an optional **sampled** device-side xxh3 kernel
+  (default: 1-in-16 promotions, plus always on first promotion of a bundle),
+  bounding silent-PCIe-corruption exposure without hashing every 12.75 MiB on
+  the GPU during decode.
+- **D2H (demote):** hash the host destination on CPU (bytes just landed).
+  Never copy a device bundle back merely to hash it.
+- **Scheduling:** verification work is batched **outside active decode/verify
+  windows** (same session-enter/leave signal as the limiter) and capped by a
+  global verifier duty cycle (default ≤10 % of one core, ≤256 MiB/s of host
+  bandwidth) so CPU hashing never competes with the expert-row bandwidth
+  budget mid-token. G-VERIFY-LAT bounds the resulting publish→verify delay.
+
+### 4.6 Why not transactional multi-bundle moves
 
 Policy may want "swap A out, B in" but the mechanism deliberately supports
 only single-bundle moves; a swap is two moves ordered by the engine (evict
@@ -455,6 +655,107 @@ ggml-cpu.c L1793-1845 executes inside the serial `ith == 0` block, and
    per-wave synchronization). Then output composition (weighted expert sum)
    proceeds as stock ggml ops.
 
+### 5.1a Threadpool/barrier protocol against ggml-cpu.c reality (r2)
+
+The review is right that today's coordinator completes classification, all
+wave calls, `managed_wave_commit`, *and* managed collection inside the
+`ith == 0` serial section before the first worker barrier
+(ggml-cpu.c:1698-1960), then all threads (incl. thread 0) chunk the CPU rows
+(L1997-2070), then a second barrier precedes pin release (L2075-2105).
+"Single sync" in V2 means **one CUDA synchronization per node; the existing
+CPU barriers remain** — they are threadpool structure, not GPU waits. The
+restructured sequence, stated against that code:
+
+```
+ith==0 serial section (before barrier 1):
+    managed_begin: snapshot + pin (per-copy pins, §3.1)
+    classify rows; build mmid_row_mapping for CPU set (stock, L1858-1867)
+    write activations for GPU rows into the PINNED activation staging ring
+    enqueue: H2D(act) → quantize → wave kernels → device-side compose
+             → one compact D2H into pinned result bounce; record done_event
+    publish plan flag (futex)              // workers may already be spinning
+barrier 1 (existing threadpool barrier)
+all threads: chunked CPU-row work into dst (stock kernel, natural offsets)
+barrier 2 (existing)
+ith==0: cudaEventSynchronize(done_event)   // the ONE CUDA sync
+        scatter bounce → dst rows for GPU set
+        unpin, end
+barrier 3 (existing, before next node)
+```
+
+Thread 0 both enqueues (it alone touches CUDA — no cross-thread stream use)
+and joins CPU-row work between barriers 1 and 2. The CUDA event wait sits
+after barrier 2, i.e. after all CPU rows are complete, so it overlaps the
+entire CPU-row window.
+
+### 5.1b Post-overlap GPU failure contract (r2, review-mandated)
+
+V1's transactional guarantee (managed collection completes or rolls back
+before any RAM worker mutates `dst`) is **explicitly abandoned**. In V2, CPU
+rows write `dst` concurrently with in-flight GPU work; if the GPU path then
+fails (enqueue error, event error, async CUDA error at sync), `dst` is
+partially mutated and **the node is graph-fatal fail-closed**: thread 0 sets
+`threadpool->ec = GGML_STATUS_FAILED`, the graph aborts, no token is emitted,
+the session is dead (same terminal semantics as today's ERROR contract,
+ggml-backend-moe-cache.h L57-59). Justification: rollback would require
+buffering every CPU row's output (V1's 512 MiB transaction apparatus, whose
+cost is one reason V1 failed), to protect against an event we already treat
+as fatal at session level — a rollback into a dead session buys nothing.
+Partial `dst` is never observable: graph failure prevents any consumer of
+`dst` from running.
+
+### 5.1c Buffer ownership and copy paths (r2, review-mandated)
+
+Exact ownership of every buffer a decode node touches, and the copies:
+
+```
+ src1 activations (graph memory, pageable)
+   │ (a) thread 0 quantizes/copies GPU-set rows
+   ▼
+ pinned ACTIVATION STAGING ring   [store-owned, per device, PCIe-local NUMA]
+   │ (b) async H2D, compute stream
+   ▼
+ device ACTIVATION ring ─► wave kernels ─► device OUTPUT ring
+                                             │ (c) device-side COMPOSE kernel
+                                             ▼  (weighted sum / row pack)
+                                    device compact result block
+   ▲                                         │ (d) one D2H, compute stream
+   └ expert weights: store slot arenas       ▼
+                              pinned RESULT BOUNCE ring [store-owned]
+                                             │ (e) thread-0 scatter memcpy
+                                             ▼
+                                        dst rows (graph memory)
+```
+
+- (a) exists because true async H2D requires pinned memory; the producer
+  (previous graph op) writes pageable graph memory, so one host-side copy is
+  unavoidable unless the quantize step *is* the copy — and it is: activation
+  quantization (f32 → q8_1) writes its output directly into the pinned ring,
+  so (a) is the quantize pass, not an extra memcpy. No double staging.
+- Bytes per decode node (top-6, one token, DeepSeek shapes, h = hit
+  fraction): H2D ≈ 6h rows × 4096 × q8_1 (≈4.25 KiB/row) ≤ 25.5 KiB;
+  D2H = one compact block ≤ 6h × 2048 × 4 B = 48 KiB (gate/up fused output
+  composed on device; down-projection output 2048 f32/row). Per token across
+  43 nodes: ≤ ~1 MiB H2D + ~2 MiB D2H — latency-sensitive, not
+  bandwidth-sensitive, hence (c): **composition happens on device** so
+  exactly one D2H of the final block occurs per node, rather than per-wave
+  transfers. The M2 microbenchmark (§5.4a) measures (a)-(e) individually.
+
+### 5.1d Stream/graph ordering (r2)
+
+The store's private compute stream needs explicit edges, not just ownership:
+the coordinator runs on the CPU backend, so scheduler-level ordering already
+guarantees the activations in `src1` are complete host-side before the node
+executes (backend sync on split boundaries), and `dst` consumers run only
+after the node returns — the CPU op is the synchronization domain; no
+whole-backend `cudaDeviceSynchronize` is introduced. The cost accepted:
+mixed-layer MUL_MAT_ID work is not CUDA-graph-capturable (stock CUDA backend
+already declines capture for these shapes, ggml-cuda.cu:1898-1977), so each
+routed layer pays real launch overhead — this is exactly the fixed per-node
+cost the §5.4a crossover gate measures; a persistent/graph-captured packed
+decode kernel is the designated M3+ mitigation if measurements demand it.
+nsys evidence of no whole-backend sync is part of the M2 gate.
+
 ### 5.2 Thread & stream model
 
 - **Per layer-owning device** (layer→device affinity retained, one GPU per
@@ -490,20 +791,43 @@ Carries over conceptually, reshaped:
 - `MOE_CACHE_MAX_TOPK = 64` wave width retained (validated by
   `test_dynamic_packed_waves` lineage).
 
-### 5.4 Load-balance policy inside a node
+### 5.4 Load-balance policy inside a node: measured-cost admission (r2)
 
-Row partition is placement-driven (GPU-resident → GPU), not
-performance-driven, in M2. M3+ may add *spill*: if the CPU set is small and
-the GPU idle, nothing changes (GPU rows are pure win); if the GPU set is so
-large that the event sync dominates, the planner can demote excess GPU rows
-to CPU (they're readable only on device though — demotion requires host copy,
-so **demotion is not allowed**; instead policy must not over-promote).
-Consequence: the desired-placement policy owns the balance knob:
-`vram_share(layer)` targets `t_gpu ≈ t_cpu` where
-`t_cpu ≈ (rows_cpu × bundle_bytes)/52 GB/s` and
-`t_gpu ≈ kernel + H2D activations`. With 80-87 % hit rates and per-device
-~20 GB of slots, the expected regime is GPU-dominant with CPU absorbing the
-cold tail — precisely the concurrency V1 lacked.
+The perf review's crossover arithmetic is accepted: with one decode token the
+CPU cost of a single cold row is `12.75 MiB / 52 GB/s ≈ 0.257 ms`, so a GPU
+dispatch with fixed cost `C_fix` (plan+enqueue+kernel+D2H+event+scatter) only
+pays off when it avoids ≥ `C_fix / 0.257 ms` CPU rows (≈0.4 rows at 100 µs,
+≈1.2 rows at 300 µs). Byte placement alone must therefore not force
+dispatch. Rules:
+
+- **Dual-readable / host-preferred execution.** A bundle in
+  `UPLOADING`/`DEV_PUBLISHED_UNVERIFIED`-with-live-host-copy, or whose
+  retired host copy has not yet been deleted, is readable on both tiers; the
+  planner may execute it on CPU at its canonical address. Policy can
+  additionally mark hot bundles `KEEP_HOST_COPY` (device copy for large
+  nodes, host copy for small nodes) at the price of double residency — a
+  policy knob, bounded by the host arena ledger.
+- **Admission rule (decode):** per node, dispatch the GPU set only if
+  `n_gpu_rows × 0.257 ms × (52/BW_eff) > C_fix(n_gpu_rows)` where `C_fix` is
+  a **measured** per-device table (§5.4a), not a constant. Otherwise, rows
+  with a readable host copy run on CPU; rows that are DEVICE-only (no host
+  copy) force dispatch regardless — this residual forcing is why policy
+  should keep `KEEP_HOST_COPY` for small-node-frequent experts. Prefill
+  nodes (large n_rows) always dispatch.
+- M2 ships placement-driven partitioning **plus** this admission check; the
+  desired-placement policy owns the longer-term balance knob
+  (`vram_share(layer)` targeting `t_gpu ≈ t_cpu`).
+
+### 5.4a M2 microbenchmark gate (r2, review-mandated; precedes ALL policy work)
+
+Before any M3 policy code, M2 must produce, per device, p50/p99 of: plan
+(snapshot+pin), first enqueue latency, kernel time, D2H, event-wait residue
+after CPU barrier, and host scatter — at **1, 6, 32, 64 rows** — plus
+pageable-vs-pinned activation source comparison. Output: the `C_fix` table
+consumed by §5.4 admission, committed with the milestone report. Gate
+G-XOVER: the admission rule reproduces measured best-of-both within 10 % on a
+synthetic row-count sweep. This gate is a hard prerequisite: no policy
+tuning may cite unmeasured dispatch costs.
 
 ### 5.5 Where synchronization lives (exhaustively)
 
@@ -537,19 +861,48 @@ qualification counter). Parity target: ≥ stock `--n-cpu-moe` prefill
 ```
 1. llama_model_load: create_tensor for ffn_*_exps resolves to expert-store
    buft (src/llama-model.cpp:1150-1215 override block extended).
-2. Store sizing (LATE device slots): model load completes tensor creation and
-   non-expert allocation; llama_context init reserves KV + graph/compute
-   buffers + DSpark drafter VRAM first. Only then does the store claim
-   per-device slot arenas from remaining VRAM minus a configured reserve
-   (default 1 GiB/device). Mechanism: the store defers device arena
-   allocation until first session_create (scheduler exists ⇒ reservations
-   done), mirroring V1's budget claim (moe_cache_budget_claim, L947) but
-   without the growth/trim machinery (ggml_moe_cache_trim deleted; arena is
-   fixed for the run).
-   Host arena: sized to Σ host-placed bundles + slack (default 2 GiB);
-   pageable anonymous mmap (NOT pinned — 100 GB of pinned memory is
-   untenable). Pinned memory: staging rings only (64 MiB/device) +
-   activation/output rings.
+2. Store sizing (r2, two-stage; review HIGH). M0 claimed arenas could be
+   claimed at first `session_create` because "scheduler exists ⇒ reservations
+   done". Confirmed false: in `llama_context::sched_reserve()`
+   (src/llama-context.cpp) the scheduler is created and
+   `ggml_backend_sched_set_moe_cache` — which fires `session_create`
+   immediately (ggml-backend.cpp:1991-2020) — runs **before** KV init
+   (`memory->init_full()`), fused-op resolution, and the worst-case
+   pp/tg/pp `graph_reserve` sequence that allocates the ubatch-4096 compute
+   buffers. Claiming "remaining VRAM" there would starve graph reservation.
+   Design:
+   - **Stage 1 — session created early, arenas NOT claimed.** `session_create`
+     at its current call site creates the session object, validates
+     registration (§2.4), wires provider callbacks, and claims **zero** device
+     memory. Any plan/pin activity before stage 2 sees device quota 0 (all
+     rows HOST) — this covers the reserve-phase probe graphs, which must not
+     depend on placement anyway.
+   - **Stage 2 — deferred post-reserve claim.** `sched_reserve()` invokes a
+     new explicit callback `ggml_backend_sched_moe_cache_post_reserve(sched)`
+     at its end, strictly AFTER: KV allocation succeeded, worst-case pp+tg
+     graph_reserve succeeded (including the re-reserve retry paths), and
+     DSpark drafter reservation (server fit) completed. Only this callback
+     claims per-device slot arenas = `free VRAM − reserve` (default reserve
+     **3 GiB/device**, per the measured recommendation in CUDA-MOE-CACHE.md;
+     M0's 1 GiB default is withdrawn). Arenas are then fixed for the session.
+   - **Repeated `sched_reserve` / session recreate.** `sched_reserve` destroys
+     and recreates the session (ggml-backend.cpp:1998-2003). Semantics:
+     session destroy releases the arenas (device copies are dropped;
+     authority for every bundle must be HOST or re-readable via §3.5 — the
+     store demotes-by-forget: any DEVICE-authority bundle is re-marked
+     `PENDING_LOAD` against the persistent source, so no D2H flush storm);
+     the new session re-claims at its own stage 2. Heat persists (model-owned),
+     so re-promotion converges quickly.
+   - **Multi-context arbitration: V1 scope pins to a single context.** The
+     store admits one session at a time; a second concurrent
+     `llama_context` over the same model **fails closed at session_create**
+     with a clear error (no silent arena splitting). Sequential contexts are
+     supported via the destroy/re-claim path above. Post-V1 may add explicit
+     arena leasing.
+   Host arena: the full-range sparse reservation of §2.1 (populated bytes =
+   Σ host-placed bundles); pageable anonymous mmap (NOT pinned — ~90 GiB of
+   pinned memory is untenable). Pinned memory: staging rings only
+   (64 MiB/device) + activation/result rings (§5.1c).
 3. load_all_data (src/llama-model-loader.cpp:1413): for each expert tensor,
    stream per-bundle-part: read_raw file range → staging → destination:
      - HOST placement: memcpy into arena at natural offset (i*nb02).
@@ -557,7 +910,7 @@ qualification counter). Parity target: ≥ stock `--n-cpu-moe` prefill
        stream (reuse the existing upload_backend pinned double-buffer
        pattern, L1583-1626).
    Compute xxh3 per bundle during the staging pass (bytes are in cache).
-   Record {file_idx, offs, size} per bundle for recovery.
+   Build the persistent GGUF source index (§3.5) in the same pass.
    ORDERING NOTE: device slots aren't claimable until step 2's late sizing;
    loader therefore streams device-placed bundles into a host-side spill
    region ONLY if load order precedes context init. Resolution: bundles
@@ -575,22 +928,28 @@ qualification counter). Parity target: ≥ stock `--n-cpu-moe` prefill
 
 ### 6.2 Host-capacity-constrained loading (the real constraint)
 
-Because host cannot hold all experts (~100+ GB routed vs 125 GiB total with
-~20 GB other residents), the "load all to host then promote" fallback is
+Because host cannot hold all experts (137.06 GiB routed vs 125 GiB total with
+~8-10 GiB other residents), the "load all to host then promote" fallback is
 **not viable for DeepSeek**; it is only the M1/OLMoE simplification. For
 DeepSeek (M5), device-destined bundles MUST stream directly to VRAM.
 Therefore M5 requires the two-phase order: llama.cpp's public flow does allow
 deferred weight loading in principle (`load_all_data` is called from
 `llm.load(...)` inside `llama_model_load`), so the design mandates:
 
-- **Split load**: pass 1 loads all non-expert tensors + host-placed bundles;
-  expert-store marks device-placed bundles `PENDING_LOAD`. Pass 2 runs at
-  first `llama_context` creation (store arena ready): stream `PENDING_LOAD`
-  bundles file→staging→device directly. A `PENDING_LOAD` bundle touched by
-  inference before pass 2 completes blocks like `RECOVERING` (bounded wait) —
-  in practice pass 2 finishes before warmup decode.
+- **Split load**: pass 1 loads all non-expert tensors + host-placed bundles
+  and builds the persistent GGUF source (§3.5); expert-store marks
+  device-placed bundles `PENDING_LOAD` (registered, no bytes). Pass 2 runs
+  from the **stage-2 post-reserve callback** of the first context (§6.1(2)):
+  a background streamer reads `PENDING_LOAD` bundles via
+  `llama_expert_gguf_source::read_bundle` → pinned staging → device slot,
+  hashing in staging (§4.5). No loader object is involved — the M0 reliance
+  on `llama_model_loader` beyond `llama_model_load` is removed. A
+  `PENDING_LOAD` bundle touched by inference before pass 2 completes blocks
+  like `RECOVERING` (bounded wait) — in practice pass 2 (≈50 GiB over 4
+  × PCIe, a few seconds) finishes before warmup decode.
 - Accounting must show host RSS never exceeds
-  `host_arena + staging + non-expert weights` at any instant (gate G-M5-RSS).
+  `host_arena_populated + staging + non-expert weights` at any instant
+  (gate G-M5-RSS, ledger in §7.5).
 
 ### 6.3 Initial placement without heat data
 
@@ -610,6 +969,52 @@ Priority order:
 4. Frozen-layer designation (today's 13 GPU-static layers) becomes a policy
    input: layers whose full expert set fits the device quota are marked
    `frozen` (no migration, no per-token planning cost beyond slot lookup).
+
+### 6.4 NUMA binding policy (r2, review-mandated)
+
+The 52 GB/s model only holds if bindings are explicit; first-touch by a
+single loader thread would land most slab pages on one die and remote access
+drops effective bandwidth toward 35 GB/s (⇒ the §7.5 projection includes
+this sensitivity). Policy:
+
+- **Host arena pages: first-touch by partitioned workers.** The expert index
+  space of each layer is statically partitioned across the two NUMA nodes;
+  pass-1 staging memcpys for a bundle are executed by a worker bound to the
+  bundle's assigned node, so first-touch places pages deliberately.
+  Repopulation (demote-to-host) preserves the assignment.
+- **CPU-row work: local-first stealing.** The coordinator's chunked
+  self-scheduling consumes rows whose bundle pages are node-local first;
+  cross-node stealing is allowed only after the local queue drains.
+- **Per-GPU pinned staging/activation/result rings** are allocated on the
+  NUMA node local to that GPU's PCIe root port (topology from sysfs).
+- **Migration engine + verifier threads** are bound to the node of the
+  memory they touch (staging ring's node for H2D hash, destination node for
+  D2H hash).
+- **Counters:** per-node local/remote byte counters for expert reads,
+  staging traffic, and verify traffic are part of the stats line; the M3
+  NUMA gate (§9) requires remote-byte fraction < 15 % under mixed execution.
+
+### 6.5 Speculative-verify heat and admission (r2, review-mandated)
+
+Phase tagging alone does not decide policy. Signals are split per bundle:
+
+- `heat_decode` — accesses from accepted (committed) decode tokens;
+- `heat_spec_rejected` — accesses attributable to speculative tokens later
+  rejected (DSpark integration reports acceptance outcome per verify batch;
+  attribution is post-hoc: verify-graph accesses start as provisional and
+  are folded into `heat_decode` or `heat_spec_rejected` on acceptance);
+- `verify_freq` — how often the bundle appears in verify graphs at all.
+
+Admission is **acceptance-weighted**: promotion score ∝
+`heat_decode + α · accepted_fraction · heat_spec_rejected` (default α = 0.5)
+so speculative-only traffic cannot flood admission, while experts that are
+genuinely hot but appear mainly in verify batches still accumulate committed
+credit through accepted tokens. **Bounded promotion delay:** any bundle whose
+score crosses the admission threshold must be promoted within `K` committed
+tokens (default K = 256) regardless of decode-window migration freezes — the
+limiter's idle windows must provide at least this much throughput (checked by
+G-STALL's minimum committed-bytes clause, §7.4). M5 qualifies the acceptance
+matrix explicitly (§9 M5).
 
 ---
 
@@ -650,20 +1055,97 @@ hash), not model pointer.
 
 ### 7.4 Qualification gates (run on every milestone)
 
+r2: gates tightened per the anchor review's circularity findings.
+
 | Gate | Requirement |
 |---|---|
-| G-PARITY | Token-identical output vs stock CPU (`--n-cpu-moe` all) for greedy decode, 3 seeds × 512 tokens, per milestone model |
+| G-PARITY | **One definition per milestone, fixed up front.** M1: bitwise-identical logits vs stock CPU. M2+: token-identical greedy decode over 512 tokens × 3 distinct prompts (seeds are irrelevant under greedy; prompts vary routing instead). The milestone table states which definition applies; switching definitions mid-milestone is a gate failure. |
 | G-RECOVERY | `recovery_count == 0` across the whole matrix |
-| G-VERIFY | verify failures == 0; injected-fault test proves rollback works (carry over the fault-injection style of `moe_cache_fail`, L1132) |
-| G-RSS | peak RSS ≤ budget ledger + 2 % at all times incl. load (DeepSeek: never near 125 GiB) |
+| G-VERIFY | verify failures == 0 in normal runs; G-VERIFY-LAT: p99 publish→verify ≤ configured bound (§3.2) |
+| G-FAULT | fault-injection matrix: corrupted copy engine (bit-flip in staging post-hash, bit-flip in dst pre-verify), injected cudaMemcpy error, injected verify mismatch. Asserts: every corruption is *detected*, rollback/RECOVERING works, the tainted-window record names the affected tokens. Honest scope: this is **detection-after-use** (§3.2), except under `--expert-store-verify=strict` where it asserts no corrupted copy is ever readable. |
+| G-RSS | **Enumerated ledger**: every allocation class (host arena populated bytes + boundary pages, pinned rings, staging, descriptor pages, heat file buffers, non-expert weights, KV-host, ggml contexts, CUDA host-side allocs) is itemized; peak RSS ≤ Σ ledger + 2 %, AND absolute ceiling: total process RSS ≤ configured cap (DeepSeek M5: 110 GiB) at all times incl. load. Audited vs `/proc/self/smaps`. An allocation not in the ledger is a gate failure, not slack. |
 | G-LEAK | store teardown returns VRAM/RSS to pre-load ± noise; ASAN/compute-sanitizer clean on OLMoE matrix |
-| G-STALL | p99 decode inter-token time ≤ 1.5× median while migration active (proves I5) |
-| G-PIN | pin high-water bounded (V1 `pin-high-water` counter retained); zero pins at node end |
+| G-STALL | p99 decode inter-token time ≤ 1.5× median **while the run sustains ≥ a configured minimum of committed migration bytes/token** (default ≥ 1 bundle per 8 tokens, i.e. ≥1.6 MiB/token averaged); a run that achieves p99 by migrating nothing fails the gate. Includes the forced promote/demote churn of §3.1. |
+| G-PIN | pin high-water bounded (V1 `pin-high-water` counter retained); zero pins at node end; `deferred_returns` bounded |
+| G-XOVER | §5.4a admission-rule fidelity (M2+) |
+| Throughput gates | every throughput comparison pins: exact prompt set, context occupancy, `--threads`/affinity mask, warm-up protocol, locked GPU clocks (`nvidia-smi -lgc`), governor, and reports mean ± 95 % CI over ≥5 runs; both arms same build flags. "≥ stock" means CI lower bound ≥ stock CI upper bound. |
 
 Unit tests: the model-free invariant-probe pattern
 (`ggml_moe_cache_test_*`, moe-cache.cuh L18-37) is retained; new probes for
-publish-vs-pin linearization, deferred delete, unverified rollback,
-PENDING_LOAD blocking, and phase-tag routing.
+publish-vs-pin linearization, per-copy deferred delete incl. canonical-address
+drain (§3.1), unverified rollback, PENDING_LOAD blocking, buffer-callback
+loud-fail (§2.4), and phase/acceptance attribution (§6.5).
+
+### 7.5 DeepSeek Q8 M5 byte ledger and honest projection (r2, review HIGH)
+
+All numbers below are measured on this branch or derived from measured
+anchors; sources cited. M0's "host < 60 GiB" target and "~20 GB/device
+slots" assumption are **withdrawn as infeasible** — the anchor review's
+arithmetic is confirmed.
+
+Inputs (measured):
+- Bundle = 3 × 4,456,448 B = 13,369,344 B; layer = 3.187 GiB; routed total
+  43×256 bundles = 137.06 GiB (`CUDA-MOE-CACHE.md`).
+- 8K qualification run (Q8, split 26,7,5,5, ubatch 4096, q8_0 KV, no DSpark):
+  GPU model buffers 20,579/12,744/11,203/11,920 MiB (includes 13 static
+  routed layers ≈ 42,435 MiB; dense/attn/shared remainder ≈ 14,011 MiB total
+  ≈ 3,503 MiB/device avg); KV total 240.25 MiB @8K; compute buffers
+  1,580-1,622 MiB/device; CPU model buffer 97,920 MiB; host peak 106.3 GiB.
+- 4-GPU DSpark measured fit: 53,636 MiB projected pool capacity, 57,671 MiB
+  allocated, 3,072 MiB/device reserve recommended (`CUDA-MOE-CACHE.md`).
+
+Per-device VRAM ledger, 262K + ubatch 4096 + DSpark (balanced layer split):
+
+| Item | MiB/device | Basis |
+|---|---:|---|
+| Physical VRAM | 24,576 | 3090 |
+| CUDA context/fragmentation | −600 | observed class |
+| Dense/attn/shared target weights | −3,503 | measured 14,011/4 |
+| KV @262K q8_0 | −1,922 | measured 240.25 MiB @8K × 32 (linear in ctx), /4; skew note below |
+| Compute buffers (ubatch 4096) | −2,048 | measured 1,622 @8K + FA growth headroom |
+| DSpark sidecar (amortized) | −512 | ≈2 GiB concentrated on draft device |
+| Reserve | −3,072 | measured recommendation |
+| Staging + act/result rings + verifier scratch | −160 | §6.1 |
+| **Slot arena (achievable)** | **≈12,750** | |
+
+⇒ ≈ 12.45 GiB/device, ≈ 49.8 GiB total slot bytes (cross-check: measured
+53,636 MiB pool capacity at 8K minus ≈7.3 GiB KV growth to 262K ≈ 46.4 GiB —
+consistent; plan with the conservative **48 GiB total**). KV/dense skew
+across devices (split-dependent) shifts ±1-2 GiB between devices, not the
+total. Per-device slot bytes ~ 12,288 MiB ⇒ 963 bundles/device.
+
+Coverage: 48 GiB / 137.06 GiB = **35 % of routed bytes VRAM-resident**
+(≈3,853 of 11,008 bundles). Host must hold the remainder:
+**≈89.1 GiB of experts; host expert target 89-95 GiB** (the extra is
+`KEEP_HOST_COPY` double residency, §5.4). Total host RSS target ≤ 102 GiB
+(experts + staging + non-expert host residents), ceiling 110 GiB (G-RSS) —
+below today's measured 106.3 GiB peak only at the low end; the win is
+ownership and 262K/DSpark coexistence, not a large RSS cut.
+
+Decode projection (conservative, per token):
+- Routed traffic if all-CPU: 258 bundles × 13,369,344 B = 3.449 GB ⇒ 66.3 ms
+  @52 GB/s (15.1 tok/s — matches the measured ceiling) or 98.6 ms @35 GB/s
+  NUMA-degraded.
+- Hit fraction h is NOT byte coverage: reuse is heavy-tailed (8 GiB/device
+  duplicate cache measured 80-87 %). At 35 % byte coverage with
+  heat-optimal placement, h = 60 % is the conservative planning number,
+  h = 75 % plausible; **must be measured in M3, not assumed**.
+- Fixed costs: 43 nodes × 150 µs dispatch class (upper bound pending §5.4a
+  measurement) = 6.5 ms; dense/attention/routing/sync ≈ 8 ms.
+- Projection = residual CPU + fixed:
+
+| BW | h=0.60 | h=0.75 |
+|---|---|---|
+| 52 GB/s | 26.5+6.5+8 = 41.0 ms → **24.4 tok/s** | 16.6+14.5 = 31.1 ms → 32.2 tok/s |
+| 35 GB/s (NUMA-degraded) | 39.4+14.5 = 53.9 ms → **18.6 tok/s** | 24.6+14.5 = 39.1 ms → 25.6 tok/s |
+
+M5 gate floor is set at the conservative corner: **≥ 18 tok/s** non-spec
+decode (vs 15-16 today), target 24 tok/s at h=0.60/52 GB/s. DSpark
+multiplies on top per acceptance (measured 70 t/s class at high acceptance
+today); the M5 acceptance matrix (§9) qualifies that separately. No number
+above is aspirational: each cell is arithmetic over measured anchors, and
+every unmeasured input (h, C_fix, BW_eff) has a designated milestone that
+measures it before the projection is trusted.
 
 ---
 
@@ -696,7 +1178,10 @@ PENDING_LOAD blocking, and phase-tag routing.
 | Budget grow/trim/reallocation (`moe_cache_grow_device`, `moe_cache_budget_*`, `ggml_moe_cache_trim`) | fixed late-claimed arenas |
 | `n_tokens>1`-style prefill heuristic (`moe_cache_dynamic_prefill` L4647) | explicit phase signal |
 | Duplicate-cache LRU pools as runtime path (`moe_cache_lookup_or_queue_locked` L4358, `moe_cache_select_replacement` L4330) | subsumed by unified store (removed after M2) |
-| Fused begin path (`fused_begin` L5527) | out of V1 scope; re-add post-M5 if profiling justifies |
+
+r2 correction: the fused begin path (`fused_begin` L5527 /
+`managed_fused_begin`) is **no longer deleted** — it has live consumers and
+measured value; see §2.5 for the keep-or-atomically-disable contract.
 
 ---
 
@@ -718,21 +1203,27 @@ PENDING_LOAD blocking, and phase-tag routing.
 - Device slot arenas (late sizing), static initial placement (uniform prior),
   no migration; upload at pass-2 load. Pin/snapshot planning; non-blocking
   waves; single-event sync; bounce-buffer collect.
-- **Gates:** G-PARITY (mixed placement), G-PIN; decode throughput ≥ stock CPU
-  and ≥ V1 duplicate cache at equal VRAM; profiler evidence of CPU rows
-  executing during GPU wave window (nsys trace attached to milestone report);
-  G-STALL trivially (no migration).
+- **Gates (r2):** G-PARITY (token-identical greedy, mixed placement), G-PIN;
+  **§5.4a microbenchmark gate + G-XOVER (hard prerequisite for M3 policy
+  work)**; decode throughput ≥ stock CPU and ≥ V1 duplicate cache at equal
+  VRAM under the pinned-conditions throughput protocol (§7.4); nsys evidence
+  of CPU rows executing during GPU wave window AND of no whole-backend sync
+  (§5.1d); G-STALL trivially (no migration).
 
 ### M3 — Async migration + policy (OLMoE, then 2 GPUs)
 
 - Migration engine (§4), unverified states, deferred delete, verifier,
   rate limiter; heat/LRU policy + delayed admission; heat persistence;
   desired-map convergence loop; phase signaling plumbed (decode only active).
-- **Gates:** G-STALL (p99 ≤ 1.5× median with forced heavy migration),
-  G-VERIFY incl. injected corruption rollback, hit rate ≥ V1's 80-87 % at
-  8 GiB equivalent, cold-start convergence < 500 tokens to within 5 % of
-  steady-state hit rate, warm-start (heat file) ≥ 95 % of steady-state hit
-  rate in first 50 tokens.
+- **Gates (r2):** G-STALL with its minimum committed-bytes/token clause and
+  forced promote/demote churn; **synchronized 4-GPU (2-GPU at this stage,
+  4-GPU repeated in M5) migration-burst p99 test** (§4.4); **NUMA gate:**
+  remote-byte fraction < 15 % under mixed execution, local/remote counters
+  published (§6.4); G-VERIFY + G-FAULT incl. injected corruption rollback;
+  G-VERIFY-LAT; hit rate ≥ V1's 80-87 % at 8 GiB equivalent; **measured h
+  vs slot-bytes curve published (feeds §7.5 projection)**; cold-start
+  convergence < 500 tokens to within 5 % of steady-state hit rate;
+  warm-start (heat file) ≥ 95 % of steady-state hit rate in first 50 tokens.
 
 ### M4 — Prefill participation
 
@@ -748,11 +1239,20 @@ PENDING_LOAD blocking, and phase-tag routing.
   affinity; DSpark drafter static VRAM reserved before store claim;
   spec-verify phase tag; frozen-layer policy replicating today's 13 static
   layers as a starting map.
-- **Gates:** loads within RSS budget (G-M5-RSS: peak host < 60 GiB for expert
-  path); end-to-end decode > best current config (≥ 16 tok/s floor, target
-  set after M3 data); 262K-context KV + store coexist (late sizing proof);
-  DSpark verify parity and no phase misclassification (counter check);
-  24 h soak: G-RECOVERY, G-LEAK, G-STALL.
+- **Gates (r2, per §7.5 ledger):** G-M5-RSS: peak host RSS ≤ 110 GiB total
+  process ceiling with the fully enumerated ledger (host expert bytes
+  89-95 GiB; the M0 "< 60 GiB" target is withdrawn as infeasible);
+  per-device VRAM ledger published and ≥ 11.5 GiB/device slot arena actually
+  claimed after KV(262K) + ubatch-4096 compute + DSpark + 3 GiB reserve
+  (coexistence with a tiny/zero arena is a FAIL, closing the review's
+  gameability hole); end-to-end non-spec decode ≥ 18 tok/s floor (target
+  24, §7.5) under the pinned throughput protocol; synchronized 4-GPU
+  migration-burst p99 test at 262K; **DSpark acceptance-length matrix at
+  0/1/3/6 accepted tokens** reporting committed-token throughput, promotion
+  delay ≤ K committed tokens, and acceptance-weighted admission behavior
+  (§6.5); DSpark verify parity and no phase/acceptance misattribution
+  (counter check); G-FAULT on the real model; 24 h soak: G-RECOVERY, G-LEAK,
+  G-STALL, G-VERIFY-LAT.
 
 Each milestone lands behind the opt-in flag; `main` behavior without the flag
 is byte-identical throughout.
@@ -765,24 +1265,24 @@ is byte-identical throughout.
    §2.3(1) complete? Unknowns: third-party tools in `tools/`, server slot
    save/restore, `llama_model_save`. Mitigation: PROT_NONE debug mapping in
    M1 and a repo-wide audit task; any hit before M2 is cheap to fix.
-2. **Q2 (high) — Split-load ordering vs public API.** Does deferring pass-2
-   to context creation violate any embedder expectation (e.g. model loaded
-   then context on a different thread, or two contexts)? parallel=1 scope
-   helps; needs a decision memo in M1 (design spike, no code dependency until
-   M5, but the placement-table shape depends on `PENDING_LOAD` existing).
+2. **Q2 (high, narrowed in r2) — Split-load ordering vs public API.** The
+   loader-lifetime problem is resolved by the persistent source (§3.5) and
+   the two-stage claim (§6.1(2)); multi-context is fail-closed single-context
+   in V1. Residual question: embedders that create a context on a different
+   thread than the model load (pass-2 streamer must be thread-safe vs that)
+   — decision memo in M1.
 3. **Q3 (high) — Overlap gains on a 1950X.** The design assumes CPU rows
    proceed usefully while thread 0's GPU waves are in flight; NUMA (2 dies)
    and the coordinator's thread-0-does-plan serial section could eat the win.
    M2's nsys gate exists precisely to falsify early. Fallback lever: move
    wave enqueue to a dedicated enqueue thread so thread 0 joins row work
    sooner.
-4. **Q4 (medium) — Device-side xxh3 verify cost/interference.** Hashing
-   13.4 MiB on low-priority streams may still steal SM time during decode.
-   Alternatives: verify-on-D2H-only (hash on CPU when bytes pass through
-   staging; device-resident copies trusted after upload-path hash), sampled
-   verification. Decide in M3 with G-STALL data.
+4. **Q4 (resolved in r2, §4.5)** — verify placement: hash pinned source
+   during staging for H2D, host destination for D2H, sampled device-side
+   hash, batched outside decode windows, duty-cycle capped. M3 compares
+   the sampled-rate settings under G-STALL data.
 5. **Q5 (medium) — Policy oscillation / heat decay constants.** Delayed
-   admission thresholds and decay must not thrash 13.4 MiB bundles at
+   admission thresholds and decay must not thrash 12.75 MiB bundles at
    1.5 ms+verify each. Needs the M3 convergence experiments; mechanism is
    insulated (rate limiter bounds damage).
 6. **Q6 (medium) — P2P device↔device migration.** Patched P2P enables
@@ -819,3 +1319,37 @@ is byte-identical throughout.
 | `load_all_data` streaming | llama-model-loader.cpp:1413-1626 | extended: per-bundle placement |
 | `--cpu-moe`/`--n-cpu-moe` | common/arg.cpp:2668-2690 | reinterpreted as policy hints |
 | `ggml_backend_sched_set_moe_cache` | ggml-backend-moe-cache.h:200 | kept (session wiring) |
+
+---
+
+## Appendix B — r2 review disposition
+
+All findings were re-verified against the tree at 972b21e3f before amendment.
+
+| Review finding | Verified? | Disposition |
+|---|---|---|
+| Anchor HIGH: pass-2 has no live loader/handles (`llama.cpp:303-352`, dangling `model->ml` at `llama-model.cpp:1270`) | Confirmed | §3.5 persistent model-owned GGUF source; §6.2 pass-2 rewritten against it; loader used only inside `llama_model_load` |
+| Anchor HIGH: `session_create` fires in `sched_reserve` before `graph_reserve`/KV | Confirmed in `llama-context.cpp::sched_reserve` (set_moe_cache precedes `memory->init_full()` and all `graph_reserve` calls) | §6.1(2) two-stage design: early session, deferred post-reserve arena claim; session-recreate + single-context fail-closed semantics defined |
+| Anchor HIGH: tier pin counters allow ABA-by-location on DEVICE→HOST return | Confirmed (CPU kernel reads `base + i*nb02` unconditionally) | §3.1 per-copy pin objects, canonical-address drain rule, deferred (not blocked) returns, stall case + convergence bound documented |
+| Anchor HIGH: <60 GiB host / 20 GB-device-slots infeasible for Q8 at 262K | Confirmed by measured anchors (137.06 GiB routed; 53,636 MiB measured pools at 8K; 3 GiB reserve) | §7.5 full per-device ledger; target changed: ~48 GiB VRAM slots (35 % coverage), host experts 89-95 GiB, RSS ceiling 110 GiB; ≥18 tok/s floor |
+| Anchor MED: one-sync overlap contradicts current coordinator transactional contract | Confirmed (ggml-cpu.c:1698-2105) | §5.1a barrier protocol; §5.1b fail-closed partial-dst contract, rollback abandoned with justification |
+| Anchor MED: deleting fused path breaks `managed_fused_begin` consumers | Confirmed (ggml-cpu.c:3468-3720; fusion default-on in llama-context.cpp:255-264) | §2.5: fused managed ops kept; atomic-disable fallback with accounted 2-5 % penalty |
+| Anchor MED: generic tensor get/set unsafe on partially resident tensors | Confirmed (ggml-backend.cpp:304-391) | §2.4(1) loud-fail buffer callbacks |
+| Anchor MED: scheduler protection depends on inventory registration ordering | Confirmed (ggml-backend.cpp:978-993, 1509-1527) | §2.4(2) registration-before-graph hard guarantee; PENDING_LOAD registered |
+| Anchor MED: gates circular/gameable | Confirmed | §7.4 rewritten (enumerated G-RSS + absolute ceiling, G-STALL min committed bytes, one parity definition per milestone, pinned throughput protocol, M5 minimum arena bytes, G-FAULT) |
+| Anchor LOW: unverified-readable vs parity language | Confirmed | §3.2 explicit detection-after-use stance, tainted-window record, strict mode, G-FAULT honest scope |
+| Anchor LOW: sparse VA reservation obscured | Confirmed | §2.1 honest virtual-memory model (full-range reservation, MADV_FREE semantics, THP opt-out, boundary pages) |
+| Perf 1-2: no measured dispatch cost; DEVICE_ONLY forces dispatch below crossover | Confirmed | §5.4 dual-readable/host-preferred + measured-cost admission rule; §5.4a M2 microbenchmark gate before policy work |
+| Perf 3: M5 throughput not projected from achievable coverage | Confirmed | §7.5 conservative projection incl. 35 GB/s NUMA sensitivity, fixed costs subtracted |
+| Perf 4: two-stage result placement / double activation staging | Partially — double activation staging does NOT occur as feared: quantization pass writes directly into the pinned ring (the "copy" is the quantize). Two-stage results confirmed | §5.1c ownership diagram, bytes/node counted, device-side composition → single compact D2H |
+| Perf 5: per-device token buckets insufficient; non-preemptible DMA | Confirmed | §4.4 global admission, W=1 during decode, guard interval, no-issue after session_enter, M3/M5 synchronized burst p99 gates |
+| Perf 6: no NUMA mechanism | Confirmed | §6.4 binding policy + local/remote counters + M3 gate |
+| Perf 7: phase tag ≠ spec-verify policy | Confirmed | §6.5 split heat signals, acceptance weighting, bounded promotion delay, M5 acceptance matrix 0/1/3/6 |
+| Perf 8: private stream ordering / CUDA-graph loss | Confirmed | §5.1d explicit ordering domain, capture loss accepted and measured by §5.4a; persistent kernel as designated mitigation |
+| Perf 9: verify-every-migration perturbs decode | Confirmed | §4.5 staging-hash for H2D, sampled device hash, batching outside decode, duty-cycle cap |
+
+Numeric rebuttal note: both reviews use "13.4 MiB" per bundle; the exact
+value is 13,369,344 B = **12.75 MiB** (13.37 decimal MB). This *lowers*
+per-token traffic to 3.449 GB (66.3 ms @52 GB/s), slightly relaxing the
+reviews' arithmetic; all r2 numbers use exact bytes. No other finding was
+found to be incorrect.
