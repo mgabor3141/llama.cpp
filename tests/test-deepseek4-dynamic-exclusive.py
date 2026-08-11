@@ -696,6 +696,8 @@ def main():
     parser.add_argument("--long-tensor-split", default="1,1,1,1")
     parser.add_argument("--long-load-timeout", type=int, default=3600)
     parser.add_argument("--long-inference-timeout", type=int, default=21600)
+    parser.add_argument("--skip-long", action="store_true",
+                        help="run only the 8K server and quality stages")
     parser.add_argument("--port", type=int, default=18280)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
@@ -707,7 +709,7 @@ def main():
     ppl_off = run_perplexity(args, "cache-off", False)
     ppl_dynamic = run_perplexity(args, "dynamic", True)
     ppl_report = validate_perplexity(args, ppl_off, ppl_dynamic)
-    long_report = run_long_context(args)
+    long_report = None if args.skip_long else run_long_context(args)
     report = {"revision": args.revision, "server": server_report,
               "perplexity": ppl_report, "long_context": long_report,
               "passed": True}
