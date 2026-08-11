@@ -571,6 +571,17 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
+static llama_token common_sampler_trace_token(llama_token id) {
+    const char * path = getenv("LLAMA_TOKEN_TRACE");
+    if (path && path[0]) {
+        FILE * file = fopen(path, "a");
+        if (!file) GGML_ABORT("failed to open LLAMA_TOKEN_TRACE output");
+        fprintf(file, "%d\n", id);
+        fclose(file);
+    }
+    return id;
+}
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
@@ -604,7 +615,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
                 }
             }
 
-            return id;
+            return common_sampler_trace_token(id);
         }
     }
 
@@ -620,7 +631,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     id = cur_p.data[cur_p.selected].id;
 
     if (grammar_first || !grammar_should_apply(gsmpl)) {
-        return id;
+        return common_sampler_trace_token(id);
     }
 
     // check if it the sampled token fits the grammar (grammar-based rejection sampling)
@@ -632,7 +643,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
         const bool is_valid = single_token_data_array.data[0].logit != -INFINITY;
         if (is_valid) {
-            return id;
+            return common_sampler_trace_token(id);
         }
     }
 
@@ -652,7 +663,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     id = cur_p.data[cur_p.selected].id;
 
-    return id;
+    return common_sampler_trace_token(id);
 }
 
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
