@@ -1459,7 +1459,7 @@ UseGgmlGemm2:;
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id)*ids->ne[0]*ids->ne[1] + (i1)]
 #define MOE_CACHE_MAX_TOPK 64
 
-struct mmid_provider_shared { int status; struct ggml_expert_store_pin store_pins[MOE_CACHE_MAX_TOPK]; int store_roles[MOE_CACHE_MAX_TOPK]; unsigned char store_valid[MOE_CACHE_MAX_TOPK]; };
+struct mmid_provider_shared { int status; };
 
 struct mmid_row_mapping {
     int32_t i1;
@@ -1606,6 +1606,12 @@ static void ggml_compute_forward_mul_mat_id_impl(
 
     struct mmid_provider_shared * provider_shared =
         incr_ptr_aligned(&wdata_cur, sizeof(struct mmid_provider_shared), sizeof(int64_t));
+    struct ggml_expert_store_pin * store_pins =
+        incr_ptr_aligned(&wdata_cur, n_as*sizeof(struct ggml_expert_store_pin), sizeof(int64_t));
+    int * store_roles = incr_ptr_aligned(&wdata_cur, n_as*sizeof(int), sizeof(int64_t));
+    unsigned char * store_valid = incr_ptr_aligned(&wdata_cur, n_as, sizeof(int64_t));
+    ggml_backend_buffer_t src0_buffer = src0->view_src ? src0->view_src->buffer : src0->buffer;
+    const bool store_managed = ggml_expert_store_is_buffer(src0_buffer);
     void * src1_wdata = NULL;
 
     if (src1->type != vec_dot_type) {
@@ -1625,6 +1631,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
     GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
 
     if (ith == 0) {
+        memset(store_valid, 0, n_as);
         provider_shared->status = GGML_MOE_PROVIDER_UNMANAGED;
         if (allow_moe_cache && ggml_moe_cache.classify) {
             const struct ggml_moe_cache_tensor_desc desc = {
@@ -1660,7 +1667,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
     ggml_barrier(params->threadpool);
     moe_provider_managed =
         provider_shared->status == GGML_MOE_PROVIDER_READY;
-    if (provider_shared->status == GGML_MOE_PROVIDER_ERROR) { if(ith==0)for(int e=0;e<n_as;++e)if(provider_shared->store_valid[e])ggml_expert_store_unpin_read(NULL,&provider_shared->store_pins[e]); return; }
+    if (provider_shared->status == GGML_MOE_PROVIDER_ERROR) { if(ith==0)for(int e=0;e<n_as;++e)if(store_valid[e])ggml_expert_store_unpin_read(NULL,&store_pins[e]); return; }
 
     if (src1->type != vec_dot_type) {
         char * wdata = (char *)src1_wdata;
@@ -1701,9 +1708,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
 
     if (ith == 0) {
         memset(matrix_row_counts, 0, n_as*sizeof(int64_t));
-        memset(provider_shared->store_valid, 0, sizeof(provider_shared->store_valid));
-        ggml_backend_buffer_t src0_buffer =
-            src0->view_src ? src0->view_src->buffer : src0->buffer;
+        memset(store_valid, 0, n_as);
         const bool cache_eligible = allow_moe_cache &&
             ggml_moe_cache.begin && ggml_moe_cache.plan &&
             ggml_moe_cache.dispatch && ggml_moe_cache.collect && ggml_moe_cache.end &&
@@ -1923,16 +1928,10 @@ static void ggml_compute_forward_mul_mat_id_impl(
             ggml_moe_cache.end(moe_cache_node);
             moe_cache_node = NULL;
         }
-        if (ggml_expert_store_is_buffer(src0_buffer)) {
-            for (int expert=0;expert<n_as;++expert) if (matrix_row_counts[expert]>0) {
-                if (!ggml_expert_store_pin_tensor_read(src0,expert,&provider_shared->store_pins[expert],&provider_shared->store_roles[expert])) { provider_shared->status=GGML_MOE_PROVIDER_ERROR;params->threadpool->ec=GGML_STATUS_FAILED;break; }
-                provider_shared->store_valid[expert]=1;
-            }
-        }
     }
 
     ggml_barrier(params->threadpool);
-    if (provider_shared->status == GGML_MOE_PROVIDER_ERROR) { if(ith==0)for(int e=0;e<n_as;++e)if(provider_shared->store_valid[e])ggml_expert_store_unpin_read(NULL,&provider_shared->store_pins[e]); return; }
+    if (provider_shared->status == GGML_MOE_PROVIDER_ERROR) { if(ith==0)for(int e=0;e<n_as;++e)if(store_valid[e])ggml_expert_store_unpin_read(NULL,&store_pins[e]); return; }
 
     // Managed output is transactional with respect to provider failure: finish
     // GPU collection before any worker mutates RAM rows. The operation/source
@@ -1958,7 +1957,6 @@ static void ggml_compute_forward_mul_mat_id_impl(
     if (ith == 0 && !moe_provider_multiwave) {
         // initialize matrix_row_counts
         memset(matrix_row_counts, 0, n_as*sizeof(int64_t));
-        memset(provider_shared->store_valid, 0, sizeof(provider_shared->store_valid));
 
         // group rows by src0 matrix
         for (int64_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
@@ -1992,6 +1990,21 @@ static void ggml_compute_forward_mul_mat_id_impl(
 
     }
 
+    // Construct the authoritative store read plan only after final CPU row
+    // grouping. It remains pinned until every worker has crossed the release
+    // barrier below. Store-managed tensors never fall back to canonical data.
+    if (ith == 0 && store_managed) {
+        memset(store_valid, 0, n_as);
+        for (int expert = 0; expert < n_as; ++expert) if (matrix_row_counts[expert] > 0) {
+            if (!ggml_expert_store_pin_tensor_read(src0, expert, &store_pins[expert], &store_roles[expert])) {
+                provider_shared->status = GGML_MOE_PROVIDER_ERROR;
+                params->threadpool->ec = GGML_STATUS_FAILED;
+                break;
+            }
+            store_valid[expert] = 1;
+        }
+    }
+
     // reset current_chunk
     for (int cur_a = ith; cur_a < n_as; cur_a += nth) {
         atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + cur_a);
@@ -1999,6 +2012,14 @@ static void ggml_compute_forward_mul_mat_id_impl(
     }
 
     ggml_barrier(params->threadpool);
+    if (provider_shared->status == GGML_MOE_PROVIDER_ERROR) {
+        if (ith == 0) for (int e = 0; e < n_as; ++e) if (store_valid[e]) {
+            ggml_expert_store_unpin_read(NULL, &store_pins[e]);
+            store_valid[e] = 0;
+        }
+        ggml_barrier(params->threadpool);
+        return;
+    }
 
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
@@ -2007,7 +2028,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
             continue;
         }
 
-        const char * src0_cur = provider_shared->store_valid[cur_a] ? (const char *)provider_shared->store_pins[cur_a].parts[provider_shared->store_roles[cur_a]] : (const char *)src0->data + cur_a * nb02;
+        const char * src0_cur = store_managed ? (const char *)store_pins[cur_a].parts[store_roles[cur_a]] : (const char *)src0->data + cur_a * nb02;
         const void * wdata = (src1->type == vec_dot_type) ? src1->data : src1_wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
@@ -2077,7 +2098,8 @@ static void ggml_compute_forward_mul_mat_id_impl(
     // releases the operation/source token. Other threads then wait until GPU
     // collection/fallback and end are complete.
     ggml_barrier(params->threadpool);
-    if (ith == 0) for(int e=0;e<n_as;++e) if(provider_shared->store_valid[e]) { ggml_expert_store_unpin_read(NULL,&provider_shared->store_pins[e]); provider_shared->store_valid[e]=0; }
+    if (ith == 0) for(int e=0;e<n_as;++e) if(store_valid[e]) { ggml_expert_store_unpin_read(NULL,&store_pins[e]); store_valid[e]=0; }
+    ggml_barrier(params->threadpool);
     if (ith == 0 && moe_cache_node) {
         if (!moe_provider_managed && moe_cache_n_hits > 0) {
             const bool collected = ggml_moe_cache.collect(
@@ -3279,6 +3301,9 @@ struct ggml_cplan ggml_graph_plan(
                         const struct ggml_tensor * ids = node->src[2];
                         const enum ggml_type vec_dot_type = type_traits_cpu[src0->type].vec_dot_type;
                         const int n_as = src0->ne[2];
+                        cur += n_as*sizeof(struct ggml_expert_store_pin) + sizeof(int64_t);
+                        cur += n_as*sizeof(int) + sizeof(int64_t);
+                        cur += n_as + sizeof(int64_t);
                         // src1
                         if (src1->type != vec_dot_type) {
                             cur += ggml_row_size(vec_dot_type, ggml_nelements(src1)) + sizeof(int64_t);
