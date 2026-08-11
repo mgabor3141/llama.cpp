@@ -1,5 +1,10 @@
 #include "argsort.cuh"
 
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <vector>
+
 #ifdef GGML_CUDA_USE_CUB
 #    include <cub/cub.cuh>
 #    if (CCCL_MAJOR_VERSION >= 3 && CCCL_MINOR_VERSION >= 1)
@@ -248,6 +253,27 @@ void argsort_f32_i32_cuda_bitonic(const float *   x,
     }
 }
 
+static void ggml_cuda_trace_moe_argsort(const ggml_tensor * dst, cudaStream_t stream) {
+    const char * path = getenv("GGML_MOE_EXPERT_TRACE");
+    if (!path || !path[0] || strstr(dst->name, "ffn_moe_argsort") == nullptr) return;
+    const int top_k = getenv("GGML_MOE_EXPERT_TRACE_TOP_K") ? atoi(getenv("GGML_MOE_EXPERT_TRACE_TOP_K")) : 6;
+    if (top_k <= 0 || top_k > dst->ne[0]) return;
+    const char * dash = strrchr(dst->name, '-');
+    const int layer = dash ? atoi(dash + 1) : -1;
+    const int64_t n_tokens = ggml_nrows(dst);
+    std::vector<int32_t> ids((size_t) dst->ne[0] * n_tokens);
+    CUDA_CHECK(cudaMemcpyAsync(ids.data(), dst->data, ids.size() * sizeof(ids[0]), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lock(mu);
+    FILE * fp = fopen(path, "a");
+    if (!fp) return;
+    fprintf(fp, "%d %lld %d", layer, (long long) n_tokens, top_k);
+    for (int64_t token = 0; token < n_tokens; ++token) for (int k = 0; k < top_k; ++k)
+        fprintf(fp, " %d", ids[(size_t) token * dst->ne[0] + k]);
+    fputc('\n', fp); fclose(fp);
+}
+
 void ggml_cuda_op_argsort(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const float * src0_d = (const float *)src0->data;
@@ -271,6 +297,7 @@ void ggml_cuda_op_argsort(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // early return if we can use bitonic argsort
     if (shared_mem <= max_shared_mem && ncols <= 1024) {
         argsort_f32_i32_cuda_bitonic(src0_d, (int *) dst_d, ncols, nrows, order, stream);
+        ggml_cuda_trace_moe_argsort(dst, stream);
         return;
     }
 
@@ -289,4 +316,5 @@ void ggml_cuda_op_argsort(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 #else
     argsort_f32_i32_cuda_bitonic(src0_d, (int *) dst_d, ncols, nrows, order, stream);
 #endif
+    ggml_cuda_trace_moe_argsort(dst, stream);
 }

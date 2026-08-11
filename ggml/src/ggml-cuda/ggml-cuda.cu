@@ -2734,6 +2734,8 @@ static int ggml_cuda_try_gdn_cache_fusion(
 }
 
 static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx, ggml_cuda_topk_moe_args & args) {
+    // The trace consumes the materialized argsort tensor; do not fuse it away.
+    if (getenv("GGML_MOE_EXPERT_TRACE")) return false;
     args.sigmoid         = false;
     args.sqrt_softplus   = false;
     args.softmax         = false;
