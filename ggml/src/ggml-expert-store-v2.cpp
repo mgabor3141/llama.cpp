@@ -145,19 +145,19 @@ int ggml_expert_source_read(ggml_expert_source*s,uint64_t off,void*dst,size_t n,
 
 struct model_part { size_t file_idx; uint64_t offset; size_t size; };
 struct model_bundle { std::vector<model_part> parts; XXH3_state_t * hash_state=nullptr; uint64_t xxh3=0; size_t bytes=0; int next_role=1; };
-struct ggml_expert_model_source { std::vector<int> fds; std::map<std::pair<uint64_t,int64_t>,model_bundle> bundles; std::mutex mu; };
+struct ggml_expert_model_source { std::vector<int> fds; std::vector<uint64_t> sizes; std::map<std::pair<uint64_t,int64_t>,model_bundle> bundles; std::mutex mu; };
 static bool pread_full(int fd, uint64_t off, void * dst, size_t n) {
     size_t done=0; while(done<n) { ssize_t r=pread(fd,(char*)dst+done,n-done,(off_t)(off+done)); if(r<=0)return false; done+=(size_t)r; } return true;
 }
 ggml_expert_model_source * ggml_expert_model_source_create(const int * fds,size_t n) {
     if(!fds||!n)return nullptr;
     auto*s=new ggml_expert_model_source;
-    for(size_t i=0;i<n;++i){int d=fcntl(fds[i],F_DUPFD_CLOEXEC,3);if(d<0){ggml_expert_model_source_destroy(s);return nullptr;}s->fds.push_back(d);++g_source_fds;}return s;
+    for(size_t i=0;i<n;++i){int d=fcntl(fds[i],F_DUPFD_CLOEXEC,3);if(d<0){ggml_expert_model_source_destroy(s);return nullptr;}struct stat st{};if(fstat(d,&st)){close(d);ggml_expert_model_source_destroy(s);return nullptr;}s->fds.push_back(d);s->sizes.push_back((uint64_t)st.st_size);++g_source_fds;}return s;
 }
 void ggml_expert_model_source_destroy(ggml_expert_model_source*s){if(s){for(int fd:s->fds){close(fd);--g_source_fds;}for(const auto&kv:s->bundles){g_source_index-=sizeof(kv.first)+sizeof(model_bundle)+kv.second.parts.capacity()*sizeof(model_part);if(kv.second.hash_state){XXH3_freeState(kv.second.hash_state);g_source_hash_states-=sizeof(XXH3_state_t);}}delete s;}}
 int ggml_expert_model_source_add_part(ggml_expert_model_source*s,uint64_t owner,int64_t expert,int role,size_t fi,uint64_t off,size_t n,const void*data){
  if(!s||role<1||role>3||fi>=s->fds.size()||!data||!n)return 0;
- struct stat st{};if(fstat(s->fds[fi],&st)||off>(uint64_t)st.st_size||n>(uint64_t)st.st_size-off)return 0;auto key=std::make_pair(owner,expert);model_bundle*bp=nullptr;{
+ if(off>s->sizes[fi]||n>s->sizes[fi]-off)return 0;auto key=std::make_pair(owner,expert);model_bundle*bp=nullptr;{
  std::lock_guard<std::mutex>l(s->mu);auto it=s->bundles.find(key);bool fresh=it==s->bundles.end();if(fresh&&role!=1)return 0;if(fresh)it=s->bundles.emplace(key,model_bundle{}).first;auto&b=it->second;if(role!=b.next_role)return 0;size_t old=b.parts.capacity();b.parts.push_back({fi,off,n});b.bytes+=n;if(fresh){g_source_index+=sizeof(key)+sizeof(model_bundle);b.hash_state=XXH3_createState();if(!b.hash_state||XXH3_64bits_reset(b.hash_state)!=XXH_OK){s->bundles.erase(it);return 0;}g_source_hash_states+=sizeof(XXH3_state_t);}g_source_index+=(b.parts.capacity()-old)*sizeof(model_part);++b.next_role;bp=&b;}
  if(XXH3_64bits_update(bp->hash_state,data,n)!=XXH_OK)return 0;
  bp->xxh3=XXH3_64bits_digest(bp->hash_state);if(role==3){XXH3_freeState(bp->hash_state);bp->hash_state=nullptr;g_source_hash_states-=sizeof(XXH3_state_t);}return 1;}
