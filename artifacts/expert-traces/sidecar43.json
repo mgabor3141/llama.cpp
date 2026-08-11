@@ -1,0 +1,62 @@
+[
+  {
+    "workload": "a_code",
+    "trace_line_start_0based": 138,
+    "trace_line_end_exclusive": 82978,
+    "dspark": false,
+    "elapsed_s": 151,
+    "usage": {
+      "completion_tokens": 1200,
+      "prompt_tokens": 43,
+      "total_tokens": 1243,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    }
+  },
+  {
+    "workload": "b_narrative",
+    "trace_line_start_0based": 82978,
+    "trace_line_end_exclusive": 165818,
+    "dspark": false,
+    "elapsed_s": 144,
+    "usage": {
+      "completion_tokens": 1200,
+      "prompt_tokens": 45,
+      "total_tokens": 1245,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    }
+  },
+  {
+    "workload": "c_agentic",
+    "trace_line_start_0based": 165959,
+    "trace_line_end_exclusive": 187380,
+    "dspark": true,
+    "elapsed_s": 78,
+    "usage": {
+      "completion_tokens": 800,
+      "prompt_tokens": 54,
+      "total_tokens": 854,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    }
+  },
+  {
+    "workload": "d_code2",
+    "trace_line_start_0based": 187380,
+    "trace_line_end_exclusive": 215422,
+    "dspark": true,
+    "elapsed_s": 94,
+    "usage": {
+      "completion_tokens": 1200,
+      "prompt_tokens": 50,
+      "total_tokens": 1250,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    }
+  }
+]
