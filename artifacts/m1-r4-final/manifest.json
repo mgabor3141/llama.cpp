@@ -1,0 +1,164 @@
+{
+  "model": "/opt/ai/cache/llama.cpp/olmoe-1b-7b-q4km/olmoe-1b-7b-0924-instruct-q4_k_m.gguf",
+  "model_sha256": "8c310f1435a1222338fd2d3d974975be9cd908180b644bab0c2a94da1ac32f3f",
+  "prompts": [
+    "Explain Rayleigh scattering and why sunsets are red.",
+    "Prove carefully that the sum of two even integers is even.",
+    "Diagnose a slow Linux server using CPU, memory, storage, and network evidence."
+  ],
+  "logits": {
+    "off": {
+      "sha256": "4fbe0bcc3e4decddd9967d5c1dccd4f32925f6a29766bf3ce21d9a2600118e1b",
+      "bytes": 8451096
+    },
+    "on": {
+      "sha256": "4fbe0bcc3e4decddd9967d5c1dccd4f32925f6a29766bf3ce21d9a2600118e1b",
+      "bytes": 8451096
+    }
+  },
+  "load_rss": [
+    {
+      "rep": 0,
+      "mode": "off",
+      "ready_ms": 2721.854,
+      "peak_rss_kib": 4899380
+    },
+    {
+      "rep": 0,
+      "mode": "on",
+      "ready_ms": 3147.852,
+      "peak_rss_kib": 4900700
+    },
+    {
+      "rep": 1,
+      "mode": "on",
+      "ready_ms": 3532.997,
+      "peak_rss_kib": 4902836
+    },
+    {
+      "rep": 1,
+      "mode": "off",
+      "ready_ms": 2576.448,
+      "peak_rss_kib": 4901344
+    },
+    {
+      "rep": 2,
+      "mode": "off",
+      "ready_ms": 1900.983,
+      "peak_rss_kib": 4899328
+    },
+    {
+      "rep": 2,
+      "mode": "on",
+      "ready_ms": 2741.765,
+      "peak_rss_kib": 4900672
+    },
+    {
+      "rep": 3,
+      "mode": "on",
+      "ready_ms": 2430.869,
+      "peak_rss_kib": 4900736
+    },
+    {
+      "rep": 3,
+      "mode": "off",
+      "ready_ms": 3026.989,
+      "peak_rss_kib": 4899356
+    },
+    {
+      "rep": 4,
+      "mode": "off",
+      "ready_ms": 2463.151,
+      "peak_rss_kib": 4908616
+    },
+    {
+      "rep": 4,
+      "mode": "on",
+      "ready_ms": 3283.661,
+      "peak_rss_kib": 4908448
+    },
+    {
+      "rep": 5,
+      "mode": "on",
+      "ready_ms": 3555.143,
+      "peak_rss_kib": 4902808
+    },
+    {
+      "rep": 5,
+      "mode": "off",
+      "ready_ms": 4059.986,
+      "peak_rss_kib": 4899464
+    },
+    {
+      "rep": 6,
+      "mode": "off",
+      "ready_ms": 3935.482,
+      "peak_rss_kib": 4899344
+    },
+    {
+      "rep": 6,
+      "mode": "on",
+      "ready_ms": 4048.916,
+      "peak_rss_kib": 4901060
+    },
+    {
+      "rep": 7,
+      "mode": "on",
+      "ready_ms": 3790.964,
+      "peak_rss_kib": 4902748
+    },
+    {
+      "rep": 7,
+      "mode": "off",
+      "ready_ms": 2767.853,
+      "peak_rss_kib": 4902952
+    },
+    {
+      "rep": 8,
+      "mode": "off",
+      "ready_ms": 3026.252,
+      "peak_rss_kib": 4903332
+    },
+    {
+      "rep": 8,
+      "mode": "on",
+      "ready_ms": 3090.818,
+      "peak_rss_kib": 4900600
+    },
+    {
+      "rep": 9,
+      "mode": "on",
+      "ready_ms": 2926.001,
+      "peak_rss_kib": 4900536
+    },
+    {
+      "rep": 9,
+      "mode": "off",
+      "ready_ms": 2830.597,
+      "peak_rss_kib": 4903320
+    }
+  ],
+  "load_regression_paired_median": 0.09510739114717137,
+  "load_off_mean_ms": 2930.9595,
+  "load_on_mean_ms": 3254.8986,
+  "paired_regressions": [
+    0.15651023162888245,
+    0.37126656544203485,
+    0.4422880162526439,
+    -0.19693497399561077,
+    0.3331139666224281,
+    -0.12434599528175705,
+    0.028823407145554203,
+    0.3696406564944019,
+    0.021335301884972013,
+    0.0337045506654603
+  ],
+  "rss_off_peak": 4908616,
+  "rss_on_peak": 4908448,
+  "result": "PASS",
+  "lifecycle_drift_kib": 440,
+  "source_bundles_validated": 1024,
+  "audit_padding_pages": 16,
+  "audit_selected_hole": "15:57",
+  "v1_v2_mutual_exclusion": true
+}

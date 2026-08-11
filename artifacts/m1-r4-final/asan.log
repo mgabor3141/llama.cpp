@@ -1,0 +1,212 @@
+CMAKE_BUILD_TYPE=Debug
+-- Warning: ccache not found - consider installing it for faster compilation or disable this warning with GGML_CCACHE=OFF
+-- CMAKE_SYSTEM_PROCESSOR: x86_64
+-- GGML_SYSTEM_ARCH: x86
+-- Including CPU backend
+-- x86 detected
+-- Adding CPU backend variant ggml-cpu: -march=native 
+-- ggml version: 0.18.1
+-- ggml commit:  363c6da8b
+-- OpenSSL found: 3.6.3
+-- Generating embedded license file for target: llama-app
+-- Configuring done (0.2s)
+-- Generating done (0.3s)
+-- Build files have been written to: /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/build-m1-asan
+[  0%] Building CXX object common/CMakeFiles/llama-common-base.dir/build-info.cpp.o
+[  0%] Built target cpp-httplib
+[  0%] Building C object ggml/src/CMakeFiles/ggml-base.dir/ggml.c.o
+[  0%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/ggml.cpp.o
+[  0%] Building C object ggml/src/CMakeFiles/ggml-base.dir/ggml-alloc.c.o
+[  0%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/ggml-backend.cpp.o
+[  1%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/ggml-backend-meta.cpp.o
+[  1%] Linking CXX static library libllama-common-base.a
+[  1%] Built target llama-common-base
+[  1%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/ggml-moe-expert-store.cpp.o
+[  1%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/ggml-expert-store-v2.cpp.o
+[  1%] Building C object ggml/src/CMakeFiles/ggml-base.dir/xxhash.c.o
+[  3%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/ggml-opt.cpp.o
+[  3%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/ggml-threading.cpp.o
+[  3%] Building C object ggml/src/CMakeFiles/ggml-base.dir/ggml-quants.c.o
+[  3%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/gguf.cpp.o
+[  3%] Linking CXX shared library ../../bin/libggml-base.so
+[  3%] Built target ggml-base
+[  3%] Linking CXX shared library ../../bin/libggml-cpu.so
+[ 11%] Built target ggml-cpu
+[ 12%] Linking CXX shared library ../../bin/libggml.so
+[ 12%] Built target ggml
+[ 14%] Building CXX object src/CMakeFiles/llama.dir/llama-model-loader.cpp.o
+[ 16%] Linking CXX shared library ../bin/libllama.so
+[ 85%] Built target llama
+[ 85%] Linking CXX shared library ../bin/libllama-common.so
+[100%] Built target llama-common
+[100%] Linking CXX executable ../bin/test-expert-store-v2
+[100%] Built target test-expert-store-v2
+[  0%] Built target cpp-httplib
+[  0%] Built target llama-common-base
+[  3%] Built target ggml-base
+[ 11%] Built target ggml-cpu
+[ 12%] Built target ggml
+[ 85%] Built target llama
+[100%] Built target llama-common
+[100%] Linking CXX executable ../bin/test-moe-expert-store
+[100%] Built target test-moe-expert-store
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:61: expert-store: get overlaps a non-host-resident range for tensor 'synthetic.experts' (offset=4096 size=1)
+warning: The current terminal doesn't support styling.  Styled output might not appear as expected.
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/usr/lib/libthread_db.so.1".
+0x00007f9683e9405e in ?? () from /usr/lib/libc.so.6
+#0  0x00007f9683e9405e in ?? () from /usr/lib/libc.so.6
+#1  0x00007f9683e94084 in ?? () from /usr/lib/libc.so.6
+#2  0x00007f9683f0494f in wait4 () from /usr/lib/libc.so.6
+#3  0x00007f968687fa35 in ?? () from /usr/lib/libasan.so.8
+#4  0x00007f96846bf9f0 in ggml_print_backtrace () at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml.c:234
+234	        waitpid(child_pid, NULL, 0);
+#5  0x00007f96846bfce5 in ggml_abort (file=0x7f96848977e0 "/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp", line=61, fmt=0x7f9684897920 "expert-store: %s overlaps a non-host-resident range for tensor '%s' (offset=%zu size=%zu)") at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml.c:268
+268	        ggml_print_backtrace();
+#6  0x00007f96847955c0 in require_tensor_range (b=0x7c56829e0040, t=0x7d86829e00a0, off=4096, len=1, op=0x7f9684897a80 "get") at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:61
+61	        GGML_ABORT("expert-store: %s overlaps a non-host-resident range for tensor '%s' (offset=%zu size=%zu)", op, t->name, off, len);
+#7  0x00007f9684795d53 in arena_get (b=0x7c56829e0040, t=0x7d86829e00a0, p=0x7ffd516eacd7, o=4096, n=1) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:76
+76	static void arena_get(ggml_backend_buffer_t b, const ggml_tensor * t, void * p, size_t o, size_t n) { require_tensor_range(b,t,o,n,"get"); memcpy(p,(char*)t->data+o,n); }
+#8  0x00007f96847006d4 in ggml_backend_tensor_get (tensor=0x7d86829e00a0, data=0x7ffd516eacd7, offset=4096, size=1) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-backend.cpp:408
+408	    buf->iface.get_tensor(buf, tensor, data, offset, size);
+#9  0x000055d872dd466b in operator() (__closure=0x7ffd516ead00) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/tests/test-expert-store-v2.cpp:30
+30	 aborts([&]{unsigned char x;ggml_backend_tensor_get(t,&x,page,1);},"get hole abort");aborts([&]{unsigned char x=1;ggml_backend_tensor_set(t,&x,page,1);},"set hole abort");aborts([&]{ggml_backend_tensor_memset(t,1,page,1);},"memset hole abort");aborts([&]{ggml_backend_buffer_clear(b,0);},"clear hole abort");
+#10 0x000055d872dd6153 in aborts<main(int, char**)::<lambda()> >(struct {...}, const char *) (fn=..., m=0x55d872dd9316 "get hole abort") at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/tests/test-expert-store-v2.cpp:19
+19	template<class F> static void aborts(F fn,const char*m){pid_t p=fork();if(p==0){fn();_exit(0);}int st=0;waitpid(p,&st,0);ok(WIFSIGNALED(st)&&WTERMSIG(st)==SIGABRT,m);}
+#11 0x000055d872dd511e in main (argc=1, argv=0x7ffd516eb2f8) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/tests/test-expert-store-v2.cpp:30
+30	 aborts([&]{unsigned char x;ggml_backend_tensor_get(t,&x,page,1);},"get hole abort");aborts([&]{unsigned char x=1;ggml_backend_tensor_set(t,&x,page,1);},"set hole abort");aborts([&]{ggml_backend_tensor_memset(t,1,page,1);},"memset hole abort");aborts([&]{ggml_backend_buffer_clear(b,0);},"clear hole abort");
+[Inferior 1 (process 2807980) detached]
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:61: expert-store: set overlaps a non-host-resident range for tensor 'synthetic.experts' (offset=4096 size=1)
+warning: The current terminal doesn't support styling.  Styled output might not appear as expected.
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/usr/lib/libthread_db.so.1".
+0x00007f9683e9405e in ?? () from /usr/lib/libc.so.6
+#0  0x00007f9683e9405e in ?? () from /usr/lib/libc.so.6
+#1  0x00007f9683e94084 in ?? () from /usr/lib/libc.so.6
+#2  0x00007f9683f0494f in wait4 () from /usr/lib/libc.so.6
+#3  0x00007f968687fa35 in ?? () from /usr/lib/libasan.so.8
+#4  0x00007f96846bf9f0 in ggml_print_backtrace () at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml.c:234
+234	        waitpid(child_pid, NULL, 0);
+#5  0x00007f96846bfce5 in ggml_abort (file=0x7f96848977e0 "/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp", line=61, fmt=0x7f9684897920 "expert-store: %s overlaps a non-host-resident range for tensor '%s' (offset=%zu size=%zu)") at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml.c:268
+268	        ggml_print_backtrace();
+#6  0x00007f96847955c0 in require_tensor_range (b=0x7c56829e0040, t=0x7d86829e00a0, off=4096, len=1, op=0x7f9684897a00 "set") at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:61
+61	        GGML_ABORT("expert-store: %s overlaps a non-host-resident range for tensor '%s' (offset=%zu size=%zu)", op, t->name, off, len);
+#7  0x00007f9684795c0f in arena_set (b=0x7c56829e0040, t=0x7d86829e00a0, p=0x7ffd516eacd7, o=4096, n=1) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:75
+75	static void arena_set(ggml_backend_buffer_t b, ggml_tensor * t, const void * p, size_t o, size_t n) { require_tensor_range(b,t,o,n,"set"); if(g_repack_set&&t->extra){if(o||n!=ggml_nbytes(t)||g_repack_set(t,p,n))GGML_ABORT("expert-store: repack set failed");}else memcpy((char*)t->data+o,p,n); }
+#8  0x00007f968470049d in ggml_backend_tensor_set (tensor=0x7d86829e00a0, data=0x7ffd516eacd7, offset=4096, size=1) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-backend.cpp:393
+393	    buf->iface.set_tensor(buf, tensor, data, offset, size);
+#9  0x000055d872dd46c7 in operator() (__closure=0x7ffd516ead00) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/tests/test-expert-store-v2.cpp:30
+30	 aborts([&]{unsigned char x;ggml_backend_tensor_get(t,&x,page,1);},"get hole abort");aborts([&]{unsigned char x=1;ggml_backend_tensor_set(t,&x,page,1);},"set hole abort");aborts([&]{ggml_backend_tensor_memset(t,1,page,1);},"memset hole abort");aborts([&]{ggml_backend_buffer_clear(b,0);},"clear hole abort");
+#10 0x000055d872dd622c in aborts<main(int, char**)::<lambda()> >(struct {...}, const char *) (fn=..., m=0x55d872dd9325 "set hole abort") at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/tests/test-expert-store-v2.cpp:19
+19	template<class F> static void aborts(F fn,const char*m){pid_t p=fork();if(p==0){fn();_exit(0);}int st=0;waitpid(p,&st,0);ok(WIFSIGNALED(st)&&WTERMSIG(st)==SIGABRT,m);}
+#11 0x000055d872dd5163 in main (argc=1, argv=0x7ffd516eb2f8) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/tests/test-expert-store-v2.cpp:30
+30	 aborts([&]{unsigned char x;ggml_backend_tensor_get(t,&x,page,1);},"get hole abort");aborts([&]{unsigned char x=1;ggml_backend_tensor_set(t,&x,page,1);},"set hole abort");aborts([&]{ggml_backend_tensor_memset(t,1,page,1);},"memset hole abort");aborts([&]{ggml_backend_buffer_clear(b,0);},"clear hole abort");
+[Inferior 1 (process 2808008) detached]
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:61: expert-store: memset overlaps a non-host-resident range for tensor 'synthetic.experts' (offset=4096 size=1)
+warning: The current terminal doesn't support styling.  Styled output might not appear as expected.
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/usr/lib/libthread_db.so.1".
+0x00007f9683e9405e in ?? () from /usr/lib/libc.so.6
+#0  0x00007f9683e9405e in ?? () from /usr/lib/libc.so.6
+#1  0x00007f9683e94084 in ?? () from /usr/lib/libc.so.6
+#2  0x00007f9683f0494f in wait4 () from /usr/lib/libc.so.6
+#3  0x00007f968687fa35 in ?? () from /usr/lib/libasan.so.8
+#4  0x00007f96846bf9f0 in ggml_print_backtrace () at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml.c:234
+234	        waitpid(child_pid, NULL, 0);
+#5  0x00007f96846bfce5 in ggml_abort (file=0x7f96848977e0 "/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp", line=61, fmt=0x7f9684897920 "expert-store: %s overlaps a non-host-resident range for tensor '%s' (offset=%zu size=%zu)") at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml.c:268
+268	        ggml_print_backtrace();
+#6  0x00007f96847955c0 in require_tensor_range (b=0x7c56829e0040, t=0x7d86829e00a0, off=4096, len=1, op=0x7f96848979c0 "memset") at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:61
+61	        GGML_ABORT("expert-store: %s overlaps a non-host-resident range for tensor '%s' (offset=%zu size=%zu)", op, t->name, off, len);
+#7  0x00007f9684795b82 in arena_memset (b=0x7c56829e0040, t=0x7d86829e00a0, v=1 '\001', o=4096, n=1) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:74
+74	static void arena_memset(ggml_backend_buffer_t b, ggml_tensor * t, uint8_t v, size_t o, size_t n) { require_tensor_range(b,t,o,n,"memset"); memset((char*)t->data+o,v,n); }
+#8  0x00007f9684701005 in ggml_backend_tensor_memset (tensor=0x7d86829e00a0, value=1 '\001', offset=4096, size=1) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-backend.cpp:473
+473	    buf->iface.memset_tensor(buf, tensor, value, offset, size);
+#9  0x000055d872dd4711 in operator() (__closure=0x7ffd516ead00) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/tests/test-expert-store-v2.cpp:30
+30	 aborts([&]{unsigned char x;ggml_backend_tensor_get(t,&x,page,1);},"get hole abort");aborts([&]{unsigned char x=1;ggml_backend_tensor_set(t,&x,page,1);},"set hole abort");aborts([&]{ggml_backend_tensor_memset(t,1,page,1);},"memset hole abort");aborts([&]{ggml_backend_buffer_clear(b,0);},"clear hole abort");
+#10 0x000055d872dd6305 in aborts<main(int, char**)::<lambda()> >(struct {...}, const char *) (fn=..., m=0x55d872dd9334 "memset hole abort") at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/tests/test-expert-store-v2.cpp:19
+19	template<class F> static void aborts(F fn,const char*m){pid_t p=fork();if(p==0){fn();_exit(0);}int st=0;waitpid(p,&st,0);ok(WIFSIGNALED(st)&&WTERMSIG(st)==SIGABRT,m);}
+#11 0x000055d872dd51a8 in main (argc=1, argv=0x7ffd516eb2f8) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/tests/test-expert-store-v2.cpp:30
+30	 aborts([&]{unsigned char x;ggml_backend_tensor_get(t,&x,page,1);},"get hole abort");aborts([&]{unsigned char x=1;ggml_backend_tensor_set(t,&x,page,1);},"set hole abort");aborts([&]{ggml_backend_tensor_memset(t,1,page,1);},"memset hole abort");aborts([&]{ggml_backend_buffer_clear(b,0);},"clear hole abort");
+[Inferior 1 (process 2808054) detached]
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:85: expert-store: clear overlaps non-host-resident pages
+warning: The current terminal doesn't support styling.  Styled output might not appear as expected.
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/usr/lib/libthread_db.so.1".
+0x00007f9683e9405e in ?? () from /usr/lib/libc.so.6
+#0  0x00007f9683e9405e in ?? () from /usr/lib/libc.so.6
+#1  0x00007f9683e94084 in ?? () from /usr/lib/libc.so.6
+#2  0x00007f9683f0494f in wait4 () from /usr/lib/libc.so.6
+#3  0x00007f968687fa35 in ?? () from /usr/lib/libasan.so.8
+#4  0x00007f96846bf9f0 in ggml_print_backtrace () at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml.c:234
+234	        waitpid(child_pid, NULL, 0);
+#5  0x00007f96846bfce5 in ggml_abort (file=0x7f96848977e0 "/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp", line=85, fmt=0x7f9684897b60 "expert-store: clear overlaps non-host-resident pages") at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml.c:268
+268	        ggml_print_backtrace();
+#6  0x00007f96847960b3 in arena_clear (b=0x7c56829e0040, v=0 '\000') at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:85
+85	    if (!resident_locked(a,0,a->size)) GGML_ABORT("expert-store: clear overlaps non-host-resident pages");
+#7  0x00007f96846fef6f in ggml_backend_buffer_clear (buffer=0x7c56829e0040, value=0 '\000') at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-backend.cpp:197
+197	    buffer->iface.clear(buffer, value);
+#8  0x000055d872dd4737 in operator() (__closure=0x7ffd516ead18) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/tests/test-expert-store-v2.cpp:30
+30	 aborts([&]{unsigned char x;ggml_backend_tensor_get(t,&x,page,1);},"get hole abort");aborts([&]{unsigned char x=1;ggml_backend_tensor_set(t,&x,page,1);},"set hole abort");aborts([&]{ggml_backend_tensor_memset(t,1,page,1);},"memset hole abort");aborts([&]{ggml_backend_buffer_clear(b,0);},"clear hole abort");
+#9  0x000055d872dd63cb in aborts<main(int, char**)::<lambda()> >(struct {...}, const char *) (fn=..., m=0x55d872dd9346 "clear hole abort") at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/tests/test-expert-store-v2.cpp:19
+19	template<class F> static void aborts(F fn,const char*m){pid_t p=fork();if(p==0){fn();_exit(0);}int st=0;waitpid(p,&st,0);ok(WIFSIGNALED(st)&&WTERMSIG(st)==SIGABRT,m);}
+#10 0x000055d872dd51c4 in main (argc=1, argv=0x7ffd516eb2f8) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/tests/test-expert-store-v2.cpp:30
+30	 aborts([&]{unsigned char x;ggml_backend_tensor_get(t,&x,page,1);},"get hole abort");aborts([&]{unsigned char x=1;ggml_backend_tensor_set(t,&x,page,1);},"set hole abort");aborts([&]{ggml_backend_tensor_memset(t,1,page,1);},"memset hole abort");aborts([&]{ggml_backend_buffer_clear(b,0);},"clear hole abort");
+[Inferior 1 (process 2808082) detached]
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:61: expert-store: get overlaps a non-host-resident range for tensor 'synthetic.experts' (offset=0 size=12288)
+warning: The current terminal doesn't support styling.  Styled output might not appear as expected.
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/usr/lib/libthread_db.so.1".
+0x00007f9683e9405e in ?? () from /usr/lib/libc.so.6
+#0  0x00007f9683e9405e in ?? () from /usr/lib/libc.so.6
+#1  0x00007f9683e94084 in ?? () from /usr/lib/libc.so.6
+#2  0x00007f9683f0494f in wait4 () from /usr/lib/libc.so.6
+#3  0x00007f968687fa35 in ?? () from /usr/lib/libasan.so.8
+#4  0x00007f96846bf9f0 in ggml_print_backtrace () at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml.c:234
+234	        waitpid(child_pid, NULL, 0);
+#5  0x00007f96846bfce5 in ggml_abort (file=0x7f96848977e0 "/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp", line=61, fmt=0x7f9684897920 "expert-store: %s overlaps a non-host-resident range for tensor '%s' (offset=%zu size=%zu)") at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml.c:268
+268	        ggml_print_backtrace();
+#6  0x00007f96847955c0 in require_tensor_range (b=0x7c56829e0040, t=0x7d86829e00a0, off=0, len=12288, op=0x7f9684897a80 "get") at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:61
+61	        GGML_ABORT("expert-store: %s overlaps a non-host-resident range for tensor '%s' (offset=%zu size=%zu)", op, t->name, off, len);
+#7  0x00007f9684795d53 in arena_get (b=0x7c56829e0040, t=0x7d86829e00a0, p=0x7e06829e0100, o=0, n=12288) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:76
+76	static void arena_get(ggml_backend_buffer_t b, const ggml_tensor * t, void * p, size_t o, size_t n) { require_tensor_range(b,t,o,n,"get"); memcpy(p,(char*)t->data+o,n); }
+#8  0x00007f96847006d4 in ggml_backend_tensor_get (tensor=0x7d86829e00a0, data=0x7e06829e0100, offset=0, size=12288) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-backend.cpp:408
+408	    buf->iface.get_tensor(buf, tensor, data, offset, size);
+#9  0x00007f968470190a in ggml_backend_tensor_copy (src=0x7d86829e00a0, dst=0x7d86829e0ea0) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-backend.cpp:553
+553	        ggml_backend_tensor_get(src, dst->data, 0, ggml_nbytes(src));
+#10 0x000055d872dd4766 in operator() (__closure=0x7ffd516ead00) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/tests/test-expert-store-v2.cpp:31
+31	 auto*bcpu=ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(),3*page);auto*c2=ggml_init(ip);auto*dst=ggml_new_tensor_1d(c2,GGML_TYPE_I8,3*page);ggml_backend_tensor_alloc(bcpu,dst,ggml_backend_buffer_get_base(bcpu));aborts([&]{ggml_backend_tensor_copy(t,dst);},"generic source copy uses get callback");aborts([&]{ggml_backend_tensor_copy(dst,t);},"generic destination copy uses set callback");
+#11 0x000055d872dd64a0 in aborts<main(int, char**)::<lambda()> >(struct {...}, const char *) (fn=..., m=0x55d872dd9358 "generic source copy uses get callback") at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/tests/test-expert-store-v2.cpp:19
+19	template<class F> static void aborts(F fn,const char*m){pid_t p=fork();if(p==0){fn();_exit(0);}int st=0;waitpid(p,&st,0);ok(WIFSIGNALED(st)&&WTERMSIG(st)==SIGABRT,m);}
+#12 0x000055d872dd52af in main (argc=1, argv=0x7ffd516eb2f8) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/tests/test-expert-store-v2.cpp:31
+31	 auto*bcpu=ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(),3*page);auto*c2=ggml_init(ip);auto*dst=ggml_new_tensor_1d(c2,GGML_TYPE_I8,3*page);ggml_backend_tensor_alloc(bcpu,dst,ggml_backend_buffer_get_base(bcpu));aborts([&]{ggml_backend_tensor_copy(t,dst);},"generic source copy uses get callback");aborts([&]{ggml_backend_tensor_copy(dst,t);},"generic destination copy uses set callback");
+[Inferior 1 (process 2808110) detached]
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:61: expert-store: set overlaps a non-host-resident range for tensor 'synthetic.experts' (offset=0 size=12288)
+warning: The current terminal doesn't support styling.  Styled output might not appear as expected.
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/usr/lib/libthread_db.so.1".
+0x00007f9683e9405e in ?? () from /usr/lib/libc.so.6
+#0  0x00007f9683e9405e in ?? () from /usr/lib/libc.so.6
+#1  0x00007f9683e94084 in ?? () from /usr/lib/libc.so.6
+#2  0x00007f9683f0494f in wait4 () from /usr/lib/libc.so.6
+#3  0x00007f968687fa35 in ?? () from /usr/lib/libasan.so.8
+#4  0x00007f96846bf9f0 in ggml_print_backtrace () at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml.c:234
+234	        waitpid(child_pid, NULL, 0);
+#5  0x00007f96846bfce5 in ggml_abort (file=0x7f96848977e0 "/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp", line=61, fmt=0x7f9684897920 "expert-store: %s overlaps a non-host-resident range for tensor '%s' (offset=%zu size=%zu)") at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml.c:268
+268	        ggml_print_backtrace();
+#6  0x00007f96847955c0 in require_tensor_range (b=0x7c56829e0040, t=0x7d86829e00a0, off=0, len=12288, op=0x7f9684897a00 "set") at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:61
+61	        GGML_ABORT("expert-store: %s overlaps a non-host-resident range for tensor '%s' (offset=%zu size=%zu)", op, t->name, off, len);
+#7  0x00007f9684795c0f in arena_set (b=0x7c56829e0040, t=0x7d86829e00a0, p=0x7e06829e0100, o=0, n=12288) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:75
+75	static void arena_set(ggml_backend_buffer_t b, ggml_tensor * t, const void * p, size_t o, size_t n) { require_tensor_range(b,t,o,n,"set"); if(g_repack_set&&t->extra){if(o||n!=ggml_nbytes(t)||g_repack_set(t,p,n))GGML_ABORT("expert-store: repack set failed");}else memcpy((char*)t->data+o,p,n); }
+#8  0x00007f968470049d in ggml_backend_tensor_set (tensor=0x7d86829e00a0, data=0x7e06829e0100, offset=0, size=12288) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-backend.cpp:393
+393	    buf->iface.set_tensor(buf, tensor, data, offset, size);
+#9  0x00007f968470184c in ggml_backend_tensor_copy (src=0x7d86829e0ea0, dst=0x7d86829e00a0) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-backend.cpp:549
+549	        ggml_backend_tensor_set(dst, src->data, 0, ggml_nbytes(src));
+#10 0x000055d872dd4796 in operator() (__closure=0x7ffd516ead00) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/tests/test-expert-store-v2.cpp:31
+31	 auto*bcpu=ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(),3*page);auto*c2=ggml_init(ip);auto*dst=ggml_new_tensor_1d(c2,GGML_TYPE_I8,3*page);ggml_backend_tensor_alloc(bcpu,dst,ggml_backend_buffer_get_base(bcpu));aborts([&]{ggml_backend_tensor_copy(t,dst);},"generic source copy uses get callback");aborts([&]{ggml_backend_tensor_copy(dst,t);},"generic destination copy uses set callback");
+#11 0x000055d872dd6579 in aborts<main(int, char**)::<lambda()> >(struct {...}, const char *) (fn=..., m=0x55d872dd9380 "generic destination copy uses set callback") at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/tests/test-expert-store-v2.cpp:19
+19	template<class F> static void aborts(F fn,const char*m){pid_t p=fork();if(p==0){fn();_exit(0);}int st=0;waitpid(p,&st,0);ok(WIFSIGNALED(st)&&WTERMSIG(st)==SIGABRT,m);}
+#12 0x000055d872dd52de in main (argc=1, argv=0x7ffd516eb2f8) at /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/tests/test-expert-store-v2.cpp:31
+31	 auto*bcpu=ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(),3*page);auto*c2=ggml_init(ip);auto*dst=ggml_new_tensor_1d(c2,GGML_TYPE_I8,3*page);ggml_backend_tensor_alloc(bcpu,dst,ggml_backend_buffer_get_base(bcpu));aborts([&]{ggml_backend_tensor_copy(t,dst);},"generic source copy uses get callback");aborts([&]{ggml_backend_tensor_copy(dst,t);},"generic destination copy uses set callback");
+[Inferior 1 (process 2808188) detached]
+Expert Store V2 tests: OK
+MoE expert-store tests passed
