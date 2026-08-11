@@ -148,8 +148,10 @@ ggml_expert_model_source * ggml_expert_model_source_create(const int * fds,size_
 void ggml_expert_model_source_destroy(ggml_expert_model_source*s){if(s){for(int fd:s->fds){close(fd);--g_source_fds;}for(const auto&kv:s->bundles){g_source_index-=sizeof(kv.first)+sizeof(model_bundle)+kv.second.parts.capacity()*sizeof(model_part);XXH3_freeState(kv.second.hash_state);}delete s;}}
 int ggml_expert_model_source_add_part(ggml_expert_model_source*s,uint64_t owner,int64_t expert,size_t fi,uint64_t off,size_t n,const void*data){
     if(!s||fi>=s->fds.size()||!data||!n)return 0;struct stat st{};if(fstat(s->fds[fi],&st)||off>(uint64_t)st.st_size||n>(uint64_t)st.st_size-off)return 0;
-    std::lock_guard<std::mutex> l(s->mu);auto key=std::make_pair(owner,expert);bool fresh=!s->bundles.count(key);auto &b=s->bundles[key];size_t old_cap=b.parts.capacity();b.parts.push_back({fi,off,n});b.bytes+=n;if(fresh)g_source_index+=sizeof(key)+sizeof(model_bundle);g_source_index+=(b.parts.capacity()-old_cap)*sizeof(model_part);
-    if(fresh){b.hash_state=XXH3_createState();if(!b.hash_state||XXH3_64bits_reset(b.hash_state)!=XXH_OK)return 0;}if(XXH3_64bits_update(b.hash_state,data,n)!=XXH_OK)return 0;b.xxh3=XXH3_64bits_digest(b.hash_state);return 1;
+    auto key=std::make_pair(owner,expert);model_bundle * bp=nullptr;{
+        std::lock_guard<std::mutex> l(s->mu);bool fresh=!s->bundles.count(key);auto &b=s->bundles[key];size_t old_cap=b.parts.capacity();b.parts.push_back({fi,off,n});b.bytes+=n;if(fresh){g_source_index+=sizeof(key)+sizeof(model_bundle);b.hash_state=XXH3_createState();if(!b.hash_state||XXH3_64bits_reset(b.hash_state)!=XXH_OK)return 0;}g_source_index+=(b.parts.capacity()-old_cap)*sizeof(model_part);bp=&b;
+    }
+    if(XXH3_64bits_update(bp->hash_state,data,n)!=XXH_OK)return 0;bp->xxh3=XXH3_64bits_digest(bp->hash_state);return 1;
 }
 int ggml_expert_model_source_add_bundle(ggml_expert_model_source*s,uint64_t owner,int64_t expert,const size_t fi[3],const uint64_t off[3],const size_t sz[3],const void*const data[3]){
     if(!s||!fi||!off||!sz||!data)return 0;model_bundle b;XXH3_state_t*h=XXH3_createState();if(!h||XXH3_64bits_reset(h)!=XXH_OK)return 0;

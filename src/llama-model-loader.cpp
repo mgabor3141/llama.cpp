@@ -1590,13 +1590,14 @@ bool llama_model_loader::load_all_data(
                     if (sscanf(cur->name, "blk.%d.ffn_", &layer) != 1 || layer < 0) {
                         throw std::runtime_error("store tensor has no routed layer identity");
                     }
+                    std::atomic<bool> source_hash_ok{true};
+#pragma omp parallel for schedule(static)
                     for (int64_t expert = 0; expert < cur->ne[2]; ++expert) {
                         if (!ggml_expert_model_source_add_part((ggml_expert_model_source *) expert_store_source,
                                 (uint64_t) layer, expert, weight->idx, weight->offs + expert*cur->nb[2],
-                                cur->nb[2], (const char *)cur->data + expert*cur->nb[2])) {
-                            throw std::runtime_error("failed to capture routed bundle first-read identity");
-                        }
+                                cur->nb[2], (const char *)cur->data + expert*cur->nb[2])) source_hash_ok=false;
                     }
+                    if (!source_hash_ok) throw std::runtime_error("failed to capture routed bundle first-read identity");
                 }
                 if (check_tensors) {
                     validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
