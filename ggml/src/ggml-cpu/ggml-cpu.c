@@ -1644,8 +1644,6 @@ static void ggml_compute_forward_mul_mat_id_impl(
                 provider_shared->status = GGML_MOE_PROVIDER_ERROR;
             }
             if (provider_shared->status == GGML_MOE_PROVIDER_READY) {
-                ggml_backend_buffer_t src0_buffer = src0->view_src
-                    ? src0->view_src->buffer : src0->buffer;
                 if (!ggml_moe_cache.managed_begin ||
                     !ggml_moe_cache.managed_plan ||
                     !ggml_moe_cache.managed_dispatch ||

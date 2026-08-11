@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cerrno>
 #include <climits>
+#include <condition_variable>
 #include <cstring>
 #include <fcntl.h>
 #include <mutex>
@@ -15,6 +16,7 @@
 #include <memory>
 #include <set>
 #include <unordered_map>
+#include <tuple>
 #include <array>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -151,16 +153,26 @@ int ggml_expert_source_read(ggml_expert_source*s,uint64_t off,void*dst,size_t n,
 struct model_part { size_t file_idx; uint64_t offset; size_t size; };
 struct model_bundle { std::vector<model_part> parts; XXH3_state_t * hash_state=nullptr; uint64_t xxh3=0; size_t bytes=0; int next_role=1; };
 struct source_key_hash { size_t operator()(const std::pair<uint64_t,int64_t>&k)const{return (size_t)(k.first^(uint64_t)k.second*0x9e3779b97f4a7c15ULL);} };
-struct ggml_expert_model_source { std::vector<int> fds; std::vector<uint64_t> sizes; std::unordered_map<std::pair<uint64_t,int64_t>,model_bundle,source_key_hash> bundles; std::mutex mu; };
+struct ggml_expert_model_source { std::vector<int> fds; std::vector<uint64_t> sizes; std::vector<void*> capture_maps; std::unordered_map<std::pair<uint64_t,int64_t>,model_bundle,source_key_hash> bundles; std::set<std::tuple<size_t,uint64_t,size_t>> hashed_ranges; std::condition_variable range_cv; std::mutex mu; };
 static bool pread_full(int fd, uint64_t off, void * dst, size_t n) {
     size_t done=0; while(done<n) { ssize_t r=pread(fd,(char*)dst+done,n-done,(off_t)(off+done)); if(r<=0)return false; done+=(size_t)r; } return true;
 }
 ggml_expert_model_source * ggml_expert_model_source_create(const int * fds,size_t n) {
     if(!fds||!n)return nullptr;
     auto*s=new ggml_expert_model_source;s->bundles.reserve(2048);
-    for(size_t i=0;i<n;++i){int d=fcntl(fds[i],F_DUPFD_CLOEXEC,3);if(d<0){ggml_expert_model_source_destroy(s);return nullptr;}struct stat st{};if(fstat(d,&st)){close(d);ggml_expert_model_source_destroy(s);return nullptr;}s->fds.push_back(d);s->sizes.push_back((uint64_t)st.st_size);++g_source_fds;}return s;
+    for(size_t i=0;i<n;++i){int d=fcntl(fds[i],F_DUPFD_CLOEXEC,3);if(d<0){ggml_expert_model_source_destroy(s);return nullptr;}struct stat st{};if(fstat(d,&st)){close(d);ggml_expert_model_source_destroy(s);return nullptr;}void*map=mmap(nullptr,(size_t)st.st_size,PROT_READ,MAP_PRIVATE,d,0);if(map==MAP_FAILED){close(d);ggml_expert_model_source_destroy(s);return nullptr;}s->fds.push_back(d);s->sizes.push_back((uint64_t)st.st_size);s->capture_maps.push_back(map);++g_source_fds;}return s;
 }
-void ggml_expert_model_source_destroy(ggml_expert_model_source*s){if(s){for(int fd:s->fds){close(fd);--g_source_fds;}for(const auto&kv:s->bundles){g_source_index-=sizeof(kv.first)+sizeof(model_bundle)+kv.second.parts.capacity()*sizeof(model_part);if(kv.second.hash_state){XXH3_freeState(kv.second.hash_state);g_source_hash_states-=sizeof(XXH3_state_t);}}delete s;}}
+void ggml_expert_model_source_destroy(ggml_expert_model_source*s){if(s){for(size_t i=0;i<s->capture_maps.size();++i)if(s->capture_maps[i])munmap(s->capture_maps[i],(size_t)s->sizes[i]);for(int fd:s->fds){close(fd);--g_source_fds;}for(const auto&kv:s->bundles){g_source_index-=sizeof(kv.first)+sizeof(model_bundle)+kv.second.parts.capacity()*sizeof(model_part);if(kv.second.hash_state){XXH3_freeState(kv.second.hash_state);g_source_hash_states-=sizeof(XXH3_state_t);}}delete s;}}
+int ggml_expert_model_source_add_bundle_ranges(ggml_expert_model_source*s,uint64_t owner,int64_t expert,const size_t fi[3],const uint64_t off[3],const size_t n[3]){
+ if(!s||!fi||!off||!n)return 0;
+ model_bundle b;XXH3_state_t*state=XXH3_createState();if(!state)return 0;g_source_hash_states+=sizeof(XXH3_state_t);if(XXH3_64bits_reset(state)!=XXH_OK){XXH3_freeState(state);g_source_hash_states-=sizeof(XXH3_state_t);return 0;}
+ for(int r=0;r<3;++r){if(fi[r]>=s->fds.size()||!s->capture_maps[fi[r]]||off[r]>s->sizes[fi[r]]||n[r]>s->sizes[fi[r]]-off[r]||!n[r]||XXH3_64bits_update(state,(const char*)s->capture_maps[fi[r]]+off[r],n[r])!=XXH_OK){XXH3_freeState(state);g_source_hash_states-=sizeof(XXH3_state_t);return 0;}b.parts.push_back({fi[r],off[r],n[r]});b.bytes+=n[r];}
+ b.xxh3=XXH3_64bits_digest(state);b.next_role=4;XXH3_freeState(state);g_source_hash_states-=sizeof(XXH3_state_t);std::lock_guard<std::mutex>l(s->mu);auto key=std::make_pair(owner,expert);auto ok=s->bundles.emplace(key,std::move(b)).second;if(ok){auto&i=s->bundles.find(key)->second;g_source_index+=sizeof(key)+sizeof(model_bundle)+i.parts.capacity()*sizeof(model_part);}return ok;
+}
+int ggml_expert_model_source_mark_range_hashed(ggml_expert_model_source*s,size_t fi,uint64_t off,size_t n){if(!s)return 0;{std::lock_guard<std::mutex>l(s->mu);s->hashed_ranges.emplace(fi,off,n);}s->range_cv.notify_all();return 1;}
+int ggml_expert_model_source_wait_release_range(ggml_expert_model_source*s,size_t fi,uint64_t off,size_t n){if(!s||fi>=s->capture_maps.size())return 0;{std::unique_lock<std::mutex>l(s->mu);s->range_cv.wait(l,[&]{return s->hashed_ranges.count({fi,off,n})!=0;});}const size_t page=(size_t)sysconf(_SC_PAGESIZE);const uint64_t begin=off&~(uint64_t)(page-1);const uint64_t end=(off+n+page-1)&~(uint64_t)(page-1);return madvise((char*)s->capture_maps[fi]+begin,(size_t)(end-begin),MADV_DONTNEED)==0;}
+const void*ggml_expert_model_source_capture_data(ggml_expert_model_source*s,size_t fi,uint64_t off,size_t n){if(!s||fi>=s->capture_maps.size()||!s->capture_maps[fi]||off>s->sizes[fi]||n>s->sizes[fi]-off)return nullptr;return(const char*)s->capture_maps[fi]+off;}
+int ggml_expert_model_source_finish_capture(ggml_expert_model_source*s){if(!s)return 0;std::lock_guard<std::mutex>l(s->mu);for(size_t i=0;i<s->capture_maps.size();++i)if(s->capture_maps[i]){if(munmap(s->capture_maps[i],(size_t)s->sizes[i]))return 0;s->capture_maps[i]=nullptr;}return 1;}
 int ggml_expert_model_source_add_part(ggml_expert_model_source*s,uint64_t owner,int64_t expert,int role,size_t fi,uint64_t off,size_t n,const void*data){
  if(!s||role<1||role>3||fi>=s->fds.size()||!data||!n)return 0;
  if(off>s->sizes[fi]||n>s->sizes[fi]-off)return 0;

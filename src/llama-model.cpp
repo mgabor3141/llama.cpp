@@ -1282,6 +1282,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         pimpl->expert_source = ggml_expert_model_source_create(source_fds.data(), source_fds.size());
         if (!pimpl->expert_source) throw std::runtime_error("failed to retain Expert Store GGUF source fds");
         ml.expert_store_source = pimpl->expert_source;
+        ml.start_expert_source_capture();
     }
     const auto & split_mode   = params.split_mode;
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
@@ -1828,6 +1829,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    if (ggml_expert_store_v2_enabled()) ml.finish_expert_source_capture();
     if (ggml_expert_store_v2_enabled() && !ggml_expert_store_registration_validate_model(this)) {
         throw std::runtime_error("expert-store tensors were not registered before graph creation");
     }
@@ -1835,13 +1837,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         int layer=-1,expert=-1;char which[16]{};if(sscanf(spec,"%d:%15s",&layer,which)!=2)throw std::runtime_error("bad expert-store device-copy test spec");
         const bool all=!strcmp(which,"*");if(!all)expert=atoi(which);
         pimpl->expert_store_test_copies.clear();pimpl->expert_store_test_copies.reserve((all?hparams.n_expert:1)*3);
-        for(int e=all?0:expert;e<=(all?hparams.n_expert-1:expert);++e){ggml_expert_store_pin pin{};if(!ggml_expert_store_pin_read(this,layer,e,&pin))throw std::runtime_error("failed to pin device-copy test source");void*parts[3]{};
+        for(int e=all?0:expert;e<=(all?(int)hparams.n_expert-1:expert);++e){ggml_expert_store_pin pin{};if(!ggml_expert_store_pin_read(this,layer,e,&pin))throw std::runtime_error("failed to pin device-copy test source");void*parts[3]{};
             for(int r=0;r<3;++r){pimpl->expert_store_test_copies.emplace_back(pin.part_bytes[r]);memcpy(pimpl->expert_store_test_copies.back().data(),pin.parts[r],pin.part_bytes[r]);parts[r]=pimpl->expert_store_test_copies.back().data();}
             ggml_expert_store_ticket ticket{};if(!ggml_expert_store_prepare_copy(this,layer,e,GGML_EXPERT_STORE_DEVICE,parts,&ticket)||!ggml_expert_store_publish_copy(this,&ticket)||!ggml_expert_store_unpin_read(this,&pin)||!ggml_expert_store_try_reclaim(this,layer,e))throw std::runtime_error("failed to publish device-copy test source");}
         fprintf(stderr,"M1_STOCK_DEVICE_COPY=%s\n",spec);
     }
     if (ggml_expert_store_v2_enabled() && getenv("LLAMA_EXPERT_STORE_VALIDATE_SOURCE")) { size_t validated=0;if(!ggml_expert_model_source_validate_all(pimpl->expert_source,&validated)||validated!=layers.size()*hparams.n_expert)throw std::runtime_error("expert source all-bundle validation failed");fprintf(stderr,"M1_SOURCE_BUNDLES_VALIDATED=%zu\n",validated); }
-    if (const char * audit=getenv("LLAMA_EXPERT_STORE_AUDIT_HOLE")) { int layer=-1,expert=-1;char which[16]{};if(sscanf(audit,"%d:%15s",&layer,which)!=2)throw std::runtime_error("bad expert-store audit hole");if(!strcmp(which,"*")){for(int e=0;e<hparams.n_expert;++e)if(!ggml_expert_store_audit_hole(this,layer,e))throw std::runtime_error("failed to install expert-store audit holes");}else{expert=atoi(which);if(!ggml_expert_store_audit_hole(this,layer,expert))throw std::runtime_error("failed to install expert-store audit hole");} }
+    if (const char * audit=getenv("LLAMA_EXPERT_STORE_AUDIT_HOLE")) { int layer=-1,expert=-1;char which[16]{};if(sscanf(audit,"%d:%15s",&layer,which)!=2)throw std::runtime_error("bad expert-store audit hole");if(!strcmp(which,"*")){for(int e=0;e<(int)hparams.n_expert;++e)if(!ggml_expert_store_audit_hole(this,layer,e))throw std::runtime_error("failed to install expert-store audit holes");}else{expert=atoi(which);if(!ggml_expert_store_audit_hole(this,layer,expert))throw std::runtime_error("failed to install expert-store audit hole");} }
 
     const char * static_mode =
         getenv("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE");

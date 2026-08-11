@@ -62,6 +62,11 @@ GGML_API int ggml_expert_source_read(struct ggml_expert_source * source, uint64_
 struct ggml_expert_model_source;
 GGML_API struct ggml_expert_model_source * ggml_expert_model_source_create(const int * fds, size_t n_files);
 GGML_API void ggml_expert_model_source_destroy(struct ggml_expert_model_source * source);
+GGML_API int ggml_expert_model_source_add_bundle_ranges(struct ggml_expert_model_source * source, uint64_t owner, int64_t expert, const size_t file_indices[3], const uint64_t offsets[3], const size_t bytes[3]);
+GGML_API int ggml_expert_model_source_mark_range_hashed(struct ggml_expert_model_source * source, size_t file_index, uint64_t offset, size_t bytes);
+GGML_API int ggml_expert_model_source_wait_release_range(struct ggml_expert_model_source * source, size_t file_index, uint64_t offset, size_t bytes);
+GGML_API const void * ggml_expert_model_source_capture_data(struct ggml_expert_model_source * source, size_t file_index, uint64_t offset, size_t bytes);
+GGML_API int ggml_expert_model_source_finish_capture(struct ggml_expert_model_source * source);
 GGML_API int ggml_expert_model_source_add_part(struct ggml_expert_model_source * source, uint64_t owner, int64_t expert,
         int role, size_t file_idx, uint64_t offset, size_t size, const void * first_read_data);
 GGML_API int ggml_expert_model_source_recovery_read(struct ggml_expert_model_source * source, uint64_t owner, int64_t expert,

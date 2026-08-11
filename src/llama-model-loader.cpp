@@ -1436,6 +1436,19 @@ private:
     std::mutex mu;std::condition_variable cv,done;std::deque<std::function<void()>>jobs;std::vector<std::thread>workers;size_t pending=0;bool stop=false;
 };
 
+void llama_model_loader::start_expert_source_capture() {
+    if(!expert_store_source||expert_source_capture.valid())return;
+    struct tensor_range { size_t fi=0;uint64_t off=0;size_t stride=0;int64_t experts=0;bool seen=false; };
+    std::map<int,std::array<tensor_range,3>> pending;
+    for(const auto&entry:weights_map){const auto&name=entry.first;int layer=-1;if(sscanf(name.c_str(),"blk.%d.ffn_",&layer)!=1)continue;int role=name.find("ffn_gate_exps")!=std::string::npos?0:name.find("ffn_up_exps")!=std::string::npos?1:name.find("ffn_down_exps")!=std::string::npos?2:-1;if(role<0)continue;const auto&w=entry.second;const auto*t=w.tensor;pending[layer][role]={w.idx,w.offs,t->nb[2],t->ne[2],true};}
+    std::vector<std::pair<int,std::array<tensor_range,3>>> work;for(const auto&e:pending){if(!e.second[0].seen||!e.second[1].seen||!e.second[2].seen)throw std::runtime_error("incomplete routed source range inventory");work.push_back(e);}auto*source=(ggml_expert_model_source*)expert_store_source;
+    expert_source_capture=std::async(std::launch::async,[source,work=std::move(work)]{std::atomic<size_t>next{0};std::atomic<bool>ok{true};std::vector<std::thread>threads;for(int i=0;i<8;++i)threads.emplace_back([&]{for(;;){size_t n=next++;if(n>=work.size())break;const int layer=work[n].first;for(int role=0;role<3;++role){const auto&r=work[n].second[role];for(int64_t e=0;e<r.experts;++e){const uint64_t off=r.off+e*r.stride;const void*data=ggml_expert_model_source_capture_data(source,r.fi,off,r.stride);if(!data||!ggml_expert_model_source_add_part(source,(uint64_t)layer,e,role+1,r.fi,off,r.stride,data))ok=false;}if(!ggml_expert_model_source_mark_range_hashed(source,r.fi,r.off,r.stride*r.experts))ok=false;}}});for(auto&t:threads)t.join();return ok.load();});
+}
+void llama_model_loader::finish_expert_source_capture() {
+    if(expert_source_capture.valid()&&!expert_source_capture.get())throw std::runtime_error("failed asynchronous routed bundle identity capture");
+    if(expert_store_source&&!ggml_expert_model_source_finish_capture((ggml_expert_model_source*)expert_store_source))throw std::runtime_error("failed to close routed bundle identity capture mapping");
+}
+
 bool llama_model_loader::load_all_data(
         struct ggml_context * ctx,
         llama_buf_map & bufs,
@@ -1453,18 +1466,12 @@ bool llama_model_loader::load_all_data(
     std::vector<no_init<uint8_t>> read_buf;
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
     size_t m1_store_seen=0;
-    std::unique_ptr<expert_hash_worker_pool> expert_hash_pool;
-    if (expert_store_source) expert_hash_pool.reset(new expert_hash_worker_pool(8));
     int64_t expert_read_us=0, expert_hash_us=0;
-    auto capture_expert_source = [&](ggml_tensor * cur, const llama_tensor_weight * weight, const void * identity_data) {
-        ggml_backend_buffer_t tensor_buffer = cur->view_src ? cur->view_src->buffer : cur->buffer;
-        if (!expert_store_source || !ggml_expert_store_is_buffer(tensor_buffer)) return;
-        ++m1_store_seen; int layer=-1; if(sscanf(cur->name,"blk.%d.ffn_",&layer)!=1||layer<0) throw std::runtime_error("store tensor has no routed layer identity");
-        const int role=strstr(cur->name,"ffn_gate_exps")?1:strstr(cur->name,"ffn_up_exps")?2:strstr(cur->name,"ffn_down_exps")?3:0;if(!role)throw std::runtime_error("unknown routed expert source role");
-        std::atomic<bool> source_hash_ok{true};const int64_t workers=std::min<int64_t>(8,cur->ne[2]),chunk=(cur->ne[2]+workers-1)/workers;const auto start=std::chrono::steady_clock::now();
-        for(int64_t worker=0;worker<workers;++worker){const int64_t begin=worker*chunk,end=std::min(cur->ne[2],begin+chunk);expert_hash_pool->submit([this,begin,end,cur,weight,layer,role,identity_data,&source_hash_ok]{for(int64_t expert=begin;expert<end;++expert)if(!ggml_expert_model_source_add_part((ggml_expert_model_source*)expert_store_source,(uint64_t)layer,expert,role,weight->idx,weight->offs+expert*cur->nb[2],cur->nb[2],(const char*)identity_data+expert*cur->nb[2]))source_hash_ok=false;});}
-        expert_hash_pool->wait();expert_hash_us+=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();if(!source_hash_ok)throw std::runtime_error("failed to capture routed bundle first-read identity");
+    auto capture_expert_source = [&](ggml_tensor * cur, const llama_tensor_weight *, const void *) {
+        ggml_backend_buffer_t tensor_buffer=cur->view_src?cur->view_src->buffer:cur->buffer;
+        if(expert_store_source&&ggml_expert_store_is_buffer(tensor_buffer))++m1_store_seen;
     };
+
 
     // 4 staging buffers for async uploads, each sized 1MB seems to be a good default for single NVMe drives.
     // NVMe raid configurations might require more / larger buffers.
@@ -1615,9 +1622,10 @@ bool llama_model_loader::load_all_data(
                 file->seek(weight->offs, SEEK_SET);
                 const auto expert_read_start = std::chrono::steady_clock::now();
                 if (ggml_expert_store_is_buffer(cur->buffer)) {
-                    read_buf.resize(n_size); file->read_raw(read_buf.data(), n_size);
-                    capture_expert_source(cur, weight, read_buf.data());
-                    ggml_backend_tensor_set(cur, read_buf.data(), 0, n_size);
+                    const void*source_data=ggml_expert_model_source_capture_data((ggml_expert_model_source*)expert_store_source,weight->idx,weight->offs,n_size);
+                    if(!source_data)throw std::runtime_error("routed tensor source mapping unavailable");
+                    capture_expert_source(cur,weight,source_data);ggml_backend_tensor_set(cur,source_data,0,n_size);
+                    if(!ggml_expert_model_source_wait_release_range((ggml_expert_model_source*)expert_store_source,weight->idx,weight->offs,n_size))throw std::runtime_error("failed to release hashed routed source range");
                 } else file->read_raw(cur->data, n_size);
                 expert_read_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-expert_read_start).count();
                 if (check_tensors) {

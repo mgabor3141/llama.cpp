@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstring>
+#include <future>
 #include <map>
 #include <stdexcept>
 #include <unordered_map>
@@ -92,6 +93,7 @@ struct llama_model_loader {
     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
     const llama_model_tensor_buft_override * tensor_buft_overrides;
     void * expert_store_source = nullptr;
+    std::future<bool> expert_source_capture;
 
     gguf_context_ptr metadata_ptr;
     struct gguf_context * metadata; // either metadata_ptr.get() or externally set
@@ -121,6 +123,9 @@ struct llama_model_loader {
     std::string first_tensor_moved_type_name;
     ggml_backend_buffer_type_t first_moved_from_buft = nullptr;
     ggml_backend_buffer_type_t first_moved_to_buft = nullptr;
+
+    void start_expert_source_capture();
+    void finish_expert_source_capture();
 
     llama_model_loader(
         struct gguf_context * metadata,

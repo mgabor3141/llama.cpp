@@ -11,5 +11,5 @@ grep -q "read plan pin failed\|failed to pin" "$root/$out/hole.err"
 LLAMA_EXPERT_STORE=1 "$root/$build/bin/m1-logits-dump" "$model" "$root/$out/canonical.bin" "$prompt" >/dev/null
 LLAMA_EXPERT_STORE=1 LLAMA_EXPERT_STORE_TEST_DEVICE_COPY=15:* "$root/$build/bin/m1-logits-dump" "$model" "$root/$out/device.bin" "$prompt" >/dev/null
 cmp "$root/$out/canonical.bin" "$root/$out/device.bin"
-sha256sum "$root/$out/"{canonical,device}.bin >"$root/$out/sha256.txt"
+(cd "$root/$out" && sha256sum canonical.bin device.bin >sha256.txt)
 echo "stock kernel hole loud-fail and device-location bitwise read: PASS"
