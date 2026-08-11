@@ -3,12 +3,14 @@
 #include "ggml-impl.h"
 #include "xxhash.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <climits>
 #include <cstring>
 #include <fcntl.h>
 #include <mutex>
+#include <map>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -120,3 +122,37 @@ ggml_expert_source * ggml_expert_source_open(const char * path){
 void ggml_expert_source_close(ggml_expert_source*s){if(s){close(s->fd);delete s;}}
 int ggml_expert_source_identity_get(const ggml_expert_source*s,ggml_expert_source_identity*out){if(!s||!out)return 0;*out=s->id;return 1;}
 int ggml_expert_source_read(ggml_expert_source*s,uint64_t off,void*dst,size_t n,uint64_t*h){if(!s||!dst||off>s->id.size||n>s->id.size-off)return 0;size_t done=0;while(done<n){ssize_t r=pread(s->fd,(char*)dst+done,n-done,(off_t)(off+done));if(r<=0)return 0;done+=(size_t)r;}if(h)*h=XXH3_64bits(dst,n);return 1;}
+
+struct model_part { size_t file_idx; uint64_t offset; size_t size; };
+struct model_bundle { std::vector<model_part> parts; uint64_t xxh3 = 0; size_t bytes = 0; };
+struct ggml_expert_model_source { std::vector<int> fds; std::map<std::pair<uint64_t,int64_t>,model_bundle> bundles; std::mutex mu; };
+static bool pread_full(int fd, uint64_t off, void * dst, size_t n) {
+    size_t done=0; while(done<n) { ssize_t r=pread(fd,(char*)dst+done,n-done,(off_t)(off+done)); if(r<=0)return false; done+=(size_t)r; } return true;
+}
+ggml_expert_model_source * ggml_expert_model_source_create(const int * fds,size_t n) {
+    if(!fds||!n)return nullptr; auto*s=new ggml_expert_model_source;
+    for(size_t i=0;i<n;++i){int d=fcntl(fds[i],F_DUPFD_CLOEXEC,3);if(d<0){ggml_expert_model_source_destroy(s);return nullptr;}s->fds.push_back(d);}return s;
+}
+void ggml_expert_model_source_destroy(ggml_expert_model_source*s){if(s){for(int fd:s->fds)close(fd);delete s;}}
+int ggml_expert_model_source_add_part(ggml_expert_model_source*s,uint64_t owner,int64_t expert,size_t fi,uint64_t off,size_t n,const void*data){
+    if(!s||fi>=s->fds.size()||!data||!n)return 0;struct stat st{};if(fstat(s->fds[fi],&st)||off>(uint64_t)st.st_size||n>(uint64_t)st.st_size-off)return 0;
+    std::lock_guard<std::mutex> l(s->mu);auto &b=s->bundles[{owner,expert}];b.parts.push_back({fi,off,n});b.bytes+=n;
+    XXH3_state_t *h=XXH3_createState();XXH3_64bits_reset(h);for(const auto&p:b.parts){if(&p==&b.parts.back())XXH3_64bits_update(h,data,n);else{std::vector<unsigned char>tmp(p.size);if(!pread_full(s->fds[p.file_idx],p.offset,tmp.data(),p.size)){XXH3_freeState(h);return 0;}XXH3_64bits_update(h,tmp.data(),tmp.size());}}b.xxh3=XXH3_64bits_digest(h);XXH3_freeState(h);return 1;
+}
+int ggml_expert_model_source_recovery_read(ggml_expert_model_source*s,uint64_t owner,int64_t expert,void*dst,size_t cap,size_t*out){
+    if(!s||!dst)return 0;std::lock_guard<std::mutex>l(s->mu);auto it=s->bundles.find({owner,expert});if(it==s->bundles.end()||cap<it->second.bytes)return 0;size_t at=0;
+    for(const auto&p:it->second.parts){if(!pread_full(s->fds[p.file_idx],p.offset,(char*)dst+at,p.size))return 0;at+=p.size;}uint64_t got=XXH3_64bits(dst,at);if(got!=it->second.xxh3){fprintf(stderr,"expert-store: recovery hash mismatch owner=%llu expert=%lld expected=%016llx got=%016llx\n",(unsigned long long)owner,(long long)expert,(unsigned long long)it->second.xxh3,(unsigned long long)got);return 0;}if(out)*out=at;return 1;
+}
+size_t ggml_expert_model_source_bundle_count(const ggml_expert_model_source*s){return s?s->bundles.size():0;}
+
+struct copy_obj { uint64_t id,generation; int tier; uint32_t pins; bool retired; void*loc; };
+struct copy_entry { uint64_t generation=1; uint64_t authority=0; void*canonical=nullptr; std::vector<copy_obj> copies; };
+struct ggml_expert_copy_store { std::mutex mu; std::map<uint64_t,copy_entry> entries; uint64_t next_id=1; };
+ggml_expert_copy_store*ggml_expert_copy_store_create(){return new ggml_expert_copy_store;}
+void ggml_expert_copy_store_destroy(ggml_expert_copy_store*s){delete s;}
+int ggml_expert_copy_store_register_host(ggml_expert_copy_store*s,uint64_t k,void*c){if(!s||!c)return 0;std::lock_guard<std::mutex>l(s->mu);if(s->entries.count(k))return 0;copy_entry e;e.canonical=c;e.authority=s->next_id;e.copies.push_back({s->next_id++,1,0,0,false,c});s->entries.emplace(k,std::move(e));return 1;}
+int ggml_expert_copy_store_pin(ggml_expert_copy_store*s,uint64_t k,ggml_expert_copy_pin*p){if(!s||!p)return 0;std::lock_guard<std::mutex>l(s->mu);auto it=s->entries.find(k);if(it==s->entries.end())return 0;for(auto&c:it->second.copies)if(c.id==it->second.authority&&!c.retired){++c.pins;*p={c.id,c.generation,c.tier};return 1;}return 0;}
+int ggml_expert_copy_store_unpin(ggml_expert_copy_store*s,uint64_t k,const ggml_expert_copy_pin*p){if(!s||!p)return 0;std::lock_guard<std::mutex>l(s->mu);auto it=s->entries.find(k);if(it==s->entries.end())return 0;for(auto&c:it->second.copies)if(c.id==p->copy_id&&c.generation==p->generation&&c.tier==p->tier&&c.pins){--c.pins;return 1;}return 0;}
+int ggml_expert_copy_store_publish_device(ggml_expert_copy_store*s,uint64_t k){if(!s)return 0;std::lock_guard<std::mutex>l(s->mu);auto it=s->entries.find(k);if(it==s->entries.end())return 0;auto&e=it->second;for(auto&c:e.copies)if(c.id==e.authority)c.retired=true;++e.generation;e.authority=s->next_id;e.copies.push_back({s->next_id++,e.generation,1,0,false,nullptr});return 1;}
+int ggml_expert_copy_store_try_demote_host(ggml_expert_copy_store*s,uint64_t k){if(!s)return 0;std::lock_guard<std::mutex>l(s->mu);auto it=s->entries.find(k);if(it==s->entries.end())return 0;auto&e=it->second;for(const auto&c:e.copies)if(c.tier==0&&c.retired&&c.pins)return 0;e.copies.erase(std::remove_if(e.copies.begin(),e.copies.end(),[](const copy_obj&c){return c.retired&&!c.pins;}),e.copies.end());for(auto&c:e.copies)if(c.id==e.authority)c.retired=true;++e.generation;e.authority=s->next_id;e.copies.push_back({s->next_id++,e.generation,0,0,false,e.canonical});return 1;}
+uint64_t ggml_expert_copy_store_generation(ggml_expert_copy_store*s,uint64_t k){if(!s)return 0;std::lock_guard<std::mutex>l(s->mu);auto it=s->entries.find(k);return it==s->entries.end()?0:it->second.generation;}

@@ -35,5 +35,23 @@ int main(){
     ggml_expert_store_registration_note(1);ok(ggml_expert_store_registration_complete()&&ggml_expert_store_registration_validate(),"registration completes before graph fence");ggml_backend_buffer_free(b2);ggml_free(c2);
     // A fence with matching zero is valid for non-store models.
     ggml_expert_store_registration_reset();ok(ggml_expert_store_registration_validate(),"zero-store registration fence passes");
+
+    // Review schedule: a generation-N HOST reader survives publication, and
+    // canonical HOST reuse is deferred rather than waited on.
+    char canonical[32]{};auto*cs=ggml_expert_copy_store_create();ok(ggml_expert_copy_store_register_host(cs,7,canonical),"register canonical host copy");
+    ggml_expert_copy_pin old{};ok(ggml_expert_copy_store_pin(cs,7,&old)&&old.tier==0&&old.generation==1,"pin generation-N host copy");
+    ok(ggml_expert_copy_store_publish_device(cs,7)&&ggml_expert_copy_store_generation(cs,7)==2,"publish new authoritative copy");
+    ok(!ggml_expert_copy_store_try_demote_host(cs,7),"demote deferred while retired canonical copy pinned");
+    ok(ggml_expert_copy_store_unpin(cs,7,&old),"generation-qualified old-copy unpin");
+    ok(ggml_expert_copy_store_try_demote_host(cs,7)&&ggml_expert_copy_store_generation(cs,7)==3,"canonical address reused only after drain");
+    ok(!ggml_expert_copy_store_unpin(cs,7,&old),"stale pin cannot affect replacement host copy");ggml_expert_copy_store_destroy(cs);
+
+    char split[]="/tmp/expert-split-XXXXXX";fd=mkstemp(split);const char part0[]="gate-part";const char part1[]="up-part";write(fd,part0,sizeof(part0));write(fd,part1,sizeof(part1));
+    int sfds[]={fd};auto*ms=ggml_expert_model_source_create(sfds,1);ok(ms,"create split-aware source");
+    ok(ggml_expert_model_source_add_part(ms,9,4,0,0,sizeof(part0),part0),"index/hash first bundle part");ok(ggml_expert_model_source_add_part(ms,9,4,0,sizeof(part0),sizeof(part1),part1),"index/hash second bundle part");
+    char recovered[64]{};size_t recovered_n=0;ok(ggml_expert_model_source_recovery_read(ms,9,4,recovered,sizeof(recovered),&recovered_n)&&recovered_n==sizeof(part0)+sizeof(part1),"verified recovery read");
+    char flip='X';pwrite(fd,&flip,1,sizeof(part0)+1);ok(!ggml_expert_model_source_recovery_read(ms,9,4,recovered,sizeof(recovered),&recovered_n),"tampered source rejected by load-time identity");
+    ggml_expert_model_source_destroy(ms);close(fd);unlink(split);
+
     fprintf(stderr,"Expert Store V2 tests: %s\n",fails?"FAILED":"OK");return fails?1:0;
 }
