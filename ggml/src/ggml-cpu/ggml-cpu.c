@@ -1595,6 +1595,13 @@ static void ggml_compute_forward_mul_mat_id_impl(
     int64_t       moe_cache_logical[MOE_CACHE_MAX_TOPK];
     const float * moe_cache_acts[MOE_CACHE_MAX_TOPK];
     float *       moe_cache_rows[MOE_CACHE_MAX_TOPK];
+    // A full logical planning chunk can arrive while up to 63 GPU rows are
+    // already packed. Keep that one-chunk lookahead private, then dispatch
+    // complete 64-row GPU waves without fragmenting sparse logical chunks.
+    int           moe_cache_wave_hits = 0;
+    int32_t       moe_cache_wave_slots[2*MOE_CACHE_MAX_TOPK];
+    const float * moe_cache_wave_acts[2*MOE_CACHE_MAX_TOPK];
+    float *       moe_cache_wave_rows[2*MOE_CACHE_MAX_TOPK];
 
     void * wdata_cur = params->wdata;
 
@@ -1784,33 +1791,50 @@ static void ggml_compute_forward_mul_mat_id_impl(
                     }
                 }
                 if (moe_provider_multiwave) {
-                    int wave_hits = 0;
-                    int32_t wave_slots[MOE_CACHE_MAX_TOPK];
-                    const float * wave_acts[MOE_CACHE_MAX_TOPK];
-                    float * wave_rows[MOE_CACHE_MAX_TOPK];
                     for (int index = 0; index < chunk; index++) {
                         if (provider_rows[index].location !=
                                 GGML_MOE_PROVIDER_ROW_GPU) {
                             continue;
                         }
+                        GGML_ASSERT(moe_cache_wave_hits <
+                            2*MOE_CACHE_MAX_TOPK);
                         const int64_t logical = first + index;
                         const int32_t token = (int32_t)(logical / n_ids);
                         const int32_t id = (int32_t)(logical % n_ids);
-                        wave_slots[wave_hits] = provider_rows[index].slot;
-                        wave_acts[wave_hits] =
+                        moe_cache_wave_slots[moe_cache_wave_hits] =
+                            provider_rows[index].slot;
+                        moe_cache_wave_acts[moe_cache_wave_hits] =
                             (const float *)((const char *)src1->data +
                                 (id % ne11)*nb11 + token*nb12);
-                        wave_rows[wave_hits] =
+                        moe_cache_wave_rows[moe_cache_wave_hits] =
                             (float *)((char *)dst->data + token*nb2 + id*nb1);
-                        wave_hits++;
+                        moe_cache_wave_hits++;
                     }
-                    if (wave_hits > 0 &&
-                        ggml_moe_cache.managed_wave(
-                            moe_cache_node, (int)type, ne00, ne01,
-                            wave_hits, wave_slots, wave_acts, wave_rows) !=
-                                GGML_MOE_PROVIDER_READY) {
-                        provider_shared->status = GGML_MOE_PROVIDER_ERROR;
-                        params->threadpool->ec = GGML_STATUS_FAILED;
+                    while (moe_cache_wave_hits >= MOE_CACHE_MAX_TOPK) {
+                        if (ggml_moe_cache.managed_wave(
+                                moe_cache_node, (int)type, ne00, ne01,
+                                MOE_CACHE_MAX_TOPK, moe_cache_wave_slots,
+                                moe_cache_wave_acts, moe_cache_wave_rows) !=
+                                    GGML_MOE_PROVIDER_READY) {
+                            provider_shared->status = GGML_MOE_PROVIDER_ERROR;
+                            params->threadpool->ec = GGML_STATUS_FAILED;
+                            break;
+                        }
+                        moe_cache_wave_hits -= MOE_CACHE_MAX_TOPK;
+                        memmove(moe_cache_wave_slots,
+                                moe_cache_wave_slots + MOE_CACHE_MAX_TOPK,
+                                (size_t)moe_cache_wave_hits *
+                                    sizeof(moe_cache_wave_slots[0]));
+                        memmove(moe_cache_wave_acts,
+                                moe_cache_wave_acts + MOE_CACHE_MAX_TOPK,
+                                (size_t)moe_cache_wave_hits *
+                                    sizeof(moe_cache_wave_acts[0]));
+                        memmove(moe_cache_wave_rows,
+                                moe_cache_wave_rows + MOE_CACHE_MAX_TOPK,
+                                (size_t)moe_cache_wave_hits *
+                                    sizeof(moe_cache_wave_rows[0]));
+                    }
+                    if (provider_shared->status == GGML_MOE_PROVIDER_ERROR) {
                         break;
                     }
                 }
@@ -1854,6 +1878,19 @@ static void ggml_compute_forward_mul_mat_id_impl(
                     break;
                 }
             }
+        }
+        if (provider_shared->status != GGML_MOE_PROVIDER_ERROR &&
+            moe_cache_node && moe_provider_multiwave &&
+            moe_cache_wave_hits > 0) {
+            if (ggml_moe_cache.managed_wave(
+                    moe_cache_node, (int)type, ne00, ne01,
+                    moe_cache_wave_hits, moe_cache_wave_slots,
+                    moe_cache_wave_acts, moe_cache_wave_rows) !=
+                        GGML_MOE_PROVIDER_READY) {
+                provider_shared->status = GGML_MOE_PROVIDER_ERROR;
+                params->threadpool->ec = GGML_STATUS_FAILED;
+            }
+            moe_cache_wave_hits = 0;
         }
         if (provider_shared->status != GGML_MOE_PROVIDER_ERROR &&
             moe_cache_node && moe_provider_multiwave &&

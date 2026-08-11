@@ -132,9 +132,11 @@ struct ggml_moe_cache_api {
             const int32_t * slot_idx, const float * const * act_rows);
     enum ggml_moe_provider_status (*managed_collect)(
             void * node, int n_hits, float * const * dst_rows, int64_t n_out);
-    // Dynamic-exclusive nodes process managed prompts in 64-row waves. All
-    // unpublished wave outputs share a cumulative 512 MiB transactional cap;
-    // exceeding it is graph-fatal. Outputs remain private until commit.
+    // Dynamic-exclusive planning remains in logical chunks of at most 64 rows;
+    // sparse GPU rows are packed across chunks into waves of at most 64 actual
+    // hits. Unpublished output grows geometrically under a cumulative 512 MiB
+    // provider-owned transaction cap; exceeding it is graph-fatal. Outputs
+    // and their original destinations remain private until commit.
     int (*managed_multiwave)(void * node);
     enum ggml_moe_provider_status (*managed_wave)(
             void * node, int wtype, int64_t n_in, int64_t n_out,

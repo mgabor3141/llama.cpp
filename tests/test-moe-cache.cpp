@@ -3707,12 +3707,14 @@ static bool run_static_released_row_boundaries(
         }
         fixture = {};
     };
+    boundary_fixture boundary8 = make_boundary(1, 8);
     boundary_fixture boundary64 = make_boundary(8, 8);
     boundary_fixture boundary72 = make_boundary(9, 8);
     boundary_fixture boundary128 = make_boundary(16, 8);
     boundary_fixture boundary129 = make_boundary(43, 3);
     test_graph qualification_graph = make_static_qualification_graph(
             cpu, up, gate, down, boundary64.acts, boundary64.ids);
+    ok &= boundary8.graph.graph && boundary8.graph.buffer;
     ok &= boundary64.graph.graph && boundary64.graph.buffer;
     ok &= boundary72.graph.graph && boundary72.graph.buffer;
     ok &= boundary128.graph.graph && boundary128.graph.buffer;
@@ -3898,8 +3900,26 @@ static bool run_static_released_row_boundaries(
                     phase_references[phase].size() * sizeof(float));
         }
     }
+    // Exactly four of every 128 logical rows target a phase-zero resident;
+    // the rest target a full-pool host miss. This deterministic 3.125% case
+    // crosses two logical 64-row chunks but must map every output exactly.
+    std::vector<int32_t> sparse128(128, 63);
+    for (size_t index = 0; index < sparse128.size(); index += 32) {
+        sparse128[index] = 0;
+    }
+    ggml_backend_tensor_set(boundary128.ids, sparse128.data(), 0,
+            sparse128.size() * sizeof(sparse128[0]));
+    std::vector<int32_t> sparse129(129, 63);
+    for (size_t index = 0; index < sparse129.size(); index += 32) {
+        sparse129[index] = 0;
+    }
+    ggml_backend_tensor_set(boundary129.ids, sparse129.data(), 0,
+            sparse129.size() * sizeof(sparse129[0]));
     std::vector<float> reference128(ggml_nelements(boundary128.graph.out));
     std::vector<float> reference129(ggml_nelements(boundary129.graph.out));
+    std::vector<std::vector<float>> decode_references(
+            8, std::vector<float>(ggml_nelements(boundary8.graph.out)));
+    int32_t decode_ids[8] = {};
     if (ok) {
         ok &= ggml_backend_graph_compute(cpu, boundary128.graph.graph) ==
             GGML_STATUS_SUCCESS;
@@ -3909,6 +3929,19 @@ static bool run_static_released_row_boundaries(
             GGML_STATUS_SUCCESS;
         ggml_backend_tensor_get(boundary129.graph.out, reference129.data(), 0,
                 reference129.size() * sizeof(float));
+        for (int phase = 0; phase < 8 && ok; phase++) {
+            const int base = phase * 8;
+            for (int index = 0; index < 8; index++) {
+                decode_ids[index] = base + index;
+            }
+            ggml_backend_tensor_set(boundary8.ids, decode_ids, 0,
+                    sizeof(decode_ids));
+            ok &= ggml_backend_graph_compute(cpu, boundary8.graph.graph) ==
+                GGML_STATUS_SUCCESS;
+            ggml_backend_tensor_get(boundary8.graph.out,
+                    decode_references[phase].data(), 0,
+                    decode_references[phase].size() * sizeof(float));
+        }
     }
     const bool teardown_fail_child =
         getenv("GGML_MOE_CACHE_TEST_TEARDOWN_FAIL_CHILD") != nullptr;
@@ -3946,6 +3979,7 @@ static bool run_static_released_row_boundaries(
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    bool sparse_mapping_ok = false;
     if (dynamic_ok) {
         ggml_backend_sched_reset(dynamic_scheduler);
         dynamic_ok &= ggml_backend_sched_alloc_graph(
@@ -3956,7 +3990,8 @@ static bool run_static_released_row_boundaries(
         std::vector<float> actual(reference128.size());
         ggml_backend_tensor_get(boundary128.graph.out, actual.data(), 0,
                 actual.size() * sizeof(float));
-        dynamic_ok &= compare_output(reference128, actual, 5e-4);
+        sparse_mapping_ok = compare_output(reference128, actual, 5e-4);
+        dynamic_ok &= sparse_mapping_ok;
     }
     if (dynamic_ok) {
         ggml_backend_sched_reset(dynamic_scheduler);
@@ -3969,6 +4004,33 @@ static bool run_static_released_row_boundaries(
         ggml_backend_tensor_get(boundary129.graph.out, actual.data(), 0,
                 actual.size() * sizeof(float));
         dynamic_ok &= compare_output(reference129, actual, 5e-4);
+    }
+    // The same full pool must remain replacement-free throughout prefill.
+    // A one-token decode phase then alternates disjoint expert sets and proves
+    // that normal LRU exchange resumes without changing numerical mapping.
+    if (dynamic_ok) {
+        ggml_backend_sched_reset(dynamic_scheduler);
+        dynamic_ok &= ggml_backend_sched_alloc_graph(
+                dynamic_scheduler, boundary8.graph.graph);
+        for (int phase = 0; dynamic_ok && phase < 160; phase++) {
+            const int side = phase % 8;
+            const int base = side * 8;
+            for (int index = 0; index < 8; index++) {
+                decode_ids[index] = base + index;
+            }
+            ggml_backend_tensor_set(boundary8.ids, decode_ids, 0,
+                    sizeof(decode_ids));
+            dynamic_ok &= ggml_backend_sched_graph_compute(
+                    dynamic_scheduler, boundary8.graph.graph) ==
+                GGML_STATUS_SUCCESS;
+            std::vector<float> actual(decode_references[side].size());
+            ggml_backend_tensor_get(boundary8.graph.out, actual.data(), 0,
+                    actual.size() * sizeof(float));
+            dynamic_ok &= compare_output(
+                    decode_references[side], actual, 5e-4);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
     }
     if (dynamic_ok) {
         ggml_moe_cache.invalidate(up->data, ggml_nbytes(up));
@@ -3991,6 +4053,22 @@ static bool run_static_released_row_boundaries(
     const std::string dynamic_log = capture.get();
     dynamic_ok &= max_field_value(dynamic_log, "exchanges=") >= 40;
     dynamic_ok &= max_field_value(dynamic_log, "failures=") == 0;
+    dynamic_ok &= max_field_value(dynamic_log, "prefill-exchanges=") == 0;
+    dynamic_ok &= max_field_value(dynamic_log, "prefill-admit=") > 0;
+    dynamic_ok &= max_field_value(dynamic_log, "prefill-hits=") > 0;
+    dynamic_ok &= max_field_value(dynamic_log, "logical-chunks=") >
+        max_field_value(dynamic_log, "packed-waves=");
+    dynamic_ok &= max_field_value(dynamic_log, "gpu-rows-max=") <= 64;
+    dynamic_ok &= max_field_value(dynamic_log, "transaction-reallocations=") <=
+        max_field_value(dynamic_log, "packed-waves=");
+    dynamic_ok &= max_field_value(dynamic_log, "transaction-copy-bytes=") <=
+        max_field_value(dynamic_log, "transaction-bytes=");
+    dynamic_ok &= max_field_value(dynamic_log, "dispatch-ns=") > 0;
+    dynamic_ok &= max_field_value(dynamic_log, "collect-ns=") > 0;
+    dynamic_ok &= max_field_value(dynamic_log, "planner-wait-ns=") > 0;
+    dynamic_ok &= max_field_value(dynamic_log, "exchange-d2h-ns=") > 0;
+    dynamic_ok &= max_field_value(dynamic_log, "exchange-h2d-ns=") > 0;
+    dynamic_ok &= max_field_value(dynamic_log, "exchange-checksum-ns=") > 0;
     const long long teardown_attempted =
         max_field_value(dynamic_log, "teardown-attempted=");
     const long long teardown_restored =
@@ -4032,6 +4110,12 @@ static bool run_static_released_row_boundaries(
     std::vector<float> dynamic_sentinel(
             ggml_nelements(boundary128.graph.out), 10423.5f);
     if (wave_failure_ok) {
+        std::vector<int32_t> dense128(128);
+        for (int index = 0; index < 128; index++) {
+            dense128[index] = index % 32;
+        }
+        ggml_backend_tensor_set(boundary128.ids, dense128.data(), 0,
+                dense128.size() * sizeof(dense128[0]));
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         ggml_backend_sched_reset(wave_failure_scheduler);
         wave_failure_ok &= ggml_backend_sched_alloc_graph(
@@ -4057,48 +4141,62 @@ static bool run_static_released_row_boundaries(
         set_env("GGML_CUDA_MOE_CACHE_QUEUE", "128");
         set_env("GGML_CUDA_MOE_CACHE_QUEUE_MB", "8");
         capture.clear();
+        const bool replacement_failure =
+            strcmp(stage, "dynamic-d2h") == 0 ||
+            strstr(stage, "dynamic-exchange-") != nullptr;
+        boundary_fixture & failure_fixture = replacement_failure
+            ? boundary8 : boundary64;
         ggml_backend_sched_t failure_scheduler = ggml_backend_sched_new(
                 backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
         bool setup = failure_scheduler && ggml_backend_sched_alloc_graph(
-                failure_scheduler, boundary64.graph.graph);
+                failure_scheduler, failure_fixture.graph.graph);
         const std::vector<float> out_sentinel(
-                ggml_nelements(boundary64.graph.out), 11123.5f);
+                ggml_nelements(failure_fixture.graph.out), 11123.5f);
         const std::vector<float> provider_sentinel(
-                ggml_nelements(boundary64.graph.provider_out), 11223.5f);
+                ggml_nelements(failure_fixture.graph.provider_out), 11223.5f);
         const std::vector<float> downstream_sentinel(
-                ggml_nelements(boundary64.graph.managed_stage_out), 11323.5f);
+                ggml_nelements(failure_fixture.graph.managed_stage_out), 11323.5f);
         bool saw_failure = false;
         bool sentinels_preserved = false;
         for (int phase = 0; setup && !saw_failure && phase < 160; phase++) {
-            const int base = (phase & 1) ? 32 : 0;
-            for (int index = 0; index < 64; index++) {
-                phase_ids[index] = base + index % 32;
+            if (replacement_failure) {
+                const int base = (phase % 8) * 8;
+                for (int index = 0; index < 8; index++) {
+                    decode_ids[index] = base + index;
+                }
+                ggml_backend_tensor_set(boundary8.ids, decode_ids, 0,
+                        sizeof(decode_ids));
+            } else {
+                const int base = (phase & 1) ? 32 : 0;
+                for (int index = 0; index < 64; index++) {
+                    phase_ids[index] = base + index % 32;
+                }
+                ggml_backend_tensor_set(boundary64.ids, phase_ids.data(), 0,
+                        phase_ids.size() * sizeof(phase_ids[0]));
             }
-            ggml_backend_tensor_set(boundary64.ids, phase_ids.data(), 0,
-                    phase_ids.size() * sizeof(phase_ids[0]));
-            ggml_backend_tensor_set(boundary64.graph.out,
+            ggml_backend_tensor_set(failure_fixture.graph.out,
                     out_sentinel.data(), 0,
                     out_sentinel.size() * sizeof(float));
-            ggml_backend_tensor_set(boundary64.graph.provider_out,
+            ggml_backend_tensor_set(failure_fixture.graph.provider_out,
                     provider_sentinel.data(), 0,
                     provider_sentinel.size() * sizeof(float));
-            ggml_backend_tensor_set(boundary64.graph.managed_stage_out,
+            ggml_backend_tensor_set(failure_fixture.graph.managed_stage_out,
                     downstream_sentinel.data(), 0,
                     downstream_sentinel.size() * sizeof(float));
             saw_failure = ggml_backend_sched_graph_compute(
-                    failure_scheduler, boundary64.graph.graph) !=
+                    failure_scheduler, failure_fixture.graph.graph) !=
                 GGML_STATUS_SUCCESS;
             if (saw_failure) {
                 std::vector<float> out_actual(out_sentinel.size());
                 std::vector<float> provider_actual(provider_sentinel.size());
                 std::vector<float> downstream_actual(downstream_sentinel.size());
-                ggml_backend_tensor_get(boundary64.graph.out,
+                ggml_backend_tensor_get(failure_fixture.graph.out,
                         out_actual.data(), 0,
                         out_actual.size() * sizeof(float));
-                ggml_backend_tensor_get(boundary64.graph.provider_out,
+                ggml_backend_tensor_get(failure_fixture.graph.provider_out,
                         provider_actual.data(), 0,
                         provider_actual.size() * sizeof(float));
-                ggml_backend_tensor_get(boundary64.graph.managed_stage_out,
+                ggml_backend_tensor_get(failure_fixture.graph.managed_stage_out,
                         downstream_actual.data(), 0,
                         downstream_actual.size() * sizeof(float));
                 // Earlier managed intermediates may have completed before an
@@ -4183,6 +4281,7 @@ static bool run_static_released_row_boundaries(
     free_boundary(boundary128);
     free_boundary(boundary72);
     free_boundary(boundary64);
+    free_boundary(boundary8);
     if (weight_buffer) {
         ggml_backend_buffer_free(weight_buffer);
     }
@@ -4197,6 +4296,8 @@ static bool run_static_released_row_boundaries(
             dynamic_ok ? "OK" : "FAIL");
     printf("cache-dynamic-multiwave-64-128-129: %s\n",
             dynamic_ok ? "OK" : "FAIL");
+    printf("cache-dynamic-sparse-hit-packing-3.125pct-mapping: %s\n",
+            sparse_mapping_ok ? "OK" : "FAIL");
     printf("cache-dynamic-later-wave-fail-closed: %s\n",
             wave_failure_ok ? "OK" : "FAIL");
     printf("cache-dynamic-failure-authority: %s\n",
@@ -4565,9 +4666,14 @@ int main(int argc, char ** argv) {
     ok &= dynamic_lru_order_ok;
     const bool dynamic_wave_cap_ok =
         ggml_moe_cache_test_dynamic_wave_cap() != 0;
-    printf("cache-dynamic-transaction-cap-512mib: %s\n",
+    printf("cache-dynamic-transaction-cap-linear-growth-512mib: %s\n",
             dynamic_wave_cap_ok ? "OK" : "FAIL");
     ok &= dynamic_wave_cap_ok;
+    const bool dynamic_prefill_phase_policy_ok =
+        ggml_moe_cache_test_dynamic_prefill_phase_policy() != 0;
+    printf("cache-dynamic-prefill-admit-no-replace-decode-lru: %s\n",
+            dynamic_prefill_phase_policy_ok ? "OK" : "FAIL");
+    ok &= dynamic_prefill_phase_policy_ok;
     const bool dynamic_device_isolation_ok =
         ggml_moe_cache_test_dynamic_device_isolation() != 0;
     printf("cache-dynamic-device-authority-isolation: %s\n",

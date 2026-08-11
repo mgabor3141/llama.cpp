@@ -22,6 +22,9 @@ import traceback
 import urllib.request
 
 MIB = 1 << 20
+# Preexisting huge pages at readiness are not attributable to measured
+# inference. Qualification permits at most one 2 MiB THP after readiness.
+ANON_HUGE_GROWTH_MAX = 2 * MIB
 OVERRIDES = (
     r"token_embd\.weight=CUDA1,"
     r"blk\.(30|34|38|42)\.ffn_(gate|up|down)_exps\.weight=CUDA0,"
@@ -211,6 +214,33 @@ def parse_devices(text):
     return result
 
 
+def parse_dynamic_path(text):
+    result = {}
+    fields = (
+        "logical_chunks", "packed_waves", "gpu_rows", "gpu_rows_max",
+        "transaction_reallocations", "transaction_bytes",
+        "transaction_copy_bytes", "prefill_admissions", "prefill_hits",
+        "prefill_exchange_skips", "prefill_exchanges", "exchange_d2h_ns",
+        "exchange_h2d_ns", "exchange_checksum_ns", "dispatch_ns",
+        "collect_ns", "planner_wait_ns")
+    pattern = re.compile(
+        r"CUDA(\d+) dynamic-path logical-chunks=(\d+) packed-waves=(\d+) "
+        r"gpu-rows=(\d+) gpu-rows-max=(\d+) transaction-reallocations=(\d+) "
+        r"transaction-bytes=(\d+) transaction-copy-bytes=(\d+) "
+        r"prefill-admissions=(\d+) prefill-hits=(\d+) "
+        r"prefill-exchange-skips=(\d+) prefill-exchanges=(\d+) "
+        r"exchange-d2h-ns=(\d+) exchange-h2d-ns=(\d+) "
+        r"exchange-checksum-ns=(\d+) dispatch-ns=(\d+) collect-ns=(\d+) "
+        r"planner-wait-ns=(\d+)")
+    for match in pattern.finditer(text):
+        values = [int(value) for value in match.groups()]
+        result[values[0]] = dict(zip(fields, values[1:]))
+    for value in result.values():
+        value["gpu_rows_per_wave"] = (value["gpu_rows"] /
+            value["packed_waves"] if value["packed_waves"] else 0.0)
+    return result
+
+
 def parse_teardown(text):
     values = [tuple(map(int, match)) for match in re.findall(
         r"CUDA(\d+) dynamic-exclusive teardown-attempted=(\d+) teardown-restored=(\d+) "
@@ -258,6 +288,7 @@ def run(args, label, dynamic, port):
     failure = None
     completion, probes, warmup = {}, [], {}
     readiness = warmed = finished = {}
+    readiness_sample_index = 0
     prompt_tokens = 0
     with (out / "server.log").open("wb") as log:
         process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -274,6 +305,7 @@ def run(args, label, dynamic, port):
         try:
             wait_ready(process, port, args.load_timeout)
             readiness = snapshot(process.pid, out, "readiness")
+            readiness_sample_index = len(samples)
             prompt, prompt_tokens = prompt_near(port, args.prompt_tokens)
             # Identical full-shape first-use qualification for both arms. This
             # compiles and executes the 4096-token graph before measurement.
@@ -312,6 +344,9 @@ def run(args, label, dynamic, port):
     text = (out / "server.log").read_text(errors="replace")
     if failure is None and process.returncode != 0:
         failure = {"type": "ServerExit", "message": f"server exit {process.returncode}"}
+    post_ready_samples = samples[readiness_sample_index:] or [readiness]
+    post_ready_anon_huge_peak = max(
+        (item.get("AnonHugePages", 0) for item in post_ready_samples), default=0)
     result = {
         "label": label, "dynamic": dynamic, "prompt_tokens": prompt_tokens,
         "warmup": warmup, "completion_tokens": completion.get("tokens", []),
@@ -325,8 +360,14 @@ def run(args, label, dynamic, port):
         "peak_swap": max((item.get("VmSwap", 0) for item in samples), default=0),
         "peak_anon_huge_pages": max(
             (item.get("AnonHugePages", 0) for item in samples), default=0),
+        "post_readiness_anon_huge_pages_peak": post_ready_anon_huge_peak,
+        "anon_huge_pages_growth_after_readiness": max(
+            0, post_ready_anon_huge_peak - readiness.get("AnonHugePages", 0)),
         "readiness": readiness, "measured_before": warmed,
         "measured_after": finished, "devices": parse_devices(text),
+        "dynamic_path": parse_dynamic_path(text),
+        "warmup_timings": warmup.get("timings", {}),
+        "measured_timings": completion.get("timings", {}),
         "teardown": parse_teardown(text),
         "worker_peak": max([int(value) for value in
             re.findall(r"worker-peak=(\d+)", text)] or [0]),
@@ -373,15 +414,15 @@ def validate_server(args, off, dynamic):
             errors.append(f"{item['label']}: measured read_bytes unavailable")
         if item["measured_major_fault_delta"] != 0:
             errors.append(f"{item['label']}: measured majflt={item['measured_major_fault_delta']}")
-        if item["peak_anon_huge_pages"] != 0:
-            errors.append(f"{item['label']}: AnonHugePages={item['peak_anon_huge_pages']}")
-        for point in ("measured_before", "measured_after"):
+        if item["anon_huge_pages_growth_after_readiness"] > ANON_HUGE_GROWTH_MAX:
+            errors.append(
+                f"{item['label']}: post-readiness AnonHugePages growth="
+                f"{item['anon_huge_pages_growth_after_readiness']}")
+        for point in ("readiness", "measured_before", "measured_after"):
             if item[point].get("THP_enabled") != 0:
                 errors.append(f"{item['label']}: {point} THP_enabled={item[point].get('THP_enabled')}")
     if len(dynamic["devices"]) != 4:
         errors.append("dynamic: missing four device summaries")
-    if sum(value["exchanges"] for value in dynamic["devices"].values()) < 1000:
-        errors.append("dynamic: fewer than 1000 exchanges")
     if any(value["capacity"] == 0 or value["failures"] != 0
            for value in dynamic["devices"].values()):
         errors.append("dynamic: zero capacity or authority failure")
@@ -391,6 +432,25 @@ def validate_server(args, off, dynamic):
         errors.append(f"dynamic: invalid teardown {dynamic['teardown']}")
     if dynamic["worker_peak"] < 2:
         errors.append("dynamic: independent workers never overlapped")
+    paths = dynamic.get("dynamic_path", {})
+    if len(paths) != 4:
+        errors.append("dynamic: missing four dynamic-path diagnostics")
+    for device, value in paths.items():
+        if value["logical_chunks"] <= 0 or value["packed_waves"] <= 0:
+            errors.append(f"dynamic CUDA{device}: no planned/packed work")
+        if value["gpu_rows_max"] > 64:
+            errors.append(f"dynamic CUDA{device}: packed wave exceeded 64 rows")
+        if value["transaction_reallocations"] > value["packed_waves"]:
+            errors.append(f"dynamic CUDA{device}: excessive transaction reallocations")
+        if value["transaction_copy_bytes"] > value["transaction_bytes"]:
+            errors.append(f"dynamic CUDA{device}: superlinear transaction copies")
+        if value["prefill_exchanges"] != 0:
+            errors.append(f"dynamic CUDA{device}: prefill exchanged a resident bundle")
+        if value["prefill_admissions"] <= 0 or value["prefill_hits"] <= 0:
+            errors.append(f"dynamic CUDA{device}: missing prefill admission/hit phase")
+        for timer in ("dispatch_ns", "collect_ns", "planner_wait_ns"):
+            if value[timer] <= 0:
+                errors.append(f"dynamic CUDA{device}: missing {timer} timing")
     if dynamic["steady_rss"] >= off["steady_rss"]:
         errors.append("dynamic: no RSS reduction")
     numerical, numerical_errors = compare_logit_probes(off, dynamic, args.logprob_atol)
@@ -402,6 +462,12 @@ def validate_server(args, off, dynamic):
         "dynamic_tokens": dynamic["completion_tokens"],
         "normalized_logit_tolerance": args.logprob_atol,
         "logit_differentials": numerical,
+        "phase_performance": {
+            item["label"]: {
+                "warmup_prefill": item["warmup_timings"],
+                "measured_prefill_and_decode": item["measured_timings"],
+            } for item in (off, dynamic)},
+        "dynamic_path": paths,
         "first_use_reported_separately": {
             item["label"]: {"read_bytes": item["first_use_read_bytes_delta"],
                             "major_faults": item["first_use_major_fault_delta"]}
@@ -504,6 +570,8 @@ def run_long_context(args):
     samples, stop = [], threading.Event()
     failure = None
     points, counts = {}, {}
+    result_10k, result_250k = {}, {}
+    readiness_sample_index = 0
     with (out / "server.log").open("wb") as log:
         process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
 
@@ -519,6 +587,7 @@ def run_long_context(args):
         try:
             wait_ready(process, args.port + 2, args.long_load_timeout)
             points["readiness"] = snapshot(process.pid, out, "readiness")
+            readiness_sample_index = len(samples)
             warm_prompt, counts["warmup"] = prompt_near(args.port + 2, 8064)
             prompt_10k, counts["prefill_10k"] = prompt_near(args.port + 2, 10000)
             prompt_250k, counts["prefill_250k"] = prompt_near(args.port + 2, 250000)
@@ -569,12 +638,18 @@ def run_long_context(args):
                 errors.append(f"{name}: measured reads={delta(points[end], points[start], 'read_bytes')}")
             if delta(points[end], points[start], "majflt") != 0:
                 errors.append(f"{name}: measured major faults={delta(points[end], points[start], 'majflt')}")
-        if any(points[name].get("THP_enabled") != 0 for name in required):
+        if any(points[name].get("THP_enabled") != 0
+               for name in ("readiness",) + required):
             errors.append("long context: THP opt-out absent")
     if max((item.get("VmSwap", 0) for item in samples), default=0) != 0:
         errors.append("long context: swap used")
-    if max((item.get("AnonHugePages", 0) for item in samples), default=0) != 0:
-        errors.append("long context: anonymous huge pages observed")
+    post_ready_samples = samples[readiness_sample_index:] or [points.get("readiness", {})]
+    post_ready_anon_peak = max(
+        (item.get("AnonHugePages", 0) for item in post_ready_samples), default=0)
+    anon_growth = max(0, post_ready_anon_peak -
+        points.get("readiness", {}).get("AnonHugePages", 0))
+    if anon_growth > ANON_HUGE_GROWTH_MAX:
+        errors.append(f"long context: post-readiness AnonHugePages growth={anon_growth}")
     if len(devices) != 4 or any(value["failures"] for value in devices.values()):
         errors.append("long context: invalid authority statistics")
     if len(teardown) != 4 or any(value["attempted"] != value["restored"] or
@@ -585,6 +660,10 @@ def run_long_context(args):
               "reserve_mib": args.long_reserve_mib,
               "tensor_split": args.long_tensor_split,
               "points": points, "devices": devices, "teardown": teardown,
+              "dynamic_path": parse_dynamic_path(text),
+              "timings": {"prefill_10k": result_10k.get("timings", {}),
+                          "prefill_250k": result_250k.get("timings", {})},
+              "anon_huge_pages_growth_after_readiness": anon_growth,
               "peak_rss": max((item.get("VmRSS", 0) for item in samples), default=0),
               "peak_swap": max((item.get("VmSwap", 0) for item in samples), default=0),
               "errors": errors, "passed": not errors}
