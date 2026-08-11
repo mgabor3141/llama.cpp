@@ -119,7 +119,8 @@ def run(args, label, dynamic, port):
     out.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env.update(CUDA_VISIBLE_DEVICES="0,1,2,3", GGML_CUDA_NO_PINNED="1",
-               GGML_CUDA_MOE_CACHE_RESERVE_MB=str(args.reserve_mib))
+               GGML_CUDA_MOE_CACHE_RESERVE_MB=str(args.reserve_mib),
+               GGML_CUDA_MOE_EXCLUSIVE_THP_DISABLE="1")
     env.pop("GGML_CUDA_MOE_EXPERT_STORE_STATIC_EXCLUSIVE", None)
     if dynamic:
         env["GGML_CUDA_MOE_EXPERT_STORE_DYNAMIC_EXCLUSIVE"] = "1"

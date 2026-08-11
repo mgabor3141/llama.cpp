@@ -1254,12 +1254,15 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         // 4 KiB inference transaction buffers and can invoke the global OOM
         // killer despite tens of GiB remaining. Scope the opt-out to this
         // explicitly requested process before model buffers are allocated.
-        if (dynamic_requested && prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0) {
+        const char * thp_env = getenv("GGML_CUDA_MOE_EXCLUSIVE_THP_DISABLE");
+        const bool thp_disable = dynamic_requested ||
+            (thp_env && strcmp(thp_env, "1") == 0);
+        if (thp_disable && prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0) {
             throw std::runtime_error(
-                "dynamic-exclusive MoE could not disable transparent huge pages");
+                "exclusive MoE qualification could not disable transparent huge pages");
         }
-        if (dynamic_requested) {
-            COM_INF("%s", "dynamic-exclusive MoE: transparent huge pages disabled for process allocations\n");
+        if (thp_disable) {
+            COM_INF("%s", "MoE qualification: transparent huge pages disabled for process allocations\n");
         }
 #endif
         if (params.n_parallel != 1) {
