@@ -1997,6 +1997,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
         memset(store_valid, 0, n_as);
         for (int expert = 0; expert < n_as; ++expert) if (matrix_row_counts[expert] > 0) {
             if (!ggml_expert_store_pin_tensor_read(src0, expert, &store_pins[expert], &store_roles[expert])) {
+                GGML_LOG_ERROR("expert-store: stock read plan pin failed for expert %d\n", expert);
                 provider_shared->status = GGML_MOE_PROVIDER_ERROR;
                 params->threadpool->ec = GGML_STATUS_FAILED;
                 break;
