@@ -1,0 +1,66 @@
+[
+  {
+    "workload": "a_code",
+    "trace_line_start_0based": 58,
+    "trace_line_end_exclusive": 34858,
+    "phase_rule": "n_tokens > 1 prefill; n_tokens == 1 decode (parallel=1, no speculative decoding)",
+    "usage": {
+      "completion_tokens": 1200,
+      "prompt_tokens": 1058,
+      "total_tokens": 2258,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "elapsed_s": 164.6106550693512,
+    "requested_max_tokens": 1200
+  },
+  {
+    "workload": "b_narrative",
+    "trace_line_start_0based": 34858,
+    "trace_line_end_exclusive": 69658,
+    "phase_rule": "n_tokens > 1 prefill; n_tokens == 1 decode (parallel=1, no speculative decoding)",
+    "usage": {
+      "completion_tokens": 1200,
+      "prompt_tokens": 706,
+      "total_tokens": 1906,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "elapsed_s": 159.01957201957703,
+    "requested_max_tokens": 1200
+  },
+  {
+    "workload": "c_agentic",
+    "trace_line_start_0based": 69658,
+    "trace_line_end_exclusive": 92858,
+    "phase_rule": "n_tokens > 1 prefill; n_tokens == 1 decode (parallel=1, no speculative decoding)",
+    "usage": {
+      "completion_tokens": 800,
+      "prompt_tokens": 660,
+      "total_tokens": 1460,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "elapsed_s": 109.9048080444336,
+    "requested_max_tokens": 800
+  },
+  {
+    "workload": "d_code2",
+    "trace_line_start_0based": 92858,
+    "trace_line_end_exclusive": 127658,
+    "phase_rule": "n_tokens > 1 prefill; n_tokens == 1 decode (parallel=1, no speculative decoding)",
+    "usage": {
+      "completion_tokens": 1200,
+      "prompt_tokens": 874,
+      "total_tokens": 2074,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "elapsed_s": 159.89944553375244,
+    "requested_max_tokens": 1200
+  }
+]
