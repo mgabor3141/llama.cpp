@@ -17,6 +17,7 @@
 #include "../ggml-expert-store-v2.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -75,6 +76,7 @@ struct es2_state {
 
     // stats
     long long nodes = 0, rows = 0, act_dedup = 0, refused_shape = 0;
+    double sync_wait_us = 0.0, enqueue_us = 0.0;
 };
 
 es2_state g_es2;
@@ -384,8 +386,10 @@ void es2_release(const void * model) {
         return;
     }
     cudaSetDevice(g_es2.device);
-    ES2_LOG("[expert-store-v2] M2 stats: nodes=%lld gpu_rows=%lld act_dedup=%lld shape_refusals=%lld\n",
-            g_es2.nodes, g_es2.rows, g_es2.act_dedup, g_es2.refused_shape);
+    ES2_LOG("[expert-store-v2] M2 stats: nodes=%lld gpu_rows=%lld act_dedup=%lld shape_refusals=%lld enqueue_us_mean=%.1f sync_wait_us_mean=%.1f\n",
+            g_es2.nodes, g_es2.rows, g_es2.act_dedup, g_es2.refused_shape,
+            g_es2.nodes ? g_es2.enqueue_us / g_es2.nodes : 0.0,
+            g_es2.nodes ? g_es2.sync_wait_us / g_es2.nodes : 0.0);
     es2_free_all_locked(g_es2);
     ES2_LOG("[expert-store-v2] M2 arena released\n");
 }
@@ -500,10 +504,12 @@ int es2_node_enqueue(void * node, int n_rows, const void * const * dev_parts, co
         s.fatal = true;
         return 0;
     }
+    const auto t0 = std::chrono::steady_clock::now();
     if (!es2_node_enqueue_impl(s, s.node_wtype, n_rows, dev_parts, acts)) {
         s.fatal = true;
         return 0;
     }
+    s.enqueue_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
     return 1;
 }
 
@@ -520,7 +526,9 @@ int es2_node_sync_scatter(void * node, int n_rows, float * const * dst_rows) {
         ok = false;
     }
     if (ok) {
+        const auto t0 = std::chrono::steady_clock::now();
         ok = es2_cuda_ok(cudaEventSynchronize(s.done), "done event sync");
+        s.sync_wait_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
     }
     if (ok) {
         for (int i = 0; i < n_rows; ++i) {
