@@ -4493,6 +4493,8 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                     fprintf(stderr, "ES2_TRACE layer=%d expert=%d n=%d\n", v2_layer, e, (int) matrix_row_counts[e]);
                 }
             }
+            // M3: phase-weighted heat + device-row hit counters (see ggml-cpu.c)
+            ggml_expert_store_m3_touch(store_pins, store_valid, matrix_row_counts, n_as);
             // M2 overlap partition (design r3 §5.1a): identical contract to the
             // stock coordinator in ggml-cpu.c. The device copies hold original-
             // format bytes (uploaded from the GGUF source), so the GPU set uses

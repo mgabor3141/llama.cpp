@@ -15,6 +15,28 @@
 #include "../ggml/src/ggml-backend-moe-cache.h"
 #include "../ggml/src/ggml-expert-store-v2.h"
 
+// Expert Store V2 M3: explicit decode-session + phase signal (design r3
+// §4.4, §7.2). Phase defaults to DECODE for n_tokens == 1; PREFILL/SPEC are
+// only ever set by the caller (never inferred from n_tokens > 1).
+namespace {
+struct es2_session_scope {
+    bool    active;
+    int32_t n_tokens = 0;
+    es2_session_scope(bool a, int32_t n) : active(a) {
+        if (!active) return;
+        if (n == 1) ggml_expert_store_set_phase(GGML_EXPERT_STORE_PHASE_DECODE);
+        n_tokens = n;
+        ggml_expert_store_session_enter(ggml_time_us());
+    }
+    void commit() {
+        if (active && ggml_expert_store_get_phase() == GGML_EXPERT_STORE_PHASE_DECODE) {
+            ggml_expert_store_commit_tokens(n_tokens);
+        }
+    }
+    ~es2_session_scope() { if (active) ggml_expert_store_session_leave(ggml_time_us()); }
+};
+}
+
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
@@ -1832,6 +1854,8 @@ int llama_context::decode(const llama_batch & batch_inp) {
     const auto & vocab   = model.vocab;
     const auto & hparams = model.hparams;
 
+    es2_session_scope es2_scope(ggml_expert_store_v2_enabled(), batch_inp.n_tokens);
+
     const int64_t n_vocab = vocab.n_tokens();
     const bool    mtp_embd = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && batch_inp.embd;
     const int64_t n_embd  = mtp_embd ? hparams.n_embd_out() : hparams.n_embd_inp();
@@ -2194,6 +2218,8 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();
+
+    es2_scope.commit();
 
     return 0;
 }

@@ -68,6 +68,14 @@ struct es2_state {
     cudaStream_t stream = nullptr;
     cudaEvent_t  done   = nullptr;
 
+    // M3 migration backend: low-priority migration stream (design §5.2), a
+    // free-slot list at bundle granularity, and the store-owned engine.
+    cudaStream_t mstream = nullptr;
+    std::vector<int64_t> free_slots;
+    ggml_expert_store_engine  * engine  = nullptr;
+    ggml_expert_store_policy  * policy  = nullptr;
+    ggml_expert_store_limiter * limiter = nullptr;
+
     // release-vs-live-node happens-before edge (review m2-tests HIGH 1)
     ggml_expert_store_lifecycle * lc = nullptr;
 
@@ -99,6 +107,8 @@ bool es2_cuda_ok(cudaError_t err, const char * what) {
 
 void es2_free_all_locked(es2_state & s) {
     if (s.stream)   { cudaStreamSynchronize(s.stream); }
+    if (s.mstream)  { cudaStreamSynchronize(s.mstream); cudaStreamDestroy(s.mstream); s.mstream = nullptr; }
+    s.free_slots.clear();
     if (s.done)     { cudaEventDestroy(s.done);   s.done = nullptr; }
     if (s.stream)   { cudaStreamDestroy(s.stream); s.stream = nullptr; }
     if (s.arena)    { cudaFree(s.arena);    s.arena = nullptr; }
@@ -133,6 +143,80 @@ std::map<std::pair<int32_t, int64_t>, double> es2_load_heat(const char * path) {
     }
     fclose(f);
     return heat;
+}
+
+// ---- M3 migrate hooks: slots + async copies on the migration stream ----
+// Called only from the engine worker thread (plus post_reserve/release under
+// the engine's stop ordering), so free_slots needs no extra lock.
+int es2_mig_slot_acquire(void * backend, void * dev_parts[3], void ** slot) {
+    es2_state & s = *(es2_state *) backend;
+    if (s.free_slots.empty()) return 0;
+    const int64_t idx = s.free_slots.back();
+    s.free_slots.pop_back();
+    char * base = s.arena + (size_t) idx * s.slot_stride;
+    for (int r = 0; r < 3; ++r) dev_parts[r] = base + s.role_off[r];
+    *slot = (void *) (intptr_t) (idx + 1);
+    return 1;
+}
+void es2_mig_slot_release(void * backend, void * slot) {
+    es2_state & s = *(es2_state *) backend;
+    const int64_t idx = (int64_t) (intptr_t) slot - 1;
+    if (idx >= 0 && idx < s.n_slots) s.free_slots.push_back(idx);
+}
+void * es2_mig_staging(void * backend, size_t * bytes) {
+    es2_state & s = *(es2_state *) backend;
+    *bytes = s.h_staging_bytes; // idle after the initial claim upload
+    return s.h_staging;
+}
+int es2_mig_h2d_begin(void * backend, void * slot, const void * staging, const size_t part_bytes[3], void ** op) {
+    es2_state & s = *(es2_state *) backend;
+    const int64_t idx = (int64_t) (intptr_t) slot - 1;
+    if (idx < 0 || idx >= s.n_slots || !es2_cuda_ok(cudaSetDevice(s.device), "mig set device")) return 0;
+    char * base = s.arena + (size_t) idx * s.slot_stride;
+    const char * st = (const char *) staging;
+    cudaEvent_t ev = nullptr;
+    if (!es2_cuda_ok(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "mig event")) return 0;
+    for (int r = 0; r < 3; ++r) {
+        if (part_bytes[r] > s.role_bytes[r] ||
+            !es2_cuda_ok(cudaMemcpyAsync(base + s.role_off[r], st, part_bytes[r], cudaMemcpyHostToDevice, s.mstream), "mig H2D")) {
+            cudaEventDestroy(ev);
+            return 0;
+        }
+        st += part_bytes[r];
+    }
+    if (!es2_cuda_ok(cudaEventRecord(ev, s.mstream), "mig H2D record")) { cudaEventDestroy(ev); return 0; }
+    *op = (void *) ev;
+    return 1;
+}
+int es2_mig_d2h_begin(void * backend, void * const dev_parts[3], const size_t part_bytes[3], void * staging, void ** op) {
+    es2_state & s = *(es2_state *) backend;
+    if (!es2_cuda_ok(cudaSetDevice(s.device), "mig set device")) return 0;
+    char * st = (char *) staging;
+    cudaEvent_t ev = nullptr;
+    if (!es2_cuda_ok(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "mig event")) return 0;
+    for (int r = 0; r < 3; ++r) {
+        if (!es2_cuda_ok(cudaMemcpyAsync(st, dev_parts[r], part_bytes[r], cudaMemcpyDeviceToHost, s.mstream), "mig D2H")) {
+            cudaEventDestroy(ev);
+            return 0;
+        }
+        st += part_bytes[r];
+    }
+    if (!es2_cuda_ok(cudaEventRecord(ev, s.mstream), "mig D2H record")) { cudaEventDestroy(ev); return 0; }
+    *op = (void *) ev;
+    return 1;
+}
+int es2_mig_poll(void * backend, void * op) {
+    (void) backend;
+    cudaEvent_t ev = (cudaEvent_t) op;
+    const cudaError_t err = cudaEventQuery(ev);
+    if (err == cudaErrorNotReady) return 0;
+    cudaEventDestroy(ev);
+    return err == cudaSuccess ? 1 : -1;
+}
+
+double es2_env_double(const char * name, double dflt) {
+    if (const char * e = getenv(name)) { const double v = atof(e); if (v > 0) return v; }
+    return dflt;
 }
 
 int es2_post_reserve(const void * model, int32_t n_layers, int64_t n_experts) {
@@ -214,7 +298,16 @@ int es2_post_reserve(const void * model, int32_t n_layers, int64_t n_experts) {
     s.slot_stride = stride;
 
     const int64_t per_layer = std::max<int64_t>(0, (int64_t) (coverage * (double) n_experts + 0.5));
-    const int64_t want_slots = (int64_t) n_layers * std::min<int64_t>(per_layer, n_experts);
+    const int64_t per_layer_arena = std::min<int64_t>(per_layer, n_experts);
+    // M3: the initial fill may cover fewer slots than the arena; the
+    // remainder forms the migration free list.
+    double init_cov = coverage;
+    if (const char * e = getenv("LLAMA_EXPERT_STORE_INITIAL_COVERAGE")) {
+        init_cov = std::min(atof(e) / 100.0, coverage);
+    }
+    const int64_t per_layer_init = std::max<int64_t>(0,
+        std::min<int64_t>((int64_t) (init_cov * (double) n_experts + 0.5), per_layer_arena));
+    const int64_t want_slots = (int64_t) n_layers * per_layer_arena;
     if (want_slots <= 0) {
         return 1;
     }
@@ -257,6 +350,16 @@ int es2_post_reserve(const void * model, int32_t n_layers, int64_t n_experts) {
         es2_free_all_locked(s);
         return 0;
     }
+    {
+        // migration stream at low priority: migration copies never order
+        // ahead of the compute stream's wave work (design §5.2)
+        int least = 0, greatest = 0;
+        cudaDeviceGetStreamPriorityRange(&least, &greatest);
+        if (!es2_cuda_ok(cudaStreamCreateWithPriority(&s.mstream, cudaStreamNonBlocking, least), "mig stream create")) {
+            es2_free_all_locked(s);
+            return 0;
+        }
+    }
     s.arena_bytes     = (size_t) want_slots * stride;
     s.h_staging_bytes = staging_bytes;
 
@@ -280,6 +383,7 @@ int es2_post_reserve(const void * model, int32_t n_layers, int64_t n_experts) {
     size_t staged = 0;
     long long uploaded_ok = 0;
     std::vector<ggml_expert_store_ticket> pending;            // prepared, unpublished
+    std::vector<int64_t> pending_slots;                       // arena slot per pending ticket
     std::vector<std::pair<int32_t, int64_t>> pending_keys;
     std::vector<size_t> pending_unsynced;                     // indices awaiting stream sync
     std::vector<std::pair<int32_t, int64_t>> published;       // rollback list
@@ -334,7 +438,7 @@ int es2_post_reserve(const void * model, int32_t n_layers, int64_t n_experts) {
                 return va > vb;
             });
         }
-        for (int64_t k = 0; k < per_layer && slot < want_slots; ++k, ++slot) {
+        for (int64_t k = 0; k < per_layer_init && slot < want_slots; ++k, ++slot) {
             const int64_t expert = order[k];
             // Original-format bundle bytes come from the persistent GGUF
             // source (verified against the first-read xxh3); the host arena
@@ -402,6 +506,7 @@ int es2_post_reserve(const void * model, int32_t n_layers, int64_t n_experts) {
             }
             pending_unsynced.push_back(txns.size() - 1);
             pending.push_back(ticket);
+            pending_slots.push_back(slot);
             pending_keys.push_back({layer, expert});
             uploaded_ok++;
         }
@@ -435,6 +540,65 @@ int es2_post_reserve(const void * model, int32_t n_layers, int64_t n_experts) {
         }
         published.push_back(pending_keys[i]);
     }
+
+    // M3: migration engine over the remaining free slots (opt-in). Failure
+    // here is fail-closed like any claim failure: published placement is
+    // rolled back and the context creation fails.
+    if (getenv("LLAMA_EXPERT_STORE_M3")) {
+        s.free_slots.clear();
+        for (int64_t i = want_slots - 1; i >= slot; --i) s.free_slots.push_back(i);
+        ggml_expert_store_policy_cfg pc;
+        ggml_expert_store_policy_cfg_default(&pc);
+        pc.n_layers          = n_layers;
+        pc.n_experts         = (int32_t) n_experts;
+        pc.slots_per_layer   = (int32_t) per_layer_arena;
+        pc.decay             = es2_env_double("LLAMA_EXPERT_STORE_M3_DECAY",  pc.decay);
+        pc.admit_margin      = es2_env_double("LLAMA_EXPERT_STORE_M3_MARGIN", pc.admit_margin);
+        pc.admit_delay       = (int64_t) es2_env_double("LLAMA_EXPERT_STORE_M3_DELAY", (double) pc.admit_delay);
+        pc.max_promote_delay = (int64_t) es2_env_double("LLAMA_EXPERT_STORE_M3_K",     (double) pc.max_promote_delay);
+        ggml_expert_store_limiter_cfg lc2;
+        ggml_expert_store_limiter_cfg_default(&lc2);
+        lc2.bytes_per_sec = es2_env_double("LLAMA_EXPERT_STORE_M3_BPS", lc2.bytes_per_sec);
+        ggml_expert_store_engine_cfg ec;
+        ggml_expert_store_engine_cfg_default(&ec);
+        ec.n_layers      = n_layers;
+        ec.n_experts     = (int32_t) n_experts;
+        ec.max_inflight  = (int32_t) es2_env_double("LLAMA_EXPERT_STORE_M3_INFLIGHT", (double) ec.max_inflight);
+        ec.churn_period  = (int64_t) es2_env_double("LLAMA_EXPERT_STORE_M3_CHURN_PERIOD",  0.0);
+        ec.churn_bundles = (int32_t) es2_env_double("LLAMA_EXPERT_STORE_M3_CHURN_BUNDLES", 0.0);
+        const ggml_expert_store_migrate_hooks mh = {
+            &s, es2_mig_slot_acquire, es2_mig_slot_release, es2_mig_staging,
+            es2_mig_h2d_begin, es2_mig_d2h_begin, es2_mig_poll,
+        };
+        s.policy  = ggml_expert_store_policy_create(&pc);
+        s.limiter = ggml_expert_store_limiter_create(&lc2);
+        s.engine  = (s.policy && s.limiter && source)
+            ? ggml_expert_store_engine_create(model, source, s.policy, s.limiter, &mh, &ec) : nullptr;
+        bool eng_ok = s.engine != nullptr;
+        for (size_t i = 0; eng_ok && i < pending_keys.size(); ++i) {
+            eng_ok = ggml_expert_store_engine_note_resident(s.engine,
+                pending_keys[i].first, (int32_t) pending_keys[i].second,
+                (void *) (intptr_t) (pending_slots[i] + 1)) != 0;
+        }
+        if (!eng_ok) {
+            ES2_LOG("[expert-store-v2] M3 engine creation failed, rolling back claim\n");
+            if (s.engine)  { ggml_expert_store_engine_free(s.engine); s.engine = nullptr; }
+            if (s.policy)  { ggml_expert_store_policy_free(s.policy); s.policy = nullptr; }
+            if (s.limiter) { ggml_expert_store_limiter_free(s.limiter); s.limiter = nullptr; }
+            pending.clear();
+            rollback();
+            return 0;
+        }
+        // heat warm start: reuse the M2 heat-file format/path (design §6.3)
+        if (const char * h = getenv("LLAMA_EXPERT_STORE_HEAT")) {
+            ggml_expert_store_policy_load(s.policy, h);
+        }
+        ggml_expert_store_engine_start(s.engine);
+        ggml_expert_store_m3_set_engine(s.engine);
+        ES2_LOG("[expert-store-v2] M3 engine: arena_slots=%" PRId64 " placed=%" PRId64 " free=%zu inflight_cap=%d churn=%lld/%d\n",
+                want_slots, slot, s.free_slots.size(), ec.max_inflight,
+                (long long) ec.churn_period, ec.churn_bundles);
+    }
     pending.clear();
 
     if (!s.lc) {
@@ -461,6 +625,37 @@ void es2_release(const void * model) {
         if (!g_es2.claimed || g_es2.model != model) {
             return;
         }
+    }
+    // M3: stop the migration engine before any teardown of the state its
+    // hooks touch (mstream, free_slots, staging). engine_free drains
+    // in-flight copies and pin drains bounded-ly.
+    if (g_es2.engine) {
+        ggml_expert_store_m3_set_engine(nullptr);
+        ggml_expert_store_engine_counters ec = {};
+        ggml_expert_store_engine_counters_get(g_es2.engine, &ec);
+        ggml_expert_store_limiter_counters lcnt = {};
+        ggml_expert_store_limiter_counters_get(g_es2.limiter, &lcnt);
+        int64_t rows_total = 0, rows_dev = 0;
+        ggml_expert_store_m3_hit_counters(&rows_total, &rows_dev);
+        ES2_LOG("[expert-store-v2] M3 stats: tokens=%lld promotes=%lld (forced=%lld) demotes_drop=%lld demotes_restore=%lld "
+                "rolled_back=%lld verify_fail=%lld deferred_drain=%lld deferred_limiter=%lld bytes_promoted=%lld bytes_demoted=%lld "
+                "numa_local=%lld numa_remote=%lld overdue_max=%lld limiter{adm=%lld ses=%lld win=%lld grd=%lld bud=%lld forced=%lld}\n",
+                (long long) ggml_expert_store_policy_tokens(g_es2.policy),
+                ec.promotes, ec.forced_promotes, ec.demotes_drop, ec.demotes_restore,
+                ec.rolled_back, ec.verify_fail, ec.deferred_drain, ec.deferred_limiter,
+                ec.bytes_promoted, ec.bytes_demoted, ec.bytes_local, ec.bytes_remote,
+                ggml_expert_store_policy_overdue_max(g_es2.policy),
+                lcnt.admitted, lcnt.refused_session, lcnt.refused_window, lcnt.refused_guard, lcnt.refused_budget, lcnt.forced);
+        if (const char * sp = getenv("LLAMA_EXPERT_STORE_HEAT_SAVE")) {
+            if (!ggml_expert_store_policy_save(g_es2.policy, sp)) {
+                ES2_LOG("[expert-store-v2] heat save to '%s' failed\n", sp);
+            } else {
+                ES2_LOG("[expert-store-v2] heat saved to '%s'\n", sp);
+            }
+        }
+        ggml_expert_store_engine_free(g_es2.engine);   g_es2.engine  = nullptr;
+        ggml_expert_store_policy_free(g_es2.policy);   g_es2.policy  = nullptr;
+        ggml_expert_store_limiter_free(g_es2.limiter); g_es2.limiter = nullptr;
     }
     // Block new nodes and wait for the in-flight node to end before touching
     // any state the node path uses (stream, event, rings, arena).

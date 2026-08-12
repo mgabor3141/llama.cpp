@@ -2036,6 +2036,12 @@ static void ggml_compute_forward_mul_mat_id_impl(
         }
     }
 
+    // M3: phase-weighted heat + device-row hit counters from the
+    // authoritative read plan (before admission may repin rows to host).
+    if (ith == 0 && store_managed && provider_shared->status != GGML_MOE_PROVIDER_ERROR) {
+        ggml_expert_store_m3_touch(store_pins, store_valid, matrix_row_counts, n_as);
+    }
+
     // M2 overlap partition (design r3 §5.1a): thread 0 snapshots pins,
     // partitions rows by placement under the measured admission rule,
     // enqueues the GPU set asynchronously on the store-owned stream, and

@@ -1,7 +1,9 @@
 #include "../ggml/src/ggml-expert-store-v2.h"
 #include "ggml.h"
 #include "gguf.h"
+#include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -227,5 +229,306 @@ int main(int argc,char**argv){
   x^=1;ok(pwrite(fd,&x,1,0)==1,"restore source byte");
   ok(ggml_expert_model_source_recovery_read(src,4,0,rr,sizeof(rr),&rn),"restored bundle recovers again");}
  ggml_expert_model_source_destroy(src);close(fd);unlink(path);
+
+ // ==== M3: rate limiter admission math (design r3 §4.4) ====
+ {
+  ggml_expert_store_limiter_cfg lc;ggml_expert_store_limiter_cfg_default(&lc);
+  ok(lc.w_decode==1&&lc.w_idle==4&&lc.guard_floor_us==2000,"limiter defaults per design (W=1 decode, W=4 idle, 2ms guard floor)");
+  lc.bytes_per_sec=100e6;lc.burst_bytes=2e6;lc.idle_after_us=250000;
+  auto*l=ggml_expert_store_limiter_create(&lc);ok(l!=nullptr,"limiter create");
+  int64_t t=1000000;
+  // build a 10ms decode cadence
+  for(int i=0;i<5;++i){ggml_expert_store_limiter_session_enter(l,t);ggml_expert_store_limiter_session_leave(l,t+2000);t+=10000;}
+  // no new transfer while a session is active
+  ggml_expert_store_limiter_session_enter(l,t);
+  ok(!ggml_expert_store_limiter_admit(l,t+100,0,1000000,100,0),"no issue while a graph session is active");
+  ggml_expert_store_limiter_session_leave(l,t+2000);
+  // right after leave: inside guard-safe window (predicted next enter at
+  // t+10ms, guard = max(2ms, ewma-copy)), a small copy is admitted
+  ok(ggml_expert_store_limiter_admit(l,t+2050,0,1000000,100,0),"admitted immediately after session leave");
+  // W = 1 while decode cadence is active
+  ok(!ggml_expert_store_limiter_admit(l,t+2060,0,1000000,100,0),"W=1 during decode: second in-flight refused");
+  ggml_expert_store_limiter_complete(l,0,1000000);
+  // guard interval: too close to the expected next session_enter
+  ok(!ggml_expert_store_limiter_admit(l,t+9500,0,1000000,3000,0),"guard interval refuses issue near expected next enter");
+  ggml_expert_store_limiter_counters cnts{};ggml_expert_store_limiter_counters_get(l,&cnts);
+  ok(cnts.refused_session==1&&cnts.refused_window==1&&cnts.refused_guard==1,"limiter refusal counters");
+  // idle windows: W rises to w_idle
+  t+=1000000; // > idle_after_us since the last enter
+  int got=0;for(int i=0;i<6;++i)got+=ggml_expert_store_limiter_admit(l,t,0,100000,100,0);
+  ok(got==4,"idle window admits exactly w_idle in-flight");
+  for(int i=0;i<got;++i)ggml_expert_store_limiter_complete(l,0,100000);
+  // byte budget: bucket exhaustion refuses, time refills
+  ok(!ggml_expert_store_limiter_admit(l,t,0,3000000,100,0),"burst budget refuses oversized issue");
+  int drained=0;while(ggml_expert_store_limiter_admit(l,t,0,500000,100,0)){ggml_expert_store_limiter_complete(l,0,500000);++drained;}
+  ok(drained>=2,"budget drains");
+  ggml_expert_store_limiter_counters_get(l,&cnts);ok(cnts.refused_budget>=2,"budget refusals counted");
+  ok(ggml_expert_store_limiter_admit(l,t+1000000,0,500000,100,0),"token bucket refills with time");
+  ggml_expert_store_limiter_complete(l,0,500000);
+  // forced (overdue) issue bypasses session/guard/budget but never the window
+  ggml_expert_store_limiter_session_enter(l,t+2000000);
+  ok(ggml_expert_store_limiter_admit(l,t+2000100,0,50000000,100,1),"forced issue bypasses session + budget");
+  ok(!ggml_expert_store_limiter_admit(l,t+2000100,0,1000,100,1),"forced issue still honors the in-flight window");
+  ggml_expert_store_limiter_complete(l,0,50000000);
+  ggml_expert_store_limiter_session_leave(l,t+2002000);
+  ggml_expert_store_limiter_free(l);
+ }
+
+ // ==== M3: heat/LRU policy with delayed admission (design r3 §6.5) ====
+ {
+  ggml_expert_store_policy_cfg pc;ggml_expert_store_policy_cfg_default(&pc);
+  ok(pc.w_decode>pc.w_spec&&pc.w_spec>pc.w_prefill,"phase weights: accepted decode > spec > prefill");
+  pc.n_layers=1;pc.n_experts=4;pc.slots_per_layer=2;pc.decay=0.5;pc.admit_margin=1.25;pc.admit_delay=3;pc.max_promote_delay=8;
+  auto*p=ggml_expert_store_policy_create(&pc);ok(p!=nullptr,"policy create");
+  // phase weighting
+  ggml_expert_store_policy_touch(p,0,0,10,GGML_EXPERT_STORE_PHASE_DECODE);
+  ggml_expert_store_policy_touch(p,0,1,10,GGML_EXPERT_STORE_PHASE_PREFILL);
+  ggml_expert_store_policy_touch(p,0,2,10,GGML_EXPERT_STORE_PHASE_SPEC);
+  ok(ggml_expert_store_policy_heat(p,0,0)==10.0&&ggml_expert_store_policy_heat(p,0,1)==2.5&&ggml_expert_store_policy_heat(p,0,2)==5.0,
+     "phase-weighted heat accumulation");
+  // decay per committed token
+  ggml_expert_store_policy_commit_tokens(p,1);
+  ok(ggml_expert_store_policy_heat(p,0,0)==5.0,"multiplicative decay per committed token");
+  ggml_expert_store_policy_commit_tokens(p,2);
+  ok(ggml_expert_store_policy_heat(p,0,0)==1.25,"decay compounds across tokens");
+  // free-capacity fill is immediate (no admission delay)
+  int32_t pr=-1,de=-1;int64_t over=-1;
+  ok(ggml_expert_store_policy_suggest(p,0,1,-1,&pr,&de,&over)&&pr==0&&de==-1,"free slots fill immediately with the hottest bundle");
+  ggml_expert_store_policy_set_resident(p,0,0,1);
+  ok(ggml_expert_store_policy_suggest(p,0,1,-1,&pr,&de,&over)&&pr==2&&de==-1,"second hottest fills the second slot");
+  ggml_expert_store_policy_set_resident(p,0,2,1);
+  // slots full: candidate must beat margin x victim for admit_delay tokens
+  ggml_expert_store_policy_touch(p,0,3,100,GGML_EXPERT_STORE_PHASE_DECODE);
+  ok(!ggml_expert_store_policy_suggest(p,0,0,-1,&pr,&de,&over),"eligible candidate is delayed (admission delay)");
+  ggml_expert_store_policy_commit_tokens(p,2);
+  ggml_expert_store_policy_touch(p,0,3,100,GGML_EXPERT_STORE_PHASE_DECODE);
+  ok(!ggml_expert_store_policy_suggest(p,0,0,-1,&pr,&de,&over),"still below the delay bound");
+  ggml_expert_store_policy_commit_tokens(p,1);
+  ggml_expert_store_policy_touch(p,0,3,100,GGML_EXPERT_STORE_PHASE_DECODE);
+  ok(ggml_expert_store_policy_suggest(p,0,0,-1,&pr,&de,&over)&&pr==3&&over==0,"promoted after admit_delay committed tokens");
+  // eviction = coldest resident; skip_demote excludes a pinned victim
+  double h0=ggml_expert_store_policy_heat(p,0,0),h2=ggml_expert_store_policy_heat(p,0,2);
+  const int32_t coldest=h0<=h2?0:2,other=h0<=h2?2:0;
+  ok(de==coldest,"eviction picks the coldest resident");
+  ok(ggml_expert_store_policy_suggest(p,0,0,coldest,&pr,&de,&over)&&de==other,"pinned victim skipped via skip_demote");
+  // overdue grows toward the K bound
+  ggml_expert_store_policy_commit_tokens(p,5);
+  ggml_expert_store_policy_touch(p,0,3,1000,GGML_EXPERT_STORE_PHASE_DECODE);
+  ok(ggml_expert_store_policy_suggest(p,0,0,-1,&pr,&de,&over)&&over==5,"overdue counts tokens beyond eligibility");
+  ok(ggml_expert_store_policy_overdue_max(p)>=5,"overdue high-water tracked");
+  // persistence roundtrip in the M2 heat-file format
+  char hp[]="/tmp/es2-heat-XXXXXX";int hfd=mkstemp(hp);close(hfd);
+  ok(ggml_expert_store_policy_save(p,hp),"heat save");
+  auto*p2=ggml_expert_store_policy_create(&pc);
+  ok(ggml_expert_store_policy_load(p2,hp)>0,"heat load");
+  bool same=true;for(int e2=0;e2<4;++e2)if(fabs(ggml_expert_store_policy_heat(p2,0,e2)-ggml_expert_store_policy_heat(p,0,e2))>1e-9)same=false;
+  ok(same,"heat persistence roundtrip preserves values");
+  {FILE*f=fopen(hp,"r");char line[64];bool fmt=fgets(line,sizeof(line),f)&&line[0]=='#';long a,b2;double h;
+   fmt=fmt&&fgets(line,sizeof(line),f)&&sscanf(line,"%ld %ld %lf",&a,&b2,&h)==3;fclose(f);
+   ok(fmt,"heat file uses the M2 static-placement format");}
+  unlink(hp);
+  ggml_expert_store_policy_free(p2);ggml_expert_store_policy_free(p);
+ }
+
+ // ==== M3: migration engine over fake copy hooks (design r3 §4.2) ====
+ {
+  // fake device backend: 8 slots x 3 parts x 32 B, async ops complete after
+  // one extra poll (exercises the pending path)
+  enum { M3NS=8, M3PART=32 };
+  struct m3fake {
+    std::vector<std::array<std::vector<unsigned char>,3>> slots;
+    std::vector<int> freel;
+    std::vector<unsigned char> staging;
+    struct fop{int ticks;};
+    int acquires=0,releases=0;
+  } fb;
+  fb.slots.resize(M3NS);
+  for(int i=M3NS-1;i>=0;--i){for(int r=0;r<3;++r)fb.slots[i][r].assign(M3PART,0);fb.freel.push_back(i);}
+  fb.staging.assign(1<<16,0);
+  ggml_expert_store_migrate_hooks mh{};
+  mh.backend=&fb;
+  mh.slot_acquire=[](void*b,void*parts[3],void**slot)->int{auto*f=(m3fake*)b;if(f->freel.empty())return 0;int i=f->freel.back();f->freel.pop_back();f->acquires++;for(int r=0;r<3;++r)parts[r]=f->slots[i][r].data();*slot=(void*)(intptr_t)(i+1);return 1;};
+  mh.slot_release=[](void*b,void*slot){auto*f=(m3fake*)b;f->releases++;f->freel.push_back((int)(intptr_t)slot-1);};
+  mh.staging=[](void*b,size_t*n)->void*{auto*f=(m3fake*)b;*n=f->staging.size();return f->staging.data();};
+  mh.h2d_begin=[](void*b,void*slot,const void*st,const size_t pb[3],void**op)->int{auto*f=(m3fake*)b;int i=(int)(intptr_t)slot-1;const char*s=(const char*)st;for(int r=0;r<3;++r){memcpy(f->slots[i][r].data(),s,pb[r]);s+=pb[r];}*op=new m3fake::fop{1};return 1;};
+  mh.d2h_begin=[](void*b,void*const dev[3],const size_t pb[3],void*st,void**op)->int{(void)b;char*d=(char*)st;for(int r=0;r<3;++r){memcpy(d,dev[r],pb[r]);d+=pb[r];}*op=new m3fake::fop{1};return 1;};
+  mh.poll=[](void*b,void*op)->int{(void)b;auto*f=(m3fake::fop*)op;if(f->ticks-->0)return 0;delete f;return 1;};
+
+  // model: 2 layers x 4 experts, byte-backed canonical parts; temp-file source
+  static unsigned char canon[2][4][3][M3PART];
+  int em=99;std::vector<int>ekeys(2*4*3);const void*etensors[2][4][3];
+  ok(ggml_expert_store_model_begin(&em),"engine model");
+  char sp2[]="/tmp/es2-src-XXXXXX";int sfd=mkstemp(sp2);
+  for(int l2=0;l2<2;++l2)for(int e2=0;e2<4;++e2){
+    int roles2[3]={1,2,3};void*cp[3];const void*tp[3];size_t bs[3]={M3PART,M3PART,M3PART};
+    for(int r=0;r<3;++r){
+      for(size_t i=0;i<M3PART;++i)canon[l2][e2][r][i]=(unsigned char)(l2*64+e2*16+r*4+i);
+      cp[r]=canon[l2][e2][r];tp[r]=&ekeys[(l2*4+e2)*3+r];etensors[l2][e2][r]=tp[r];
+      ggml_expert_store_expect_tensor(&em,tp[r]);
+    }
+    ok(ggml_expert_store_register_bundle(&em,l2,e2,roles2,tp,cp,bs,nullptr,nullptr),"engine bundle register");
+  }
+  ok(ggml_expert_store_registration_validate_model(&em),"engine fence");
+  // source file: bundles concatenated in registration order
+  for(int l2=0;l2<2;++l2)for(int e2=0;e2<4;++e2)for(int r=0;r<3;++r)
+    ok(write(sfd,canon[l2][e2][r],M3PART)==(ssize_t)M3PART,"source write");
+  int sfds2[]={sfd};auto*esrc=ggml_expert_model_source_create(sfds2,1);ok(esrc!=nullptr,"engine source");
+  uint64_t off2=0;
+  for(int l2=0;l2<2;++l2)for(int e2=0;e2<4;++e2)for(int r=0;r<3;++r){
+    ok(ggml_expert_model_source_add_part(esrc,(uint64_t)l2,e2,r+1,0,off2,M3PART,canon[l2][e2][r]),"source part");
+    off2+=M3PART;
+  }
+  uint64_t bh=0;ok(ggml_expert_model_source_bundle_hash(esrc,0,0,&bh)&&bh!=0,"bundle hash accessor");
+
+  ggml_expert_store_policy_cfg pc;ggml_expert_store_policy_cfg_default(&pc);
+  pc.n_layers=2;pc.n_experts=4;pc.slots_per_layer=2;pc.decay=0.9;pc.admit_delay=3;pc.max_promote_delay=64;
+  auto*pol=ggml_expert_store_policy_create(&pc);
+  ggml_expert_store_limiter_cfg lc;ggml_expert_store_limiter_cfg_default(&lc);
+  lc.bytes_per_sec=1e12;lc.burst_bytes=1e12;lc.guard_floor_us=0;
+  auto*lim=ggml_expert_store_limiter_create(&lc);
+  ggml_expert_store_engine_cfg ecg;ggml_expert_store_engine_cfg_default(&ecg);
+  ecg.n_layers=2;ecg.n_experts=4;ecg.max_inflight=2;
+  auto*eng=ggml_expert_store_engine_create(&em,esrc,pol,lim,&mh,&ecg);
+  ok(eng!=nullptr,"engine create");
+  int64_t t=1;auto step=[&](int n){int w=0;for(int i=0;i<n;++i){w+=ggml_expert_store_engine_step(eng,t);t+=10000;}return w;};
+  ggml_expert_store_engine_counters ec{};
+
+  // 1. free-capacity promotion of the hottest bundles (slot_txn ordered)
+  ggml_expert_store_policy_touch(pol,0,0,8,GGML_EXPERT_STORE_PHASE_DECODE);
+  ggml_expert_store_policy_touch(pol,0,1,6,GGML_EXPERT_STORE_PHASE_DECODE);
+  ggml_expert_store_policy_touch(pol,1,2,5,GGML_EXPERT_STORE_PHASE_DECODE);
+  step(6);
+  ok(ggml_expert_store_engine_resident(eng,0,0)&&ggml_expert_store_engine_resident(eng,0,1)&&ggml_expert_store_engine_resident(eng,1,2),
+     "hottest bundles promoted into free slots");
+  ggml_expert_store_engine_counters_get(eng,&ec);
+  ok(ec.promotes==3&&ec.verify_fail==0&&ec.rolled_back==0,"clean promotes");
+  // device bytes match the GGUF source bytes
+  {ggml_expert_store_pin dp{};ok(ggml_expert_store_pin_read(&em,0,0,&dp)&&dp.tier==GGML_EXPERT_STORE_DEVICE,"promoted authority is DEVICE");
+   bool bytes_ok=true;for(int r=0;r<3;++r)if(memcmp(dp.parts[r],canon[0][0][r],M3PART))bytes_ok=false;
+   ok(bytes_ok,"promoted device copy holds the source bundle bytes");
+   ggml_expert_store_pin hp2{};int hr=-1;
+   ok(ggml_expert_store_pin_tensor_read_tier(etensors[0][0][0],0,GGML_EXPERT_STORE_HOST,&hp2,&hr),"KEEP_HOST_COPY: host stays pinnable");
+   ggml_expert_store_unpin_read(&em,&hp2);ggml_expert_store_unpin_read(&em,&dp);}
+
+  // 2. failure injections fail closed with rollback (promote of (1,3))
+  ggml_expert_store_policy_touch(pol,1,3,4,GGML_EXPERT_STORE_PHASE_DECODE);
+  setenv("LLAMA_EXPERT_STORE_TEST_MIGRATE_FAIL_READ","1",1);step(2);
+  ggml_expert_store_engine_counters_get(eng,&ec);
+  ok(!ggml_expert_store_engine_resident(eng,1,3)&&ec.rolled_back>=1,"staging read failure rolls back");
+  unsetenv("LLAMA_EXPERT_STORE_TEST_MIGRATE_FAIL_READ");
+  long long rb=ec.rolled_back;
+  setenv("LLAMA_EXPERT_STORE_TEST_MIGRATE_FAIL_H2D","1",1);step(2);
+  ggml_expert_store_engine_counters_get(eng,&ec);
+  ok(!ggml_expert_store_engine_resident(eng,1,3)&&ec.rolled_back>rb,"H2D issue failure rolls back");
+  unsetenv("LLAMA_EXPERT_STORE_TEST_MIGRATE_FAIL_H2D");
+  setenv("LLAMA_EXPERT_STORE_TEST_MIGRATE_VERIFY_FAIL","1",1);step(4);
+  ggml_expert_store_engine_counters_get(eng,&ec);
+  ok(!ggml_expert_store_engine_resident(eng,1,3)&&ec.verify_fail>=1,"unverified completion rolls back and is counted");
+  unsetenv("LLAMA_EXPERT_STORE_TEST_MIGRATE_VERIFY_FAIL");
+  {ggml_expert_store_bundle_debug dbg{};
+   ok(ggml_expert_store_debug_bundle(&em,1,3,&dbg)&&dbg.authority_tier==GGML_EXPERT_STORE_HOST&&dbg.n_authority_live==1,
+      "rolled-back bundle keeps HOST authority");}
+  step(4);
+  ok(ggml_expert_store_engine_resident(eng,1,3),"same bundle promotes cleanly after injections clear");
+  ggml_expert_store_engine_counters_get(eng,&ec);
+  ok(ec.verify_fail==1,"no further verify failures");
+
+  // 3. delayed admission + eviction through the engine (layer 0)
+  ggml_expert_store_policy_commit_tokens(pol,50); // cool history
+  ggml_expert_store_policy_touch(pol,0,1,100,GGML_EXPERT_STORE_PHASE_DECODE); // keep (0,1) hot => (0,0) coldest
+  ggml_expert_store_policy_touch(pol,0,2,1000,GGML_EXPERT_STORE_PHASE_DECODE); // candidate
+  step(1);
+  ok(!ggml_expert_store_engine_resident(eng,0,2),"engine honors the admission delay");
+  ggml_expert_store_policy_commit_tokens(pol,3);
+  ggml_expert_store_policy_touch(pol,0,2,1000,GGML_EXPERT_STORE_PHASE_DECODE);
+  // pinned victim defers the demote (never blocks)
+  ggml_expert_store_pin vp{};int vr=-1;
+  ok(ggml_expert_store_pin_tensor_read_tier(etensors[0][0][0],0,GGML_EXPERT_STORE_DEVICE,&vp,&vr),"pin eviction victim (0,0)");
+  ggml_expert_store_engine_counters_get(eng,&ec);const long long defer0=ec.deferred_drain;
+  step(2);
+  ggml_expert_store_engine_counters_get(eng,&ec);
+  ok(ggml_expert_store_engine_resident(eng,0,0)&&ec.deferred_drain>defer0,"pinned victim demote deferred, not blocked");
+  ggml_expert_store_unpin_read(&em,&vp);
+  step(6);
+  ok(!ggml_expert_store_engine_resident(eng,0,0)&&ggml_expert_store_engine_resident(eng,0,2),
+     "after pin drain: coldest evicted (demote-by-drop), candidate promoted");
+  ggml_expert_store_engine_counters_get(eng,&ec);
+  ok(ec.demotes_drop>=1&&ec.verify_fail==1,"demote-by-drop counted, no new verify failures");
+
+  // 4. demote D2H restore honoring the canonical-address drain rule:
+  // manufacture a device-only bundle (retired host copy still pinned)
+  {
+   void*mslot=nullptr;void*mparts[3];
+   ok(mh.slot_acquire(&fb,mparts,&mslot),"manual slot acquire");
+   ggml_expert_store_pin oldhost{};
+   ok(ggml_expert_store_pin_read(&em,1,0,&oldhost)&&oldhost.tier==GGML_EXPERT_STORE_HOST,"pin host copy of (1,0)");
+   for(int r=0;r<3;++r)memcpy(mparts[r],canon[1][0][r],M3PART);
+   ggml_expert_store_ticket mt{};
+   ok(ggml_expert_store_prepare_copy(&em,1,0,GGML_EXPERT_STORE_DEVICE,mparts,&mt)&&ggml_expert_store_publish_copy(&em,&mt),
+      "plain device publish retires the host copy");
+   ok(ggml_expert_store_engine_note_resident(eng,1,0,mslot),"note manual residency");
+   // layer 1 now holds 3 residents (> quota 2): the hot non-resident (1,1)
+   // makes policy want a demote of the coldest resident (1,0), which has no
+   // live host copy => D2H restore; the retired host copy is still pinned
+   // => canonical drain defers the restore
+   ggml_expert_store_policy_touch(pol,1,2,50,GGML_EXPERT_STORE_PHASE_DECODE);
+   ggml_expert_store_policy_touch(pol,1,3,50,GGML_EXPERT_STORE_PHASE_DECODE);
+   ggml_expert_store_policy_touch(pol,1,1,80,GGML_EXPERT_STORE_PHASE_DECODE);
+   ggml_expert_store_policy_commit_tokens(pol,4);
+   ggml_expert_store_policy_touch(pol,1,1,80,GGML_EXPERT_STORE_PHASE_DECODE);
+   step(1); // observe candidacy
+   ggml_expert_store_policy_commit_tokens(pol,4);
+   ggml_expert_store_policy_touch(pol,1,1,80,GGML_EXPERT_STORE_PHASE_DECODE);
+   ggml_expert_store_engine_counters_get(eng,&ec);const long long defer1=ec.deferred_drain;
+   step(3);
+   ggml_expert_store_engine_counters_get(eng,&ec);
+   ok(ggml_expert_store_engine_resident(eng,1,0)&&ec.deferred_drain>defer1&&ec.demotes_restore==0,
+      "canonical-address drain defers the D2H restore while the retired host copy is pinned");
+   ggml_expert_store_unpin_read(&em,&oldhost);
+   // corrupt-D2H injection: verify fails, device stays authoritative
+   setenv("LLAMA_EXPERT_STORE_TEST_MIGRATE_CORRUPT_D2H","1",1);
+   step(4);
+   ggml_expert_store_engine_counters_get(eng,&ec);
+   ok(ggml_expert_store_engine_resident(eng,1,0)&&ec.verify_fail==2&&ec.demotes_restore==0,
+      "corrupted D2H detected: rollback keeps device authority (fail closed)");
+   unsetenv("LLAMA_EXPERT_STORE_TEST_MIGRATE_CORRUPT_D2H");
+   memset(canon[1][0][0],0,M3PART); // restore must rewrite the canonical bytes
+   step(8);
+   ggml_expert_store_engine_counters_get(eng,&ec);
+   ok(!ggml_expert_store_engine_resident(eng,1,0)&&ec.demotes_restore==1,"D2H restore demotes after drain");
+   bool restored=true;
+   for(size_t i=0;i<M3PART;++i)if(canon[1][0][0][i]!=(unsigned char)(1*64+0*16+0*4+i))restored=false;
+   ok(restored,"restore rewrote the canonical host bytes (verified against the load-time hash)");
+   ggml_expert_store_bundle_debug dbg{};
+   ok(ggml_expert_store_debug_bundle(&em,1,0,&dbg)&&dbg.authority_tier==GGML_EXPERT_STORE_HOST&&dbg.n_authority_live==1,
+      "restored bundle has HOST authority");
+   step(4); // pending_free drains the retired device copy and frees the slot
+   ggml_expert_store_engine_counters_get(eng,&ec);
+   ok(ec.pending_free==0,"retired device copy drained, slot reusable");
+  }
+
+  // 5. bounded in-flight window: flood candidates, in-flight never exceeds cap
+  ggml_expert_store_policy_commit_tokens(pol,10);
+  for(int e2=0;e2<4;++e2){ggml_expert_store_policy_touch(pol,0,e2,500+e2,GGML_EXPERT_STORE_PHASE_DECODE);ggml_expert_store_policy_touch(pol,1,e2,500+e2,GGML_EXPERT_STORE_PHASE_DECODE);}
+  ggml_expert_store_policy_commit_tokens(pol,10);
+  for(int e2=0;e2<4;++e2){ggml_expert_store_policy_touch(pol,0,e2,500+e2,GGML_EXPERT_STORE_PHASE_DECODE);ggml_expert_store_policy_touch(pol,1,e2,500+e2,GGML_EXPERT_STORE_PHASE_DECODE);}
+  bool window_ok=true;
+  for(int i=0;i<20;++i){ggml_expert_store_engine_step(eng,t);t+=10000;
+    ggml_expert_store_engine_counters_get(eng,&ec);if(ec.inflight>2)window_ok=false;}
+  ok(window_ok,"bounded in-flight migration window respected");
+  step(40);
+  ok(ggml_expert_store_engine_converged(eng),"desired map converges");
+  ggml_expert_store_engine_counters_get(eng,&ec);
+  ok(ec.verify_fail==2&&ec.bytes_local+ec.bytes_remote==ec.bytes_promoted+ec.bytes_demoted,
+     "NUMA byte classification covers all migrated bytes");
+  ok(ggml_expert_store_policy_overdue_max(pol)<pc.max_promote_delay,"no promotion exceeded the K bound");
+
+  ggml_expert_store_engine_free(eng);
+  ggml_expert_store_policy_free(pol);
+  ggml_expert_store_limiter_free(lim);
+  ggml_expert_model_source_destroy(esrc);close(sfd);unlink(sp2);
+  ggml_expert_store_model_end(&em);
+ }
+
  fprintf(stderr,"Expert Store V2 tests: %s\n",fails?"FAILED":"OK");return fails?1:0;
 }

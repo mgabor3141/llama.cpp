@@ -17,7 +17,13 @@
 #include "ggml-cpu.h"
 #include "ggml-backend.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <fcntl.h>
+#include <mutex>
+#include <thread>
+#include <unistd.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -47,6 +53,7 @@ struct fake_state {
     std::set<const void *> device_parts; // all valid fake device part pointers
 };
 static fake_state g_fake;
+static std::mutex g_fake_mu; // engine thread mutates device_parts during graphs
 
 static int fk_post_reserve(const void *, int32_t, int64_t) { return 1; }
 static void fk_release(const void *) {}
@@ -66,7 +73,8 @@ static int fk_enqueue(void * node, int n_rows, const void * const * parts, const
     g_fake.enqueues++;
     if (g_fake.fail_enqueue) return 0;
     for (int i = 0; i < n_rows; ++i) {
-        if (!g_fake.device_parts.count(parts[i])) {
+        bool known; { std::lock_guard<std::mutex> lk(g_fake_mu); known = g_fake.device_parts.count(parts[i]) != 0; }
+        if (!known) {
             fprintf(stderr, "FAIL: enqueue row %d references a non-device part\n", i);
             ++fails;
         }
@@ -354,6 +362,159 @@ int main() {
         ok(g_fake.enqueues == 0, "inactive hooks: no dispatch");
         reference(h, ids, 2, 3, ref);
         ok(close_all(out, ref), "inactive hooks: safety net repins host");
+        h.destroy();
+    }
+
+
+    // ==== M3: concurrent node execution during live migration (engine thread
+    // + real coordinator through the fake hooks; design r3 §4, §6.5) ====
+    {
+        harness h;
+        ok(h.init({}, {}), "m3 harness init (all host)");
+        // persistent source: pristine bundle bytes, one temp file
+        char sp[] = "/tmp/es2-coord-src-XXXXXX";
+        int sfd = mkstemp(sp);
+        const size_t part = (size_t) N_IN * N_OUT * sizeof(float);
+        for (int e = 0; e < (int) N_EXP; ++e)
+            for (int r = 0; r < 3; ++r)
+                ok(write(sfd, h.pristine[r].data() + (size_t) e * N_IN * N_OUT, part) == (ssize_t) part, "src write");
+        int sfds[] = { sfd };
+        ggml_expert_model_source * esrc = ggml_expert_model_source_create(sfds, 1);
+        ok(esrc != nullptr, "m3 source");
+        for (int e = 0; e < (int) N_EXP; ++e)
+            for (int r = 0; r < 3; ++r)
+                ok(ggml_expert_model_source_add_part(esrc, 0, e, r + 1, 0,
+                        (uint64_t) (e * 3 + r) * part, part,
+                        h.pristine[r].data() + (size_t) e * N_IN * N_OUT), "src part");
+        // fake migration backend: 6 slots; acquired parts become valid fake
+        // device pointers for the dispatch hooks
+        struct m3backend {
+            std::vector<std::array<std::vector<float>,3>> slots;
+            std::vector<int> freel;
+            std::vector<unsigned char> staging;
+            std::mutex mu;
+        };
+        static m3backend mb;
+        mb.slots.clear();mb.slots.resize(6);
+        mb.freel.clear();
+        for (int i = 5; i >= 0; --i) {
+            for (int r = 0; r < 3; ++r) mb.slots[i][r].assign((size_t) N_IN * N_OUT, 0.f);
+            mb.freel.push_back(i);
+        }
+        mb.staging.assign(256 * 1024, 0);
+        ggml_expert_store_migrate_hooks mh = {};
+        mh.backend = &mb;
+        mh.slot_acquire = [](void * b, void * parts[3], void ** slot) -> int {
+            auto * f = (m3backend *) b;
+            std::lock_guard<std::mutex> lk(f->mu);
+            if (f->freel.empty()) return 0;
+            const int i = f->freel.back(); f->freel.pop_back();
+            for (int r = 0; r < 3; ++r) parts[r] = f->slots[i][r].data();
+            {
+                std::lock_guard<std::mutex> dlk(g_fake_mu);
+                for (int r = 0; r < 3; ++r) g_fake.device_parts.insert(f->slots[i][r].data());
+            }
+            *slot = (void *) (intptr_t) (i + 1);
+            return 1;
+        };
+        mh.slot_release = [](void * b, void * slot) {
+            auto * f = (m3backend *) b;
+            std::lock_guard<std::mutex> lk(f->mu);
+            f->freel.push_back((int) (intptr_t) slot - 1);
+        };
+        mh.staging = [](void * b, size_t * n) -> void * {
+            auto * f = (m3backend *) b; *n = f->staging.size(); return f->staging.data();
+        };
+        mh.h2d_begin = [](void * b, void * slot, const void * st, const size_t pb[3], void ** op) -> int {
+            auto * f = (m3backend *) b;
+            std::lock_guard<std::mutex> lk(f->mu);
+            const int i = (int) (intptr_t) slot - 1;
+            const char * s = (const char *) st;
+            for (int r = 0; r < 3; ++r) { memcpy(f->slots[i][r].data(), s, pb[r]); s += pb[r]; }
+            *op = new int(1);
+            return 1;
+        };
+        mh.d2h_begin = [](void * b, void * const dev[3], const size_t pb[3], void * st, void ** op) -> int {
+            (void) b;
+            char * d = (char *) st;
+            for (int r = 0; r < 3; ++r) { memcpy(d, dev[r], pb[r]); d += pb[r]; }
+            *op = new int(1);
+            return 1;
+        };
+        mh.poll = [](void * b, void * op) -> int {
+            (void) b;
+            int * t = (int *) op;
+            if ((*t)-- > 0) return 0;
+            delete t;
+            return 1;
+        };
+        ggml_expert_store_policy_cfg pc;
+        ggml_expert_store_policy_cfg_default(&pc);
+        pc.n_layers = 1; pc.n_experts = (int32_t) N_EXP; pc.slots_per_layer = 4;
+        pc.decay = 0.98; pc.admit_delay = 2; pc.max_promote_delay = 512;
+        ggml_expert_store_policy * pol = ggml_expert_store_policy_create(&pc);
+        ggml_expert_store_limiter_cfg lcf;
+        ggml_expert_store_limiter_cfg_default(&lcf);
+        ggml_expert_store_limiter * lim = ggml_expert_store_limiter_create(&lcf);
+        ggml_expert_store_engine_cfg ecf;
+        ggml_expert_store_engine_cfg_default(&ecf);
+        ecf.n_layers = 1; ecf.n_experts = (int32_t) N_EXP; ecf.max_inflight = 2; ecf.cycle_us = 200;
+        ggml_expert_store_engine * eng = ggml_expert_store_engine_create(&h.model_key, esrc, pol, lim, &mh, &ecf);
+        ok(eng != nullptr, "m3 engine create");
+        ggml_expert_store_m3_set_engine(eng);   // coordinator heat plumbing live
+        ggml_expert_store_engine_start(eng);    // real worker thread
+        g_fake.on = true;
+        g_fake.pin_probe_expert = -1;
+        setenv("LLAMA_EXPERT_STORE_CPU_GBPS", "0.000001", 1); // force dispatch of device rows
+
+        auto run_phase = [&](const int base, const int iters, const char * what) -> int {
+            int correct = 0;
+            for (int it = 0; it < iters; ++it) {
+                std::vector<int32_t> ids = { base, base + 1, base + 2, base + 3 };
+                std::rotate(ids.begin(), ids.begin() + (it % 4), ids.end());
+                std::vector<std::vector<float>> out, ref;
+                if (run_graph(h, ids, 4, 1, out, 4) != GGML_STATUS_SUCCESS) {
+                    fprintf(stderr, "FAIL: %s graph %d failed\n", what, it); ++fails; break;
+                }
+                reference(h, ids, 4, 1, ref);
+                if (close_all(out, ref)) ++correct;
+                else { fprintf(stderr, "FAIL: %s output mismatch at %d\n", what, it); ++fails; break; }
+                ggml_expert_store_commit_tokens(1);
+                if (it % 8 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return correct;
+        };
+        auto resident_set = [&](int base) {
+            int n = 0;
+            for (int e = 0; e < 4; ++e) n += ggml_expert_store_engine_resident(eng, 0, base + e);
+            return n;
+        };
+        // phase A: workload on experts 0..3 -> engine promotes them under load
+        ok(run_phase(0, 250, "phase A") == 250, "phase A: every node correct during live migration");
+        ok(resident_set(0) == 4, "phase A: hot experts 0..3 promoted while nodes executed");
+        // phase B: workload shift flips heat -> placement churns and converges
+        ok(run_phase(4, 400, "phase B") == 400, "phase B: every node correct during churn");
+        ok(resident_set(4) == 4 && resident_set(0) == 0, "phase B: placement converged to the shifted workload");
+        ggml_expert_store_engine_stop(eng);
+        ggml_expert_store_m3_set_engine(nullptr);
+        ggml_expert_store_engine_counters ec = {};
+        ggml_expert_store_engine_counters_get(eng, &ec);
+        ok(ec.verify_fail == 0, "zero verify failures under concurrent execution");
+        ok(ec.promotes >= 8 && ec.demotes_drop >= 4, "real migration traffic (promotes + demotes)");
+        for (int e = 0; e < (int) N_EXP; ++e) {
+            ggml_expert_store_bundle_debug dbg = {};
+            ok(ggml_expert_store_debug_bundle(&h.model_key, 0, e, &dbg) &&
+               dbg.pins_total == 0 && dbg.n_authority_live == 1,
+               "authority/pin invariants hold after churn");
+        }
+        fprintf(stderr, "m3 coordinator churn: promotes=%lld demotes=%lld deferred_drain=%lld rolled_back=%lld\n",
+                ec.promotes, ec.demotes_drop + ec.demotes_restore, ec.deferred_drain, ec.rolled_back);
+        ggml_expert_store_engine_free(eng);
+        ggml_expert_store_policy_free(pol);
+        ggml_expert_store_limiter_free(lim);
+        ggml_expert_model_source_destroy(esrc);
+        close(sfd); unlink(sp);
+        g_fake.on = false;
         h.destroy();
     }
 
