@@ -5357,52 +5357,116 @@ static ggml_moe_provider_status moe_cache_managed_wave(
         void * opaque, int wtype, int64_t n_in, int64_t n_out,
         int n_hits, const int32_t * slot_indices,
         const float * const * act_rows, float * const * dst_rows) {
-    moe_cache_node * node = (moe_cache_node *) opaque;
-    if (!node || !node->session->config.dynamic_exclusive || n_hits <= 0 ||
-        n_hits > moe_cache_node_rows_max || !slot_indices || !act_rows || !dst_rows ||
-        node->wave_count != 0 || !moe_cache_dynamic_reserve_transaction(*node, n_hits, n_out)) {
-        if (node) moe_cache_dynamic_release_all_pins(*node);
+    moe_cache_node * node = (moe_cache_node *)opaque;
+    if (!node || !node->session->config.dynamic_exclusive || n_hits < 0 ||
+        n_hits > moe_cache_node_rows_max || n_out <= 0 ||
+        (n_hits > 0 && (!slot_indices || !act_rows || !dst_rows))) {
         return GGML_MOE_PROVIDER_ERROR;
     }
-    node->wave_count = 1;
-    node->wave_n_out = n_out;
+    if (n_hits == 0) {
+        return GGML_MOE_PROVIDER_READY;
+    }
+    if ((node->wave_n_out != 0 && node->wave_n_out != n_out) ||
+        !moe_cache_dynamic_reserve_transaction(
+            *node, (size_t)n_hits, (size_t)n_out)) {
+        moe_cache_dynamic_release_all_pins(*node);
+        return GGML_MOE_PROVIDER_ERROR;
+    }
+    node->wave_count++;
+    if ((node->wave_count == 2 &&
+         moe_cache_fail(*node->session, "dynamic-wave-2")) ||
+        moe_cache_fail(*node->session, "dynamic-wave")) {
+        moe_cache_dynamic_release_all_pins(*node);
+        return GGML_MOE_PROVIDER_ERROR;
+    }
+    const size_t value_begin = node->wave_values.size();
+    const size_t destination_begin = node->wave_destinations.size();
+    const size_t value_count = (size_t)n_hits * n_out;
+    float * temporary[moe_cache_node_rows_max];
     try {
-        node->wave_values.resize((size_t)n_hits * n_out);
-        node->wave_destinations.assign(dst_rows, dst_rows + n_hits);
+        if (node->wave_count == 2 &&
+            moe_cache_fail(*node->session, "dynamic-wave-values-alloc")) {
+            throw std::bad_alloc();
+        }
+        node->wave_values.resize(value_begin + value_count);
     } catch (...) {
-        moe_cache_dynamic_release_all_pins(*node);
+        moe_cache_dynamic_rollback_wave(*node, value_begin, destination_begin);
         return GGML_MOE_PROVIDER_ERROR;
     }
-    // Dispatch only enqueues H2D + kernels. Collection is deliberately deferred
-    // until commit after the CPU row barrier.
-    if (moe_cache_managed_dispatch(opaque, wtype, n_in, n_out, n_hits,
-            slot_indices, act_rows) != GGML_MOE_PROVIDER_READY) {
-        moe_cache_dynamic_release_all_pins(*node);
+    for (int index = 0; index < n_hits; index++) {
+        temporary[index] = node->wave_values.data() + value_begin +
+            (size_t)index * n_out;
+    }
+    bool ok = moe_cache_managed_dispatch(
+            opaque, wtype, n_in, n_out, n_hits,
+            slot_indices, act_rows) == GGML_MOE_PROVIDER_READY;
+    if (ok) {
+        ok = moe_cache_managed_collect(
+                opaque, n_hits, temporary, n_out) ==
+            GGML_MOE_PROVIDER_READY;
+    }
+    {
+        std::lock_guard<std::mutex> lock(node->session->mu);
+        const int consumed = ok ? n_hits : node->n_pins;
+        for (int index = 0; index < consumed; index++) {
+            const moe_cache_pin & pin = node->pins[index];
+            if (pin.pool && pin.slot >= 0 && pin.slot < pin.pool->n_slots) {
+                moe_cache_slot_unpin(
+                        *node->session, *pin.pool,
+                        pin.pool->slots[pin.slot]);
+            }
+        }
+        if (ok) {
+            node->n_pins -= consumed;
+            memmove(node->pins, node->pins + consumed,
+                    (size_t)node->n_pins * sizeof(node->pins[0]));
+            node->device->packed_waves++;
+            node->device->packed_gpu_rows += n_hits;
+            node->device->packed_gpu_rows_max = std::max<long long>(
+                node->device->packed_gpu_rows_max, n_hits);
+        } else {
+            node->n_pins = 0;
+        }
+    }
+    if (!ok) {
+        moe_cache_dynamic_rollback_wave(*node, value_begin, destination_begin);
         return GGML_MOE_PROVIDER_ERROR;
     }
-    node->wave_dispatched_hits = n_hits;
+    try {
+        if (node->wave_count == 2 &&
+            moe_cache_fail(*node->session, "dynamic-wave-destinations-alloc")) {
+            throw std::bad_alloc();
+        }
+        node->wave_destinations.insert(
+                node->wave_destinations.end(), dst_rows, dst_rows + n_hits);
+    } catch (...) {
+        moe_cache_dynamic_rollback_wave(*node, value_begin, destination_begin);
+        return GGML_MOE_PROVIDER_ERROR;
+    }
+    node->wave_n_out = n_out;
     return GGML_MOE_PROVIDER_READY;
 }
 
 static ggml_moe_provider_status moe_cache_managed_wave_commit(void * opaque) {
-    moe_cache_node * node = (moe_cache_node *) opaque;
-    if (!node || node->wave_committed || node->wave_count != 1 ||
-        moe_cache_fail(*node->session, "dynamic-wave-commit")) return GGML_MOE_PROVIDER_ERROR;
-    float * rows[moe_cache_node_rows_max];
-    for (size_t i = 0; i < node->wave_destinations.size(); ++i) {
-        if (!node->wave_destinations[i]) return GGML_MOE_PROVIDER_ERROR;
-        rows[i] = node->wave_values.data() + i * (size_t)node->wave_n_out;
+    moe_cache_node * node = (moe_cache_node *)opaque;
+    if (!node || !node->session->config.dynamic_exclusive ||
+        node->wave_committed || node->wave_n_out < 0 ||
+        node->wave_values.size() != node->wave_destinations.size() *
+            (size_t)node->wave_n_out ||
+        moe_cache_fail(*node->session, "dynamic-wave-commit")) {
+        return GGML_MOE_PROVIDER_ERROR;
     }
-    const bool ok = moe_cache_managed_collect(node, (int)node->wave_destinations.size(),
-            rows, node->wave_n_out) == GGML_MOE_PROVIDER_READY;
-    if (!ok) { moe_cache_dynamic_release_all_pins(*node); return GGML_MOE_PROVIDER_ERROR; }
-    for (size_t i = 0; i < node->wave_destinations.size(); ++i)
-        memcpy(node->wave_destinations[i], rows[i], (size_t)node->wave_n_out * sizeof(float));
-    moe_cache_dynamic_release_all_pins(*node);
+    for (size_t index = 0; index < node->wave_destinations.size(); index++) {
+        if (!node->wave_destinations[index]) {
+            return GGML_MOE_PROVIDER_ERROR;
+        }
+    }
+    for (size_t index = 0; index < node->wave_destinations.size(); index++) {
+        memcpy(node->wave_destinations[index],
+                node->wave_values.data() + index * (size_t)node->wave_n_out,
+                (size_t)node->wave_n_out * sizeof(float));
+    }
     node->wave_committed = true;
-    node->device->packed_waves++;
-    node->device->packed_gpu_rows += node->wave_destinations.size();
-    node->device->packed_gpu_rows_max = std::max<long long>(node->device->packed_gpu_rows_max, node->wave_destinations.size());
     return GGML_MOE_PROVIDER_READY;
 }
 

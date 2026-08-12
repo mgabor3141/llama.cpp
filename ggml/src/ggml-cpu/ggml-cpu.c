@@ -1894,6 +1894,13 @@ static void ggml_compute_forward_mul_mat_id_impl(
             moe_cache_wave_hits = 0;
         }
         if (provider_shared->status != GGML_MOE_PROVIDER_ERROR &&
+            moe_cache_node && moe_provider_multiwave &&
+            ggml_moe_cache.managed_wave_commit(moe_cache_node) !=
+                GGML_MOE_PROVIDER_READY) {
+            provider_shared->status = GGML_MOE_PROVIDER_ERROR;
+            params->threadpool->ec = GGML_STATUS_FAILED;
+        }
+        if (provider_shared->status != GGML_MOE_PROVIDER_ERROR &&
             moe_cache_node && !moe_provider_multiwave &&
             moe_cache_n_hits > 0) {
             const bool accepted = moe_provider_managed
@@ -2090,12 +2097,6 @@ static void ggml_compute_forward_mul_mat_id_impl(
     // releases the operation/source token. Other threads then wait until GPU
     // collection/fallback and end are complete.
     ggml_barrier(params->threadpool);
-    if (ith == 0 && moe_cache_node && moe_provider_multiwave &&
-        ggml_moe_cache.managed_wave_commit(moe_cache_node) != GGML_MOE_PROVIDER_READY) {
-        // CPU rows may already be written: failure is graph-fatal and dst is never consumed.
-        provider_shared->status = GGML_MOE_PROVIDER_ERROR;
-        params->threadpool->ec = GGML_STATUS_FAILED;
-    }
     if (ith == 0) for(int e=0;e<n_as;++e) if(store_valid[e]) { ggml_expert_store_unpin_read(NULL,&store_pins[e]); store_valid[e]=0; }
     ggml_barrier(params->threadpool);
     if (ith == 0 && moe_cache_node) {
