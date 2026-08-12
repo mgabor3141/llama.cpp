@@ -68,6 +68,9 @@ struct es2_state {
     cudaStream_t stream = nullptr;
     cudaEvent_t  done   = nullptr;
 
+    // release-vs-live-node happens-before edge (review m2-tests HIGH 1)
+    ggml_expert_store_lifecycle * lc = nullptr;
+
     // node bookkeeping
     int     node_wtype = 0;
     int     node_rows  = 0;
@@ -267,27 +270,55 @@ int es2_post_reserve(const void * model, int32_t n_layers, int64_t n_experts) {
         }
     }
 
+    // Transactional claim (review m2-anchor HIGH): bundle bytes are uploaded
+    // and every ticket is *prepared* during the loop, but nothing is
+    // published until every upload has completed and verified. Any failure
+    // cancels all prepared tickets and rolls back any published device copy
+    // to HOST authority before freeing device memory, so a failed claim
+    // leaves the model placement exactly as it was.
     int64_t slot = 0;
     size_t staged = 0;
-    std::vector<ggml_expert_store_ticket> pending;
+    long long uploaded_ok = 0;
+    std::vector<ggml_expert_store_ticket> pending;            // prepared, unpublished
     std::vector<std::pair<int32_t, int64_t>> pending_keys;
-    auto flush = [&]() -> bool {
-        if (pending.empty()) {
-            return true;
+    std::vector<size_t> pending_unsynced;                     // indices awaiting stream sync
+    std::vector<std::pair<int32_t, int64_t>> published;       // rollback list
+    std::vector<ggml_expert_store_slot_txn> txns;
+    long long fail_after = -1;
+    if (const char * e = getenv("LLAMA_EXPERT_STORE_TEST_CLAIM_FAIL_AFTER")) {
+        fail_after = atoll(e);
+    }
+    auto rollback = [&]() {
+        cudaStreamSynchronize(s.stream); // quiesce in-flight uploads first
+        for (auto & t : pending) {
+            ggml_expert_store_cancel_copy(model, &t);
         }
-        if (!es2_cuda_ok(cudaStreamSynchronize(s.stream), "upload sync")) {
-            return false;
-        }
-        for (size_t i = 0; i < pending.size(); ++i) {
-            if (!ggml_expert_store_publish_copy_keep_host(model, &pending[i])) {
-                ES2_LOG("[expert-store-v2] publish failed for (%d,%" PRId64 ")\n",
-                        pending_keys[i].first, pending_keys[i].second);
-                return false;
+        for (auto & k : published) {
+            if (!ggml_expert_store_demote_device_authority(model, k.first, k.second)) {
+                // pins cannot exist during claim; this is unreachable, but a
+                // stuck rollback must be loud rather than dangling.
+                ES2_LOG("[expert-store-v2] ROLLBACK FAILED for (%d,%" PRId64 ")\n", k.first, k.second);
             }
         }
         pending.clear();
-        pending_keys.clear();
-        staged = 0;
+        published.clear();
+        es2_free_all_locked(s);
+    };
+    // A staging-ring reuse point: the stream sync is the upload completion
+    // event for every bundle staged so far (slot txn UPLOADING -> UPLOADED).
+    auto flush = [&]() -> bool {
+        if (!pending_unsynced.empty() || staged) {
+            if (!es2_cuda_ok(cudaStreamSynchronize(s.stream), "upload sync")) {
+                return false;
+            }
+            for (size_t i : pending_unsynced) {
+                if (!ggml_expert_store_slot_txn_upload_complete(&txns[i], /*verified=*/1)) {
+                    return false;
+                }
+            }
+            pending_unsynced.clear();
+            staged = 0;
+        }
         return true;
     };
 
@@ -352,24 +383,68 @@ int es2_post_reserve(const void * model, int32_t n_layers, int64_t n_experts) {
                 ok = ggml_expert_store_prepare_copy(model, layer, expert, GGML_EXPERT_STORE_DEVICE, dev_parts, &ticket) != 0;
                 if (!ok) ES2_LOG("[expert-store-v2] prepare_copy step failed\n");
             }
+            if (ok && fail_after >= 0 && uploaded_ok >= fail_after) {
+                ES2_LOG("[expert-store-v2] injected mid-claim failure after %lld uploads\n", uploaded_ok);
+                ggml_expert_store_cancel_copy(model, &ticket);
+                ok = false;
+            }
             if (!ok) {
-                ES2_LOG("[expert-store-v2] source upload failed for (%d,%" PRId64 ")\n", layer, expert);
-                es2_free_all_locked(s);
+                ES2_LOG("[expert-store-v2] source upload failed for (%d,%" PRId64 "), rolling back claim\n", layer, expert);
+                rollback();
                 return 0;
             }
+            txns.push_back({});
+            ggml_expert_store_slot_txn & txn = txns.back();
+            if (!ggml_expert_store_slot_txn_reserve(&txn) ||
+                !ggml_expert_store_slot_txn_upload_begin(&txn)) {
+                rollback();
+                return 0;
+            }
+            pending_unsynced.push_back(txns.size() - 1);
             pending.push_back(ticket);
             pending_keys.push_back({layer, expert});
+            uploaded_ok++;
         }
         if (!flush()) {
-            es2_free_all_locked(s);
+            rollback();
             return 0;
         }
     }
     if (!flush()) {
-        es2_free_all_locked(s);
+        rollback();
         return 0;
     }
+    // Publish phase: placement becomes visible only after ALL uploads have
+    // completed and verified. The slot txn enforces the ordering contract.
+    long long publish_fail_after = -1;
+    if (const char * e = getenv("LLAMA_EXPERT_STORE_TEST_CLAIM_PUBLISH_FAIL_AFTER")) {
+        publish_fail_after = atoll(e);
+    }
+    for (size_t i = 0; i < pending.size(); ++i) {
+        const bool injected = publish_fail_after >= 0 && (long long) i >= publish_fail_after;
+        if (injected || !ggml_expert_store_slot_txn_publish(&txns[i]) ||
+            !ggml_expert_store_publish_copy_keep_host(model, &pending[i])) {
+            ES2_LOG("[expert-store-v2] publish failed for (%d,%" PRId64 "), rolling back claim\n",
+                    pending_keys[i].first, pending_keys[i].second);
+            // cancel the not-yet-published tail (including this one), then
+            // roll back the published prefix
+            std::vector<ggml_expert_store_ticket> tail(pending.begin() + i, pending.end());
+            pending = tail;
+            rollback();
+            return 0;
+        }
+        published.push_back(pending_keys[i]);
+    }
+    pending.clear();
 
+    if (!s.lc) {
+        s.lc = ggml_expert_store_lifecycle_init();
+        if (!s.lc) {
+            rollback();
+            return 0;
+        }
+    }
+    ggml_expert_store_lifecycle_reset(s.lc);
     s.n_slots = slot;
     s.model   = model;
     s.claimed = true;
@@ -381,6 +456,15 @@ int es2_post_reserve(const void * model, int32_t n_layers, int64_t n_experts) {
 }
 
 void es2_release(const void * model) {
+    {
+        std::lock_guard<std::mutex> lock(g_es2.mu);
+        if (!g_es2.claimed || g_es2.model != model) {
+            return;
+        }
+    }
+    // Block new nodes and wait for the in-flight node to end before touching
+    // any state the node path uses (stream, event, rings, arena).
+    ggml_expert_store_lifecycle_release_drain(g_es2.lc);
     std::lock_guard<std::mutex> lock(g_es2.mu);
     if (!g_es2.claimed || g_es2.model != model) {
         return;
@@ -412,6 +496,9 @@ int es2_node_begin(const void * model, int wtype, int64_t n_in, int64_t n_out, i
         ggml_blck_size((ggml_type) wtype) <= 0) {
         s.refused_shape++;
         return 0; // shape refusal is a clean host fallback, not an error
+    }
+    if (!ggml_expert_store_lifecycle_node_begin(s.lc)) {
+        return 0; // release in progress: clean host fallback
     }
     s.node_live  = true;
     s.node_wtype = wtype;
@@ -547,6 +634,7 @@ void es2_node_end(void * node) {
     es2_state & s = g_es2;
     if (node == &s) {
         s.node_live = false;
+        ggml_expert_store_lifecycle_node_end(s.lc);
     }
 }
 

@@ -92,6 +92,52 @@ GGML_API int ggml_expert_store_try_prepare_canonical_host(const void * model, in
         struct ggml_expert_store_ticket * ticket);
 // ggml types of the three registered role tensors (gate/up/down).
 GGML_API int ggml_expert_store_bundle_types(const void * model, int32_t layer, int64_t expert, int32_t types[3]);
+// Transactional-claim rollback: demote a published DEVICE authority back to
+// the live HOST copy (removes the device copy). Fails when the device copy
+// is pinned or no live host copy exists.
+GGML_API int ggml_expert_store_demote_device_authority(const void * model, int32_t layer, int64_t expert);
+// Debug/test introspection of one bundle's placement state.
+struct ggml_expert_store_bundle_debug {
+    uint32_t n_copies, n_live, n_retired, n_authority_live, pins_total;
+    uint64_t authority_copy_id, generation;
+    int32_t  authority_tier; // -1 when the authority copy is missing
+    int32_t  preparing;
+};
+GGML_API int ggml_expert_store_debug_bundle(const void * model, int32_t layer, int64_t expert,
+        struct ggml_expert_store_bundle_debug * out);
+
+// Dispatcher lifecycle guard: establishes the missing happens-before edge
+// between node execution (coordinator thread 0) and release/teardown (any
+// thread). release_drain blocks new nodes and waits for the in-flight node.
+struct ggml_expert_store_lifecycle;
+GGML_API struct ggml_expert_store_lifecycle * ggml_expert_store_lifecycle_init(void);
+GGML_API void ggml_expert_store_lifecycle_free(struct ggml_expert_store_lifecycle * lc);
+GGML_API int  ggml_expert_store_lifecycle_node_begin(struct ggml_expert_store_lifecycle * lc);
+GGML_API void ggml_expert_store_lifecycle_node_end(struct ggml_expert_store_lifecycle * lc);
+GGML_API void ggml_expert_store_lifecycle_release_drain(struct ggml_expert_store_lifecycle * lc);
+GGML_API int  ggml_expert_store_lifecycle_released(const struct ggml_expert_store_lifecycle * lc);
+GGML_API void ggml_expert_store_lifecycle_reset(struct ggml_expert_store_lifecycle * lc);
+
+// Slot-reuse ordering contract (M3 scaffolding, used by the M2 initial
+// upload): reservation -> async upload -> completion event (verified) ->
+// publish -> pin drain -> old-slot reuse. Every out-of-order transition
+// fails closed.
+enum ggml_expert_store_slot_stage {
+    GGML_EXPERT_STORE_SLOT_FREE = 0,
+    GGML_EXPERT_STORE_SLOT_RESERVED,
+    GGML_EXPERT_STORE_SLOT_UPLOADING,
+    GGML_EXPERT_STORE_SLOT_UPLOADED,   // completion event observed, verified
+    GGML_EXPERT_STORE_SLOT_PUBLISHED,
+    GGML_EXPERT_STORE_SLOT_DRAINING,   // retired, waiting for pin drain
+};
+struct ggml_expert_store_slot_txn { int32_t stage; int32_t verified; };
+GGML_API void ggml_expert_store_slot_txn_reset(struct ggml_expert_store_slot_txn * t);
+GGML_API int ggml_expert_store_slot_txn_reserve(struct ggml_expert_store_slot_txn * t);
+GGML_API int ggml_expert_store_slot_txn_upload_begin(struct ggml_expert_store_slot_txn * t);
+GGML_API int ggml_expert_store_slot_txn_upload_complete(struct ggml_expert_store_slot_txn * t, int verified);
+GGML_API int ggml_expert_store_slot_txn_publish(struct ggml_expert_store_slot_txn * t);
+GGML_API int ggml_expert_store_slot_txn_retire(struct ggml_expert_store_slot_txn * t);
+GGML_API int ggml_expert_store_slot_txn_reuse(struct ggml_expert_store_slot_txn * t, uint32_t outstanding_pins);
 
 // M2 measured-cost dispatch admission.
 struct ggml_expert_store_admission_costs { double fixed_us[4]; };

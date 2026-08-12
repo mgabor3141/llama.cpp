@@ -9,8 +9,10 @@
 #include <cerrno>
 #include <climits>
 #include <cstdio>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <thread>
 #include <fcntl.h>
 #include <mutex>
 #include <map>
@@ -197,7 +199,21 @@ static std::map<const void*,std::shared_ptr<model_placement>> g_models;
 static std::shared_ptr<model_placement> get_model(const void*m){std::lock_guard<std::mutex>l(g_models_mu);auto i=g_models.find(m);return i==g_models.end()?nullptr:i->second;}
 size_t ggml_expert_store_model_count(void){std::lock_guard<std::mutex>l(g_models_mu);return g_models.size();}
 int ggml_expert_store_model_begin(const void*m){if(!m)return 0;std::lock_guard<std::mutex>l(g_models_mu);return g_models.emplace(m,std::make_shared<model_placement>()).second;}
-void ggml_expert_store_model_end(const void*m){if(const ggml_expert_store_gpu_hooks*h=ggml_expert_store_gpu_hooks_get();h&&h->release)h->release(m);std::lock_guard<std::mutex>l(g_models_mu);g_models.erase(m);}
+void ggml_expert_store_model_end(const void*m){
+    if(const ggml_expert_store_gpu_hooks*h=ggml_expert_store_gpu_hooks_get();h&&h->release)h->release(m);
+    // Teardown waits for outstanding read pins: a pin is a promise that its
+    // bytes stay valid until unpin, so the placement table must outlive it.
+    auto s=get_model(m);
+    if(s){
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+        for(;;){
+            {std::lock_guard<std::mutex>l(s->mu);uint32_t pins=0;for(auto&kv:s->bundles)for(auto&c:kv.second.copies)pins+=c.pins;if(!pins)break;}
+            if(std::chrono::steady_clock::now()>deadline)GGML_ABORT("expert-store: model teardown with outstanding pins after 30 s");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    std::lock_guard<std::mutex>l(g_models_mu);g_models.erase(m);
+}
 int ggml_expert_store_expect_tensor(const void*m,const void*t){auto s=get_model(m);if(!s||!t)return 0;std::lock_guard<std::mutex>l(s->mu);if(s->closed)return 0;return s->expected.insert(t).second;}
 int ggml_expert_store_register_bundle(const void*m,int32_t layer,int64_t expert,const int roles[3],const void*const tensors[3],void*const canonical[3],const size_t bytes[3],const ggml_backend_buffer_t buffers[3],const size_t offsets[3]){auto s=get_model(m);if(!s||!roles||!tensors||!canonical||!bytes)return 0;std::lock_guard<std::mutex>l(s->mu);if(s->closed||roles[0]!=1||roles[1]!=2||roles[2]!=3)return 0;for(int i=0;i<3;++i)if(!tensors[i]||!canonical[i]||!bytes[i]||!s->expected.count(tensors[i]))return 0;if(tensors[0]==tensors[1]||tensors[0]==tensors[2]||tensors[1]==tensors[2])return 0;auto key=std::make_pair(layer,expert);if(s->bundles.count(key))return 0;placement_bundle b;b.tensors={tensors[0],tensors[1],tensors[2]};b.canonical={canonical[0],canonical[1],canonical[2]};b.bytes={bytes[0],bytes[1],bytes[2]};if(buffers){b.buffers={buffers[0],buffers[1],buffers[2]};b.offsets={offsets[0],offsets[1],offsets[2]};}b.authority=s->next_copy;b.copies.push_back({s->next_copy++,1,GGML_EXPERT_STORE_HOST,b.canonical,0,false,true});s->bundles.emplace(key,std::move(b));for(int j=0;j<3;++j)s->registered.insert(tensors[j]);return 1;}
 int ggml_expert_store_audit_hole(const void*m,int32_t layer,int64_t expert){auto s=get_model(m);if(!s)return 0;std::lock_guard<std::mutex>l(s->mu);auto i=s->bundles.find({layer,expert});if(i==s->bundles.end())return 0;for(int r=0;r<3;++r)if(!i->second.buffers[r]||!ggml_expert_store_set_resident(i->second.buffers[r],i->second.offsets[r],i->second.bytes[r],0))return 0;for(auto&c:i->second.copies)if(c.id==i->second.authority)c.verified=false;return 1;}
@@ -227,17 +243,81 @@ int ggml_expert_store_cancel_copy(const void*m,const ggml_expert_store_ticket*t)
 int ggml_expert_store_try_reclaim(const void*m,int32_t layer,int64_t expert){auto s=get_model(m);if(!s)return 0;std::lock_guard<std::mutex>l(s->mu);auto i=s->bundles.find({layer,expert});if(i==s->bundles.end())return 0;auto&b=i->second;for(auto&c:b.copies)if(c.retired&&!c.pins&&c.tier==GGML_EXPERT_STORE_HOST)for(int r=0;r<3;++r)if(b.buffers[r]&&!ggml_expert_store_set_resident(b.buffers[r],b.offsets[r],b.bytes[r],0))return 0;auto&v=b.copies;v.erase(std::remove_if(v.begin(),v.end(),[](const placement_copy&c){return c.retired&&!c.pins;}),v.end());return 1;}
 int ggml_expert_store_try_prepare_canonical_host(const void*m,int32_t layer,int64_t expert,ggml_expert_store_ticket*t){auto s=get_model(m);if(!s||!t)return 0;std::array<void*,3>parts{};{std::lock_guard<std::mutex>l(s->mu);auto i=s->bundles.find({layer,expert});if(i==s->bundles.end())return 0;for(const auto&c:i->second.copies)if(c.tier==GGML_EXPERT_STORE_HOST&&c.retired&&c.pins)return 0;for(int r=0;r<3;++r)if(i->second.buffers[r]&&!ggml_expert_store_prepare_host_write(i->second.buffers[r],i->second.offsets[r],i->second.bytes[r]))return 0;parts=i->second.canonical;}void*raw[3]={parts[0],parts[1],parts[2]};return ggml_expert_store_prepare_copy(m,layer,expert,GGML_EXPERT_STORE_HOST,raw,t);}
 
+int ggml_expert_store_demote_device_authority(const void*m,int32_t layer,int64_t expert){
+    auto s=get_model(m);if(!s)return 0;std::lock_guard<std::mutex>l(s->mu);
+    auto i=s->bundles.find({layer,expert});if(i==s->bundles.end())return 0;auto&b=i->second;
+    placement_copy*dev=nullptr,*host=nullptr;
+    for(auto&c:b.copies){
+        if(c.id==b.authority&&c.tier==GGML_EXPERT_STORE_DEVICE&&!c.retired)dev=&c;
+        if(c.tier==GGML_EXPERT_STORE_HOST&&!c.retired&&c.verified)host=&c;
+    }
+    if(!dev||!host||dev->pins)return 0;
+    b.authority=host->id;++b.generation;
+    const uint64_t dev_id=dev->id;
+    b.copies.erase(std::remove_if(b.copies.begin(),b.copies.end(),
+        [dev_id](const placement_copy&c){return c.id==dev_id;}),b.copies.end());
+    return 1;
+}
+int ggml_expert_store_debug_bundle(const void*m,int32_t layer,int64_t expert,ggml_expert_store_bundle_debug*out){
+    auto s=get_model(m);if(!s||!out)return 0;std::lock_guard<std::mutex>l(s->mu);
+    auto i=s->bundles.find({layer,expert});if(i==s->bundles.end())return 0;const auto&b=i->second;
+    *out={};out->authority_tier=-1;out->generation=b.generation;out->authority_copy_id=b.authority;out->preparing=b.preparing;
+    for(const auto&c:b.copies){++out->n_copies;out->pins_total+=c.pins;
+        if(c.retired)++out->n_retired;else{++out->n_live;if(c.id==b.authority){++out->n_authority_live;out->authority_tier=(int32_t)c.tier;}}}
+    return 1;
+}
 int ggml_expert_store_bundle_types(const void*m,int32_t layer,int64_t expert,int32_t types[3]){auto s=get_model(m);if(!s||!types)return 0;std::lock_guard<std::mutex>l(s->mu);auto i=s->bundles.find({layer,expert});if(i==s->bundles.end())return 0;for(int r=0;r<3;++r){const ggml_tensor*t=(const ggml_tensor*)i->second.tensors[r];if(!t)return 0;types[r]=(int32_t)t->type;}return 1;}
 int ggml_expert_store_admit_gpu_rows(int rows,int prefill,int device_only,double cpu_row_us,const ggml_expert_store_admission_costs*c){ if(rows<=0)return 0;if(prefill||device_only)return 1;if(!c||!(cpu_row_us>0))return 0;static const int a[4]={1,8,32,64};double fixed=c->fixed_us[0];if(rows>=64)fixed=c->fixed_us[3];else for(int i=1;i<4;++i)if(rows<=a[i]){double f=(double)(rows-a[i-1])/(a[i]-a[i-1]);fixed=c->fixed_us[i-1]+f*(c->fixed_us[i]-c->fixed_us[i-1]);break;}return rows*cpu_row_us>fixed;}
 void ggml_expert_store_admission_env(ggml_expert_store_admission_costs*costs,double*cpu_gbps){
     // Defaults are the measured M2 microbench C_fix table (docs/M2-MICROBENCH.md).
-    static std::once_flag once;static ggml_expert_store_admission_costs c{{16.468,26.154,61.459,108.521}};static double bw=26.0;
-    std::call_once(once,[]{
-        if(const char*e=getenv("LLAMA_EXPERT_STORE_CFIX_US")){double v[4];if(sscanf(e,"%lf,%lf,%lf,%lf",v,v+1,v+2,v+3)==4)for(int i=0;i<4;++i)c.fixed_us[i]=v[i];}
-        if(const char*e=getenv("LLAMA_EXPERT_STORE_CPU_GBPS")){double v=atof(e);if(v>0)bw=v;}
-    });
-    if(costs)*costs=c;if(cpu_gbps)*cpu_gbps=bw;
+    // Parsed on every call (cheap, thread-0 only) so tests can vary the env;
+    // malformed values fall back to the measured defaults.
+    ggml_expert_store_admission_costs c{{16.468,26.154,61.459,108.521}};
+    double bw=26.0;
+    if(const char*e=getenv("LLAMA_EXPERT_STORE_CFIX_US")){
+        double v[4];
+        if(sscanf(e,"%lf,%lf,%lf,%lf",v,v+1,v+2,v+3)==4&&v[0]>0&&v[1]>0&&v[2]>0&&v[3]>0){
+            for(int i=0;i<4;++i)c.fixed_us[i]=v[i];
+        }
+    }
+    if(const char*e=getenv("LLAMA_EXPERT_STORE_CPU_GBPS")){double v=atof(e);if(v>0)bw=v;}
+    if(costs)*costs=c;
+    if(cpu_gbps)*cpu_gbps=bw;
 }
+
+struct ggml_expert_store_lifecycle {
+    std::mutex mu; std::condition_variable cv;
+    bool node_live=false, released=false;
+};
+ggml_expert_store_lifecycle*ggml_expert_store_lifecycle_init(void){return new(std::nothrow) ggml_expert_store_lifecycle;}
+void ggml_expert_store_lifecycle_free(ggml_expert_store_lifecycle*lc){delete lc;}
+int ggml_expert_store_lifecycle_node_begin(ggml_expert_store_lifecycle*lc){
+    if(!lc)return 0;std::lock_guard<std::mutex>l(lc->mu);
+    if(lc->released||lc->node_live)return 0;
+    lc->node_live=true;return 1;
+}
+void ggml_expert_store_lifecycle_node_end(ggml_expert_store_lifecycle*lc){
+    if(!lc)return;{std::lock_guard<std::mutex>l(lc->mu);lc->node_live=false;}lc->cv.notify_all();
+}
+void ggml_expert_store_lifecycle_release_drain(ggml_expert_store_lifecycle*lc){
+    if(!lc)return;std::unique_lock<std::mutex>l(lc->mu);
+    lc->released=true; // no new nodes
+    lc->cv.wait(l,[lc]{return !lc->node_live;});
+}
+int ggml_expert_store_lifecycle_released(const ggml_expert_store_lifecycle*lc){
+    if(!lc)return 1;std::lock_guard<std::mutex>l(const_cast<ggml_expert_store_lifecycle*>(lc)->mu);return lc->released;
+}
+void ggml_expert_store_lifecycle_reset(ggml_expert_store_lifecycle*lc){
+    if(!lc)return;std::lock_guard<std::mutex>l(lc->mu);lc->released=false;lc->node_live=false;
+}
+
+void ggml_expert_store_slot_txn_reset(ggml_expert_store_slot_txn*t){if(t){t->stage=GGML_EXPERT_STORE_SLOT_FREE;t->verified=0;}}
+int ggml_expert_store_slot_txn_reserve(ggml_expert_store_slot_txn*t){if(!t||t->stage!=GGML_EXPERT_STORE_SLOT_FREE)return 0;t->stage=GGML_EXPERT_STORE_SLOT_RESERVED;t->verified=0;return 1;}
+int ggml_expert_store_slot_txn_upload_begin(ggml_expert_store_slot_txn*t){if(!t||t->stage!=GGML_EXPERT_STORE_SLOT_RESERVED)return 0;t->stage=GGML_EXPERT_STORE_SLOT_UPLOADING;return 1;}
+int ggml_expert_store_slot_txn_upload_complete(ggml_expert_store_slot_txn*t,int verified){if(!t||t->stage!=GGML_EXPERT_STORE_SLOT_UPLOADING)return 0;if(!verified){t->stage=GGML_EXPERT_STORE_SLOT_RESERVED;t->verified=0;return 0;}t->stage=GGML_EXPERT_STORE_SLOT_UPLOADED;t->verified=1;return 1;}
+int ggml_expert_store_slot_txn_publish(ggml_expert_store_slot_txn*t){if(!t||t->stage!=GGML_EXPERT_STORE_SLOT_UPLOADED||!t->verified)return 0;t->stage=GGML_EXPERT_STORE_SLOT_PUBLISHED;return 1;}
+int ggml_expert_store_slot_txn_retire(ggml_expert_store_slot_txn*t){if(!t||t->stage!=GGML_EXPERT_STORE_SLOT_PUBLISHED)return 0;t->stage=GGML_EXPERT_STORE_SLOT_DRAINING;return 1;}
+int ggml_expert_store_slot_txn_reuse(ggml_expert_store_slot_txn*t,uint32_t outstanding_pins){if(!t||t->stage!=GGML_EXPERT_STORE_SLOT_DRAINING||outstanding_pins)return 0;t->stage=GGML_EXPERT_STORE_SLOT_FREE;t->verified=0;return 1;}
 
 static ggml_expert_store_gpu_hooks g_gpu_hooks;static std::atomic<bool> g_gpu_hooks_set{false};
 void ggml_expert_store_set_gpu_hooks(const ggml_expert_store_gpu_hooks*h){if(h){g_gpu_hooks=*h;g_gpu_hooks_set=true;}else g_gpu_hooks_set=false;}
