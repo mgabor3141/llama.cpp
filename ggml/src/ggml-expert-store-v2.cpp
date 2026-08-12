@@ -528,6 +528,7 @@ int ggml_expert_store_policy_suggest(ggml_expert_store_policy*p,int32_t layer,in
     }
     const bool have_free_capacity=p->res_count[layer]<p->cfg.slots_per_layer&&free_slots>0;
     int32_t best=-1;double bheat=0.0;int64_t bover=-1;
+    int32_t worst_over=-1;int64_t wover=-1; // K-bound service: most-overdue eligible candidate
     for(int32_t e=0;e<p->cfg.n_experts;++e){
         const size_t i=pol_ix(p,layer,e);if(p->resident[i])continue;
         const double h=pol_eff_locked(p,i);
@@ -539,9 +540,13 @@ int ggml_expert_store_policy_suggest(ggml_expert_store_policy*p,int32_t layer,in
         if(waited<delay)continue;
         const int64_t over=waited-delay;
         if(over>p->overdue_max)p->overdue_max=over;
+        if(over>wover){worst_over=e;wover=over;}
         if(best<0||h>bheat){best=e;bheat=h;bover=over;}
     }
     if(best<0)return 0;
+    // bounded promotion delay (§6.5): once any eligible candidate has waited
+    // past K it is served first, regardless of heat ordering
+    if(wover>=p->cfg.max_promote_delay){best=worst_over;bover=wover;}
     *promote=best;*demote=have_free_capacity?-1:vict;if(overdue)*overdue=bover;
     return 1;
 }
@@ -625,6 +630,7 @@ struct ggml_expert_store_engine {
     char*staging=nullptr;size_t staging_bytes=0,seg_bytes=0;
     std::vector<uint8_t>seg_used;
     int32_t rr_layer=0;
+    size_t churn_cursor=0;
     int64_t next_churn=-1;
     ggml_expert_store_engine_counters cnt{};
     std::thread worker;std::atomic<bool>running{false},stop_req{false};
@@ -853,19 +859,22 @@ int ggml_expert_store_engine_step(ggml_expert_store_engine*e,int64_t t){
         }
         e->cnt.deferred_drain++;++i;
     }
-    // 3. forced promote/demote churn (G-STALL clause)
+    // 3. forced promote/demote churn (G-STALL clause): demote a rotating
+    // resident (not always the hottest — that would thrash the top experts
+    // pathologically; any resident is hot enough for policy to re-promote)
     const int64_t tokens=ggml_expert_store_policy_tokens(e->policy);
     if(e->next_churn>=0&&tokens>=e->next_churn){
         int done=0;
-        for(int32_t n=0;n<e->cfg.churn_bundles;++n){
-            int32_t bl=-1,bx=-1;double bh=-1;
-            for(int32_t l=0;l<e->cfg.n_layers;++l)for(int32_t x=0;x<e->cfg.n_experts;++x){
-                if(!e->slot_of[eng_ix(e,l,x)]||e->busy.count({l,x}))continue;
-                const double h=ggml_expert_store_policy_heat(e->policy,l,x);
-                if(h>bh){bh=h;bl=l;bx=x;}
+        const size_t n=e->slot_of.size();
+        for(int32_t k=0;k<e->cfg.churn_bundles;++k){
+            for(size_t scan=0;scan<n;++scan){
+                const size_t i=(e->churn_cursor+scan)%n;
+                const int32_t l=(int32_t)(i/e->cfg.n_experts),x=(int32_t)(i%e->cfg.n_experts);
+                if(!e->slot_of[i]||e->busy.count({l,x}))continue;
+                e->churn_cursor=i+1;
+                done+=eng_demote_locked(e,l,x,t);
+                break;
             }
-            if(bl<0)break;
-            done+=eng_demote_locked(e,bl,bx,t);
         }
         e->next_churn=tokens+e->cfg.churn_period;
         work+=done;
@@ -906,7 +915,10 @@ int ggml_expert_store_engine_converged(ggml_expert_store_engine*e){
     return 1;
 }
 static void eng_worker(ggml_expert_store_engine*e){
-    // bind near the staging ring (§6.4); on single-node hosts this is a no-op
+    // background thread: nice'd (design §5.2) so decode threads preempt the
+    // staging read/hash work, and bound near the staging ring (§6.4; no-op
+    // on single-node hosts)
+    errno=0;if(nice(10)==-1&&errno){/* best effort */}
     if(e->staging_node>=0&&es_node_of_thread()!=e->staging_node)es_bind_thread_to_node(e->staging_node);
     std::unique_lock<std::mutex>lk(e->mu);
     while(!e->stop_req){

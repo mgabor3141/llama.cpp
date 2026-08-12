@@ -6,12 +6,18 @@
 //   M2_REPLAY=tokens.txt  teacher-force this token stream instead of argmax
 //   M2_LOGITS=out.bin     dump full logits at every generated/forced step
 //                         (u32 n_steps, u32 n_vocab, then f32 rows)
+//   M3_TOKTIMES=path      append per-decode-token latencies in us (one/line)
+//   M3_SHIFT_TEXT=text    after M3_SHIFT_AT generated tokens, teacher-force
+//                         this text token-by-token (workload shift for the
+//                         churn gate), then resume greedy generation
+//   M3_SHIFT_AT=n
 //   M2_CLAIM_RETRY=mode   first context creation runs with an injected
 //                         mid-claim ('upload') or publish-phase ('publish')
 //                         failure and must fail; the second context on the
 //                         same model must then succeed (transactional-claim
 //                         recovery test)
 #include "llama.h"
+#include "../ggml/src/ggml-expert-store-v2.h"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -74,10 +80,29 @@ int main(int argc, char ** argv) {
         llama_context * c = llama_init_from_model(m, cp);
         if (!c) return 7;
         llama_batch b = llama_batch_get_one(tok.data(), tok.size());
+        // explicit caller-signaled prefill phase (design r3 §7.2): reset to
+        // DECODE happens automatically on the first n_tokens==1 batch
+        ggml_expert_store_set_phase(GGML_EXPERT_STORE_PHASE_PREFILL);
         const auto t0 = std::chrono::steady_clock::now();
         if (llama_decode(c, b)) { llama_free(c); llama_model_free(m); llama_backend_free(); return 8; }
         const auto t1 = std::chrono::steady_clock::now();
         const int n_vocab = llama_vocab_n_tokens(v);
+        FILE * tt = nullptr;
+        if (const char * tp = getenv("M3_TOKTIMES")) tt = fopen(tp, "a");
+        std::vector<llama_token> shift_toks;
+        int shift_at = -1;
+        if (const char * st = getenv("M3_SHIFT_TEXT")) {
+            const char * sa = getenv("M3_SHIFT_AT");
+            shift_at = sa ? atoi(sa) : n_gen / 2;
+            std::string sp2 = st;
+            int32_t sn = llama_tokenize(v, sp2.data(), sp2.size(), nullptr, 0, false, true);
+            if (sn < 0) {
+                shift_toks.resize(-sn);
+                llama_tokenize(v, sp2.data(), sp2.size(), shift_toks.data(), shift_toks.size(), false, true);
+            }
+        }
+        size_t shift_idx = 0;
+        bool shifting = false;
         llama_token cur = 0;
         int made = 0;
         for (; made < n_gen; ++made) {
@@ -93,15 +118,23 @@ int main(int argc, char ** argv) {
                 if ((size_t) made >= replay.size()) break;
                 cur = replay[made]; // teacher forcing for differential parity
             }
+            if (shift_at >= 0 && made >= shift_at && shift_idx < shift_toks.size()) {
+                if (!shifting) { shifting = true; if (tt) fprintf(tt, "# shift begin\n"); fprintf(stderr, "M3_SHIFT begin at token %d (%zu shift tokens)\n", made, shift_toks.size()); }
+                cur = shift_toks[shift_idx++]; // teacher-forced workload shift
+                if (shift_idx == shift_toks.size()) { if (tt) fprintf(tt, "# shift end\n"); fprintf(stderr, "M3_SHIFT end at token %d\n", made); }
+            }
             printf("%d\n", cur);
+            const auto d0 = std::chrono::steady_clock::now();
             llama_batch nb = llama_batch_get_one(&cur, 1);
             if (llama_decode(c, nb)) { llama_free(c); llama_model_free(m); llama_backend_free(); return 10; }
+            if (tt) fprintf(tt, "%lld\n", (long long) std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - d0).count());
         }
         const auto t2 = std::chrono::steady_clock::now();
         const double pp_s = std::chrono::duration<double>(t1 - t0).count();
         const double tg_s = std::chrono::duration<double>(t2 - t1).count();
         fprintf(stderr, "M2_TIMING prompt_tokens=%zu prefill_s=%.4f gen_tokens=%d decode_s=%.4f decode_tps=%.3f\n",
                 tok.size(), pp_s, made, tg_s, made / tg_s);
+        if (tt) fclose(tt);
         llama_free(c);
     }
     if (logits_out) {

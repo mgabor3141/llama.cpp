@@ -558,7 +558,9 @@ int es2_post_reserve(const void * model, int32_t n_layers, int64_t n_experts) {
         pc.max_promote_delay = (int64_t) es2_env_double("LLAMA_EXPERT_STORE_M3_K",     (double) pc.max_promote_delay);
         ggml_expert_store_limiter_cfg lc2;
         ggml_expert_store_limiter_cfg_default(&lc2);
-        lc2.bytes_per_sec = es2_env_double("LLAMA_EXPERT_STORE_M3_BPS", lc2.bytes_per_sec);
+        lc2.bytes_per_sec  = es2_env_double("LLAMA_EXPERT_STORE_M3_BPS", lc2.bytes_per_sec);
+        lc2.guard_floor_us = (int64_t) es2_env_double("LLAMA_EXPERT_STORE_M3_GUARD_US", (double) lc2.guard_floor_us);
+        lc2.idle_after_us  = (int64_t) es2_env_double("LLAMA_EXPERT_STORE_M3_IDLE_US",  (double) lc2.idle_after_us);
         ggml_expert_store_engine_cfg ec;
         ggml_expert_store_engine_cfg_default(&ec);
         ec.n_layers      = n_layers;
@@ -609,12 +611,12 @@ int es2_post_reserve(const void * model, int32_t n_layers, int64_t n_experts) {
         }
     }
     ggml_expert_store_lifecycle_reset(s.lc);
-    s.n_slots = slot;
+    s.n_slots = want_slots; // arena capacity (kernel slot table + migration free list), not just the placed count
     s.model   = model;
     s.claimed = true;
     s.fatal   = false;
-    ES2_LOG("[expert-store-v2] M2 claim: device=%d slots=%" PRId64 " (%.1f%% coverage) arena=%zu MiB rings=%zu KiB stride=%zu placement=%s\n",
-            s.device, s.n_slots, 100.0 * coverage, s.arena_bytes >> 20, fixed >> 10,
+    ES2_LOG("[expert-store-v2] M2 claim: device=%d slots=%" PRId64 " placed=%" PRId64 " (%.1f%% coverage) arena=%zu MiB rings=%zu KiB stride=%zu placement=%s\n",
+            s.device, s.n_slots, slot, 100.0 * coverage, s.arena_bytes >> 20, fixed >> 10,
             s.slot_stride, heat.empty() ? "uniform" : "heat");
     return 1;
 }
