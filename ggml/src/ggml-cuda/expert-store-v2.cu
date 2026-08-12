@@ -478,16 +478,27 @@ void es2_release(const void * model) {
     ES2_LOG("[expert-store-v2] M2 arena released\n");
 }
 
-int es2_active(const void * model) {
+// Locking protocol (review r3 item 2): every dispatcher entry point takes
+// g_es2.mu, so claimed/model/n_slots/fatal/node_live/counters are never read
+// or written unlocked concurrently with post_reserve/release writes. The
+// lifecycle guard additionally orders release against the *span* of a node
+// (mu is not held across the enqueue->sync gap; release_drain waits for
+// node_end before release may take mu and free resources).
+static int es2_active_locked(const es2_state & s, const void * model) {
     // NULL matches the (single) claimed model: the CPU coordinator sees only
     // tensors, not the llama model pointer.
-    es2_state & s = g_es2;
     return s.claimed && (model == nullptr || s.model == model) && s.n_slots > 0 && !s.fatal;
+}
+
+int es2_active(const void * model) {
+    std::lock_guard<std::mutex> lock(g_es2.mu);
+    return es2_active_locked(g_es2, model);
 }
 
 int es2_node_begin(const void * model, int wtype, int64_t n_in, int64_t n_out, int n_rows, void ** node) {
     es2_state & s = g_es2;
-    if (!node || !es2_active(model) || s.node_live) {
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!node || !es2_active_locked(s, model) || s.node_live) {
         return 0;
     }
     if (n_rows <= 0 || n_rows > es2_max_rows ||
@@ -583,6 +594,7 @@ int es2_node_enqueue_impl(es2_state & s, int wtype, int n_rows, const void * con
 
 int es2_node_enqueue(void * node, int n_rows, const void * const * dev_parts, const float * const * acts) {
     es2_state & s = g_es2;
+    std::lock_guard<std::mutex> lock(s.mu);
     if (node != &s || !s.node_live || s.fatal || n_rows != s.node_rows || !dev_parts || !acts) {
         return 0;
     }
@@ -602,6 +614,7 @@ int es2_node_enqueue(void * node, int n_rows, const void * const * dev_parts, co
 
 int es2_node_sync_scatter(void * node, int n_rows, float * const * dst_rows) {
     es2_state & s = g_es2;
+    std::lock_guard<std::mutex> lock(s.mu);
     if (node != &s || !s.node_live || n_rows != s.node_rows || !dst_rows) {
         s.fatal = true;
         return 0;
@@ -632,6 +645,7 @@ int es2_node_sync_scatter(void * node, int n_rows, float * const * dst_rows) {
 
 void es2_node_end(void * node) {
     es2_state & s = g_es2;
+    std::lock_guard<std::mutex> lock(s.mu);
     if (node == &s) {
         s.node_live = false;
         ggml_expert_store_lifecycle_node_end(s.lc);

@@ -37,9 +37,16 @@ stock_build = (root/a.stock_build).resolve()
 out = (root/a.output).resolve(); out.mkdir(parents=True, exist_ok=True)
 heat = (root/a.heat).resolve()
 
-prompts = ['Explain Rayleigh scattering and why sunsets are red.',
-           'Prove carefully that the sum of two even integers is even.',
-           'Diagnose a slow Linux server using CPU, memory, storage, and network evidence.']
+# Calibration prompts define the CPU-kernel control envelope (stock-vs-
+# repack); the parity gate is evaluated on the disjoint held-out prompts, so
+# the gate never self-calibrates on its own data.
+prompts_cal = ['Explain Rayleigh scattering and why sunsets are red.',
+               'Prove carefully that the sum of two even integers is even.',
+               'Diagnose a slow Linux server using CPU, memory, storage, and network evidence.']
+prompts_gate = ['Summarize the causes and consequences of the 1929 stock market crash.',
+                'Write a short story about a lighthouse keeper who discovers a message in a bottle.',
+                'Explain how public key cryptography enables secure communication over untrusted networks.']
+prompts = prompts_cal  # throughput uses the first calibration prompt as before
 coverages = [0, 25, 50, 75]
 
 load1 = float(Path('/proc/loadavg').read_text().split()[0])
@@ -81,48 +88,72 @@ def nll(logits, tokens):
     lse = mx[:, 0] + np.log(np.exp(logits - mx).sum(axis=1))
     return lse - logits[np.arange(len(tokens)), tokens]
 
-manifest = {'model': a.model, 'tokens': a.tokens, 'reps': a.reps, 'prompts': prompts}
+manifest = {'model': a.model, 'tokens': a.tokens, 'reps': a.reps,
+            'prompts_calibration': prompts_cal, 'prompts_gate': prompts_gate}
 
 # ---------------- (a) differential parity ----------------
 TOPK = 8
-arms = {'control_stock_cpu': (stock_build/'bin/m2-greedy-decode', 0),
-        'mixed_gpu_50': (build/'bin/m2-greedy-decode', 50),
-        'mixed_gpu_75': (build/'bin/m2-greedy-decode', 75)}
-per_arm = {k: {'pos_max': [], 'elem_sum': 0.0, 'elem_n': 0, 'top1_disagree': [],
-               'dnll': [], 'topk_overlap_at_div': [], 'margins_at_div': []} for k in arms}
+evidence = out/'evidence'; evidence.mkdir(exist_ok=True)
 
-for pi, prompt in enumerate(prompts):
-    tok_f = out/f'base-tokens-{pi}.txt'
-    base_lg = out/f'logits-base-{pi}.bin'
-    p, toks, _, _ = run_decode(0, a.tokens, prompt, extra={'M2_LOGITS': str(base_lg)})
-    tok_f.write_text('\n'.join(map(str, toks)))
-    base = load_logits(base_lg)
-    btok = np.array(toks[:len(base)])
-    base_nll = nll(base, btok)
-    b_top1 = base.argmax(axis=1)
-    b_sorted = np.sort(base, axis=1)
-    b_margin = b_sorted[:, -1] - b_sorted[:, -2]
-    b_topk = np.argsort(base, axis=1)[:, -TOPK:]
-    for name, (harness, cov) in arms.items():
-        lg = out/f'logits-{name}-{pi}.bin'
-        run_decode(cov, a.tokens, prompt, harness=harness,
-                   extra={'M2_LOGITS': str(lg), 'M2_REPLAY': str(tok_f)})
-        arm = load_logits(lg)
-        n = min(len(base), len(arm))
-        d = np.abs(arm[:n] - base[:n])
-        st = per_arm[name]
-        st['pos_max'].extend(d.max(axis=1).tolist())
-        st['elem_sum'] += float(d.sum()); st['elem_n'] += d.size
-        st['dnll'].extend((nll(arm[:n], btok[:n]) - base_nll[:n]).tolist())
-        a_top1 = arm[:n].argmax(axis=1)
-        div = np.nonzero(a_top1 != b_top1[:n])[0]
-        st['top1_disagree'].extend((pi, int(i)) for i in div)
-        for i in div:
-            ak = set(np.argsort(arm[i])[-TOPK:].tolist())
-            st['topk_overlap_at_div'].append(len(ak & set(b_topk[i].tolist())))
-            st['margins_at_div'].append(float(b_margin[i]))
-        lg.unlink()  # raw logits are regenerable; keep summaries
-    base_lg.unlink()
+def new_arm_stats():
+    return {'pos_max': [], 'elem_sum': 0.0, 'elem_n': 0, 'top1_disagree': [],
+            'dnll': [], 'topk_overlap_at_div': [], 'margins_at_div': []}
+
+def run_parity_set(set_name, prompt_set, arms, per_arm):
+    for pi, prompt in enumerate(prompt_set):
+        tok_f = evidence/f'{set_name}-base-tokens-{pi}.txt'
+        base_lg = out/f'logits-base-{set_name}-{pi}.bin'
+        p, toks, _, _ = run_decode(0, a.tokens, prompt, extra={'M2_LOGITS': str(base_lg)})
+        tok_f.write_text('\n'.join(map(str, toks)))
+        base = load_logits(base_lg)
+        btok = np.array(toks[:len(base)])
+        base_nll = nll(base, btok)
+        b_top1 = base.argmax(axis=1)
+        b_sorted = np.sort(base, axis=1)
+        b_margin = b_sorted[:, -1] - b_sorted[:, -2]
+        b_topk = np.argsort(base, axis=1)[:, -TOPK:]
+        for name, (harness, cov) in arms.items():
+            lg = out/f'logits-{name}-{set_name}-{pi}.bin'
+            run_decode(cov, a.tokens, prompt, harness=harness,
+                       extra={'M2_LOGITS': str(lg), 'M2_REPLAY': str(tok_f)})
+            arm = load_logits(lg)
+            n = min(len(base), len(arm))
+            d = np.abs(arm[:n] - base[:n])
+            pos_max = d.max(axis=1)
+            a_top1 = arm[:n].argmax(axis=1)
+            arm_nll = nll(arm[:n], btok[:n])
+            div = np.nonzero(a_top1 != b_top1[:n])[0]
+            overlaps = np.array([len(set(np.argsort(arm[i])[-TOPK:].tolist()) &
+                                     set(b_topk[i].tolist())) for i in div], dtype=np.int32)
+            # immutable per-position evidence, sufficient for independent
+            # re-verification of every gate quantity (committed under artifacts/)
+            np.savez_compressed(evidence/f'{set_name}-{name}-{pi}.npz',
+                                pos_max=pos_max.astype(np.float32),
+                                base_nll=base_nll[:n].astype(np.float32),
+                                arm_nll=arm_nll.astype(np.float32),
+                                base_top1=b_top1[:n].astype(np.int32),
+                                arm_top1=a_top1.astype(np.int32),
+                                base_margin=b_margin[:n].astype(np.float32),
+                                div_positions=div.astype(np.int32),
+                                div_topk_overlap=overlaps,
+                                elem_mean=np.float64(d.mean()))
+            st = per_arm[name]
+            st['pos_max'].extend(pos_max.tolist())
+            st['elem_sum'] += float(d.sum()); st['elem_n'] += d.size
+            st['dnll'].extend((arm_nll - base_nll[:n]).tolist())
+            st['top1_disagree'].extend((pi, int(i)) for i in div)
+            for k, i in enumerate(div):
+                st['topk_overlap_at_div'].append(int(overlaps[k]))
+                st['margins_at_div'].append(float(b_margin[i]))
+            lg.unlink()  # raw logits are regenerable; per-position stats retained
+        base_lg.unlink()
+
+cal_arms  = {'control_stock_cpu': (stock_build/'bin/m2-greedy-decode', 0)}
+gate_arms = {'mixed_gpu_50': (build/'bin/m2-greedy-decode', 50),
+             'mixed_gpu_75': (build/'bin/m2-greedy-decode', 75)}
+per_arm = {k: new_arm_stats() for k in {**cal_arms, **gate_arms}}
+run_parity_set('cal', prompts_cal, cal_arms, per_arm)
+run_parity_set('gate', prompts_gate, gate_arms, per_arm)
 
 def q(v, p): s = sorted(v); return s[min(len(s)-1, int(p*(len(s)-1)))]
 parity = {}
@@ -144,7 +175,10 @@ for name, st in per_arm.items():
         'ppl_ratio_ci95': [math.exp(mean_dnll-ci_dnll), math.exp(mean_dnll+ci_dnll)],
     }
 
-ctrl = parity['control_stock_cpu']
+ctrl = parity['control_stock_cpu']  # calibration-set control envelope (provenance: manifest prompts_calibration)
+manifest['envelope_provenance'] = {'set': 'cal', 'prompts': prompts_cal,
+                                   'arm': 'control_stock_cpu (stock CPU vs repack CPU, coverage 0)',
+                                   'evidence': 'artifacts/m2-gates/evidence/cal-control_stock_cpu-*.npz'}
 PPL_BOUND = 1.02  # stated equivalence bound: 2% on perplexity ratio
 gate_a = {'ppl_bound': PPL_BOUND, 'arms': {}}
 for name in ('mixed_gpu_50', 'mixed_gpu_75'):
@@ -239,3 +273,4 @@ manifest['inject'] = inject
 manifest['result'] = 'PASS' if (gate_a['pass'] and tp_pass) else 'FAIL'
 json.dump(manifest, open(out/'manifest.json', 'w'), indent=2, default=float)
 print('M2 gates:', manifest['result'])
+sys.exit(0 if manifest['result'] == 'PASS' else 1)
