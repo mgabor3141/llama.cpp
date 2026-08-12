@@ -67,30 +67,84 @@ Commits (branch `poc/expert-store-v2`):
 | 311e0f9cb | M2 gate harness, overlap stats, injection cleanup |
 | (this)    | M2 results |
 
+## Review round r2 (2026-08-12)
+
+Both M2 reviews (docs/reviews/m2-review-anchor.md, m2-review-tests.md,
+verdicts AMEND) are addressed:
+
+- **Anchor HIGH — transactional arena claim** (`ea0717978`): tickets are
+  prepared during upload but nothing is published until every upload has
+  completed (stream sync = the completion event) and verified; any
+  mid-claim or publish-phase failure cancels pending tickets, demotes any
+  published DEVICE authority back to the live HOST copy
+  (`ggml_expert_store_demote_device_authority`), and frees device memory.
+  System test: injected failure after ≥1 successful layer of uploads (and,
+  separately, in the publish phase) followed by a second context on the
+  same model in the same process — recovers cleanly, decodes with GPU rows
+  (`claim_recovery_upload`/`_publish` PASS in the gate manifest).
+- **Tests HIGH 1 — dispatcher lifecycle** (`ea0717978`): a shared
+  mutex+cv lifecycle guard gives release-vs-live-node a real
+  happens-before edge (node_begin fails once release starts;
+  release_drain waits for the in-flight node before any stream/event/
+  ring/arena teardown). Deterministic CPU unit test included.
+- **Tests HIGH 2 — CPU fake-GPU-hook coordinator suite** (`4031efdfd`):
+  `test-expert-store-m2-coordinator` drives the real coordinator through
+  instrumented fake hooks (partition disjointness, begin/enqueue/sync/end
+  pairing with overlap detection, pin lifetime through scatter, graph-
+  fatal failure path with pin release, oversized host fallback, oversized
+  device-only fail-closed, below-crossover host preference, device-only
+  forced dispatch, inactive-hooks safety net). CPU-buildable, in CTest,
+  ASAN-clean — the review's GPU-only mutations are now unit-killable.
+- **Tests HIGH 3 — placement stress semantics** (`4031efdfd`): byte-backed
+  full-tuple assertions (all three parts from one copy, tier/pointer
+  consistency, pinned-byte immutability, exactly one live authority,
+  bounded copies under reclaim churn) plus teardown-waits-for-pins.
+- **Tests MED — tamper/xxh3 in ordinary CTest** (`4031efdfd`): the
+  temp-file source test corrupts a byte on disk and asserts recovery
+  fails; kills the skip-hash mutation that previously escaped.
+- **Tests MED — admission edges** (`4031efdfd`): anchor boundaries with
+  strict inequality (equal cost stays host), interpolation midpoint,
+  >64-row clamp, malformed env fallback, 512/513 ring boundary, oversized
+  fallback vs device-only −1, prefill and partial-host-repin through the
+  real `m2_admit`.
+- **Tests item 9 — slot-reuse contract** (`ea0717978`):
+  `ggml_expert_store_slot_txn` encodes reservation → async upload →
+  completion event (verified) → publish → retire → pin drain → reuse with
+  fail-closed out-of-order transitions; wired into the initial-upload
+  claim path and unit-tested transition by transition.
+- **Anchor MED — parity evidence + owner-approved re-baselined gate**
+  (`bfebb8091`): see below.
+- **Anchor LOW — throughput gate** (`bfebb8091`): interleaved randomized
+  coverage arms; ≥50 % coverage must clear the host-only UPPER CI bound.
+
 ## Gate results
 
 | Gate | Result | Evidence |
 |---|---|---|
-| (a) G-PARITY, M2 definition (token-identical greedy, 512 tok × 3 prompts, mixed placement) | **FAIL as literally defined — rounding-class, see analysis** | `artifacts/m2-gates/manifest.json` |
-| (b) decode throughput vs host-only at 0/25/50/75 % coverage | **PASS** (monotone increasing; ≥ host-only at ≥50 % with CI separation) | table below |
-| (c) all M1 gates | **PASS** (`artifacts/m1-post-m2/manifest.json`, result PASS; stock-kernel gate PASS) | `scripts/m1/run-m1-gates.py` |
-| (d) unit tests + injection + ASAN | **PASS** | see below |
+| (a) parity — owner-approved re-baselined M2 gate (see deviation note): (i) mixed ≤ 2× CPU control envelope, (ii) top-1 agreement or rounding-class exceptions, (iii) PPL equivalence within the stated 2 % bound | **PASS** (r2 run) | `artifacts/m2-gates/manifest.json`, table below |
+| (a′) G-PARITY as literally defined in the design doc (token-identical greedy 512×3) | **FAIL — rounding-class; design-doc deviation recorded below** | control experiments below |
+| (b) decode throughput vs host-only at 0/25/50/75 % coverage (interleaved randomized arms) | **PASS** (mixed lower CI bound > host upper CI bound at ≥50 %) | table below |
+| (c) all M1 gates | **PASS** (rerun post-r2: `artifacts/m1-post-m2r2/manifest.json`; stock-kernel gate PASS) | `scripts/m1/run-m1-gates.py` |
+| (d) unit tests + injections (enqueue/sync graph-fatal, claim ordering, mid-claim + publish-phase recovery) + ASAN | **PASS** | see below |
 | (e) this document | — | — |
 
 ### (b) Decode throughput vs static coverage
 
 `m2-greedy-decode`, 256 greedy tokens, 16 threads pinned (`taskset -c 0-15`),
-heat-file placement, 1 warmup + 5 reps, mean ± 95 % CI:
+heat-file placement, 1 warmup per arm + 5 reps with **interleaved randomized
+arm order** (r2), mean ± 95 % CI:
 
-| coverage | device slots | decode tok/s | GPU rows/node (decode) |
-|---:|---:|---:|---:|
-| 0 % (host-only) | 0 | 65.62 ± 0.52 | 0 |
-| 25 % | 256 | 79.46 ± 0.68 | 4.6 |
-| 50 % | 512 | 90.86 ± 0.66 | 6.9 |
-| 75 % | 768 | 94.61 ± 0.84 | 7.7 |
+| coverage | device slots | decode tok/s (r2 interleaved) |
+|---:|---:|---:|
+| 0 % (host-only) | 0 | 65.69 ± 0.44 |
+| 25 % | 256 | 79.61 ± 0.65 |
+| 50 % | 512 | 91.32 ± 0.54 |
+| 75 % | 768 | 94.38 ± 0.81 |
 
-Non-decreasing everywhere; +21 %/+38 %/+44 % over host-only. CI lower bounds
-at ≥25 % all exceed the host-only CI upper bound.
+Non-decreasing everywhere; +21 %/+39 %/+44 % over host-only. Lower CI bounds
+at ≥25 % all exceed the host-only **upper** CI bound; interleaving removed
+the ascending-order thermal-drift confound (results match the r1 ordered
+run within noise).
 
 Overlap evidence (no nsys on this host — deviation below): the dispatcher
 reports per-node mean enqueue cost and the post-CPU-barrier event-wait
@@ -100,7 +154,41 @@ quantize → matvec → D2H, cf. microbench) completes almost entirely inside
 the CPU row window; serialized GPU cost per node is ~33 µs. Throughput
 scaling with unchanged CPU thread count corroborates true overlap.
 
-### (a) Parity: measurement and analysis
+### (a) Re-baselined parity gate: differential evidence (r2)
+
+Harness: `m2-greedy-decode` with teacher-forced replay (`M2_REPLAY`) and
+full-logits dumps (`M2_LOGITS`); the baseline arm (repack CPU, coverage 0)
+generates 512 greedy tokens per prompt (×3 prompts), and every other arm
+replays exactly that token stream while dumping logits at all 1,536
+positions. Control arm: stock-kernel CPU build (`build-m1-stock`).
+Summary (per-position max |Δlogit| vs baseline; `artifacts/m2-gates/manifest.json`):
+
+| arm | p50 | p90 | p99 | max | elem-mean | top-1 divs (of 1536) | min top-8 overlap at divs | PPL ratio [95 % CI] |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| control: stock CPU vs repack CPU | 0.583 | 1.086 | 1.886 | 3.526 | 0.1116 | 20 | 7/8 | 1.0016 |
+| mixed GPU 50 % | 0.606 | 1.125 | 2.047 | 5.523 | 0.1164 | 22 | 7/8 | 1.0029 [1.0005, 1.0054] |
+| mixed GPU 75 % | 0.629 | 1.148 | 2.008 | 6.366 | 0.1208 | 24 | 7/8 | 1.0033 [1.0000, 1.0066] |
+
+Gate evaluation: (i) mixed p99 is 1.06–1.09× and max 1.57–1.81× the control
+envelope (≤ 2×) — PASS. (ii) every top-1 disagreement is a near-tie whose
+baseline top1−top2 margin lies within 2× the control p99 envelope (0
+exceptions) and top-8 overlap at divergences is ≥ 7/8 — PASS, and
+inconsistent with wrong-expert/wrong-offset corruption (which would produce
+large-margin flips and low top-k overlap). (iii) paired-NLL PPL-ratio 95 %
+CIs lie within the stated equivalence bound [1/1.02, 1.02] — PASS. (The
+earlier r1 phrasing “PPL within 1 %” for the 78.89-vs-79.71 point estimates
+(1.03 % apart, wide error bars) is withdrawn; the paired equivalence
+analysis above replaces it.)
+
+**Design-doc deviation (recorded):** design r3 §7.4 defines M2 G-PARITY as
+token-identical greedy decode. That definition is unattainable for any
+alternative-arithmetic kernel of this model — the tree's own two CPU kernel
+arms diverge at token 34/512 with the control envelope above. With owner
+approval, the M2 parity gate is re-baselined to (i)+(ii)+(iii) as encoded in
+`scripts/m2/run-m2-gates.py`; the design doc's definition should be updated
+for M3+.
+
+### (a′) Original token-identity measurement and analysis (r1, retained)
 
 Token-identity vs the coverage-0 arm fails at deterministic, run-stable
 positions (identical across repeated runs — inconsistent with a race or
