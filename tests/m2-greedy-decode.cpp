@@ -1,6 +1,16 @@
 // M2 gate harness: greedy decode, prints one token id per line plus a final
 // timing summary line to stderr. Used for token-identity parity and decode
 // throughput at fixed conditions.
+//
+// Differential-parity extensions (review m2-anchor MED):
+//   M2_REPLAY=tokens.txt  teacher-force this token stream instead of argmax
+//   M2_LOGITS=out.bin     dump full logits at every generated/forced step
+//                         (u32 n_steps, u32 n_vocab, then f32 rows)
+//   M2_CLAIM_RETRY=mode   first context creation runs with an injected
+//                         mid-claim ('upload') or publish-phase ('publish')
+//                         failure and must fail; the second context on the
+//                         same model must then succeed (transactional-claim
+//                         recovery test)
 #include "llama.h"
 #include <chrono>
 #include <cstdio>
@@ -22,6 +32,35 @@ int main(int argc, char ** argv) {
     llama_model * m = llama_model_load_from_file(argv[1], mp);
     if (!m) return 3;
     const llama_vocab * v = llama_model_get_vocab(m);
+    std::vector<llama_token> replay;
+    if (const char * rp = getenv("M2_REPLAY")) {
+        FILE * f = fopen(rp, "r");
+        if (!f) return 11;
+        long t;
+        while (fscanf(f, "%ld", &t) == 1) replay.push_back((llama_token) t);
+        fclose(f);
+    }
+    FILE * logits_out = nullptr;
+    if (const char * lp = getenv("M2_LOGITS")) {
+        logits_out = fopen(lp, "wb");
+        if (!logits_out) return 12;
+        const uint32_t hdr[2] = { 0, (uint32_t) llama_vocab_n_tokens(v) };
+        fwrite(hdr, 4, 2, logits_out);
+    }
+    uint32_t logits_steps = 0;
+    if (const char * mode = getenv("M2_CLAIM_RETRY")) {
+        // transactional-claim recovery: inject a failure after >=1 layer of
+        // successful uploads (or in the publish phase), expect fail-closed
+        // context creation, then a clean second claim on the same model
+        setenv(strcmp(mode, "publish") == 0 ? "LLAMA_EXPERT_STORE_TEST_CLAIM_PUBLISH_FAIL_AFTER"
+                                            : "LLAMA_EXPERT_STORE_TEST_CLAIM_FAIL_AFTER", "20", 1);
+        auto cp = llama_context_default_params();
+        llama_context * c = llama_init_from_model(m, cp);
+        unsetenv("LLAMA_EXPERT_STORE_TEST_CLAIM_FAIL_AFTER");
+        unsetenv("LLAMA_EXPERT_STORE_TEST_CLAIM_PUBLISH_FAIL_AFTER");
+        if (c) { fprintf(stderr, "M2_CLAIM_RETRY: injected claim unexpectedly succeeded\n"); return 13; }
+        fprintf(stderr, "M2_CLAIM_RETRY: injected claim failed closed, retrying clean\n");
+    }
     for (int a = 3; a < argc; ++a) {
         std::string p = argv[a];
         int32_t n = llama_tokenize(v, p.data(), p.size(), nullptr, 0, true, true);
@@ -44,8 +83,16 @@ int main(int argc, char ** argv) {
         for (; made < n_gen; ++made) {
             const float * l = llama_get_logits_ith(c, -1);
             if (!l) return 9;
+            if (logits_out) {
+                fwrite(l, sizeof(float), n_vocab, logits_out);
+                logits_steps++;
+            }
             cur = 0;
             for (int i = 1; i < n_vocab; ++i) if (l[i] > l[cur]) cur = i;
+            if (!replay.empty()) {
+                if ((size_t) made >= replay.size()) break;
+                cur = replay[made]; // teacher forcing for differential parity
+            }
             printf("%d\n", cur);
             llama_batch nb = llama_batch_get_one(&cur, 1);
             if (llama_decode(c, nb)) { llama_free(c); llama_model_free(m); llama_backend_free(); return 10; }
@@ -56,6 +103,11 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "M2_TIMING prompt_tokens=%zu prefill_s=%.4f gen_tokens=%d decode_s=%.4f decode_tps=%.3f\n",
                 tok.size(), pp_s, made, tg_s, made / tg_s);
         llama_free(c);
+    }
+    if (logits_out) {
+        fseek(logits_out, 0, SEEK_SET);
+        fwrite(&logits_steps, 4, 1, logits_out);
+        fclose(logits_out);
     }
     llama_model_free(m);
     llama_backend_free();
