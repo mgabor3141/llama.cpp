@@ -53,11 +53,179 @@ int main(int argc,char**argv){
   ok(ggml_expert_store_unpin_read(&m3,&auth)&&ggml_expert_store_unpin_read(&m3,&host)&&ggml_expert_store_unpin_read(&m3,&devp),"m2 unpins");
   // second keep-host publish must fail: authority is no longer HOST
   ok(ggml_expert_store_prepare_copy(&m3,0,0,GGML_EXPERT_STORE_DEVICE,dev3,&tk)&&!ggml_expert_store_publish_copy_keep_host(&m3,&tk)&&ggml_expert_store_cancel_copy(&m3,&tk),"keep-host requires HOST authority");
-  ggml_expert_store_model_end(&m3);
+  // transactional-claim rollback: demote device authority back to host
+  {
+   ggml_expert_store_pin dp{};int dr=-1;
+   ok(ggml_expert_store_pin_tensor_read_tier(&t2,0,GGML_EXPERT_STORE_DEVICE,&dp,&dr),"pin device before demote");
+   ok(!ggml_expert_store_demote_device_authority(&m3,0,0),"demote refuses while the device copy is pinned");
+   ok(ggml_expert_store_unpin_read(&m3,&dp),"unpin device");
+   ggml_expert_store_bundle_debug dbg{};
+   ok(ggml_expert_store_debug_bundle(&m3,0,0,&dbg)&&dbg.authority_tier==GGML_EXPERT_STORE_DEVICE,"device authority before demote");
+   const uint64_t gen=dbg.generation;
+   ok(ggml_expert_store_demote_device_authority(&m3,0,0),"demote rolls back to host authority");
+   ok(ggml_expert_store_debug_bundle(&m3,0,0,&dbg)&&dbg.authority_tier==GGML_EXPERT_STORE_HOST&&dbg.generation==gen+1&&dbg.n_authority_live==1,"host authority restored, generation bumped");
+   ggml_expert_store_pin hp2{};int hr2=-1;
+   ok(ggml_expert_store_pin_tensor_read_tier(&t2,0,GGML_EXPERT_STORE_HOST,&hp2,&hr2)&&hp2.parts[1]==&t2,"host pin after demote");
+   ok(!ggml_expert_store_pin_tensor_read_tier(&t2,0,GGML_EXPERT_STORE_DEVICE,&hp2,&hr2),"device copy gone after demote");
+   ggml_expert_store_pin hp3{};int hr3=-1;ok(ggml_expert_store_pin_tensor_read_tier(&t2,0,GGML_EXPERT_STORE_HOST,&hp3,&hr3),"repin host");ok(ggml_expert_store_unpin_read(&m3,&hp3),"unpin");
+   // teardown waits for outstanding pins: hold hp2's pin in a thread and
+   // assert model_end does not return before unpin
+   std::atomic<bool> ended{false};
+   std::thread ender([&]{ggml_expert_store_model_end(&m3);ended=true;});
+   std::this_thread::sleep_for(std::chrono::milliseconds(60));
+   ok(!ended.load(),"model teardown waits for outstanding pins");
+   ok(ggml_expert_store_unpin_read(nullptr,&hp2),"drain final pin");
+   ender.join();
+   ok(ended.load(),"model teardown completes after pin drain");
+  }
  }
- { ggml_expert_store_admission_costs c{};double bw=0;ggml_expert_store_admission_env(&c,&bw);ok(c.fixed_us[0]>0&&bw>0,"admission env defaults"); }
+ { ggml_expert_store_admission_costs c{};double bw=0;ggml_expert_store_admission_env(&c,&bw);ok(c.fixed_us[0]>0&&bw>0,"admission env defaults");
+   setenv("LLAMA_EXPERT_STORE_CFIX_US","garbage,1,2",1);setenv("LLAMA_EXPERT_STORE_CPU_GBPS","-4",1);
+   ggml_expert_store_admission_env(&c,&bw);ok(c.fixed_us[0]==16.468&&bw==26.0,"malformed admission env falls back to measured defaults");
+   setenv("LLAMA_EXPERT_STORE_CFIX_US","10,20,40,80",1);setenv("LLAMA_EXPERT_STORE_CPU_GBPS","52",1);
+   ggml_expert_store_admission_env(&c,&bw);ok(c.fixed_us[3]==80&&bw==52,"admission env override");
+   unsetenv("LLAMA_EXPERT_STORE_CFIX_US");unsetenv("LLAMA_EXPERT_STORE_CPU_GBPS");
+   // interpolation boundaries: fixed cost at the measured anchors
+   ggml_expert_store_admission_costs a{{10,20,40,80}};
+   ok(!ggml_expert_store_admit_gpu_rows(1,0,0,10.0,&a)&&ggml_expert_store_admit_gpu_rows(1,0,0,10.01,&a),"anchor rows=1 strict inequality (equal cost stays host)");
+   ok(!ggml_expert_store_admit_gpu_rows(8,0,0,2.5,&a)&&ggml_expert_store_admit_gpu_rows(8,0,0,2.51,&a),"anchor rows=8 boundary");
+   ok(!ggml_expert_store_admit_gpu_rows(32,0,0,1.25,&a)&&ggml_expert_store_admit_gpu_rows(32,0,0,1.26,&a),"anchor rows=32 boundary");
+   ok(!ggml_expert_store_admit_gpu_rows(64,0,0,1.25,&a)&&ggml_expert_store_admit_gpu_rows(64,0,0,1.26,&a),"anchor rows=64 boundary");
+   ok(!ggml_expert_store_admit_gpu_rows(128,0,0,80.0/128,&a)&&ggml_expert_store_admit_gpu_rows(128,0,0,80.0/128+0.01,&a),"rows>64 clamps to the 64-row fixed cost");
+   // midpoint interpolation: rows=20 between anchors 8 (20us) and 32 (40us) -> 30us
+   ok(!ggml_expert_store_admit_gpu_rows(20,0,0,1.5,&a)&&ggml_expert_store_admit_gpu_rows(20,0,0,1.51,&a),"linear interpolation between anchors");
+   ok(ggml_expert_store_admit_gpu_rows(1,1,0,0.0001,&a),"prefill always admits"); }
+
+ // m2_admit edge cases through the real helper (fake pins, no graph).
+ {
+  int mm=42;int t1=1,t2=2,t3=3;void*canon[3]={&t1,&t2,&t3};const void*tensors[3]={&t1,&t2,&t3};size_t bytes[3]={1,1,1};int roles[3]={1,2,3};
+  ok(ggml_expert_store_model_begin(&mm),"admit model");for(auto*x:tensors)ggml_expert_store_expect_tensor(&mm,x);
+  ok(ggml_expert_store_register_bundle(&mm,0,0,roles,tensors,canon,bytes,nullptr,nullptr)&&ggml_expert_store_registration_validate_model(&mm),"admit bundle");
+  void*dev[3]={(void*)0x1000,(void*)0x2000,(void*)0x3000};ggml_expert_store_ticket tk{};
+  ok(ggml_expert_store_prepare_copy(&mm,0,0,GGML_EXPERT_STORE_DEVICE,dev,&tk)&&ggml_expert_store_publish_copy_keep_host(&mm,&tk),"admit device copy");
+  ggml_expert_store_pin pin{};int role=-1;
+  ok(ggml_expert_store_pin_tensor_read_tier(&t1,0,GGML_EXPERT_STORE_DEVICE,&pin,&role),"admit device pin");
+  int64_t counts512=512,counts513=513,gpu_rows=0;unsigned char valid=1;
+  setenv("LLAMA_EXPERT_STORE_CPU_GBPS","0.000001",1); // makes CPU cost enormous
+  ok(ggml_expert_store_m2_admit(&t1,1,&counts512,&pin,&role,&valid,4096,0,&gpu_rows)==1&&gpu_rows==512,"512 rows dispatch at the ring boundary");
+  // 513 rows exceed the ring: falls back to host copies (dual-readable)
+  ok(ggml_expert_store_m2_admit(&t1,1,&counts513,&pin,&role,&valid,4096,0,&gpu_rows)==0&&pin.tier==GGML_EXPERT_STORE_HOST,"513 rows fall back to the live host copy");
+  ok(ggml_expert_store_unpin_read(&mm,&pin),"admit unpin");
+  ggml_expert_store_model_end(&mm);
+  // device-only bundle (host retired by a plain device publish)
+  int mm2=43;int u1=1,u2=2,u3=3;void*canon2[3]={&u1,&u2,&u3};const void*tensors2[3]={&u1,&u2,&u3};
+  ok(ggml_expert_store_model_begin(&mm2),"device-only model");for(auto*x:tensors2)ggml_expert_store_expect_tensor(&mm2,x);
+  ok(ggml_expert_store_register_bundle(&mm2,0,0,roles,tensors2,canon2,bytes,nullptr,nullptr)&&ggml_expert_store_registration_validate_model(&mm2),"device-only bundle");
+  ok(ggml_expert_store_prepare_copy(&mm2,0,0,GGML_EXPERT_STORE_DEVICE,dev,&tk)&&ggml_expert_store_publish_copy(&mm2,&tk),"retire host copy");
+  ggml_expert_store_pin pin2{};int role2=-1;
+  ok(ggml_expert_store_pin_tensor_read_tier(&u1,0,GGML_EXPERT_STORE_DEVICE,&pin2,&role2),"device-only pin");
+  ok(!ggml_expert_store_pin_tensor_read_tier(&u1,0,GGML_EXPERT_STORE_HOST,&pin,&role),"no host copy after plain device publish");
+  ok(ggml_expert_store_m2_admit(&u1,1,&counts513,&pin2,&role2,&valid,4096,0,&gpu_rows)==-1,"oversized device-only set fails closed");
+  // below-crossover device-only forces dispatch (prefill=0, tiny CPU cost)
+  setenv("LLAMA_EXPERT_STORE_CPU_GBPS","1000000",1);
+  int64_t one=1;
+  ok(ggml_expert_store_m2_admit(&u1,1,&one,&pin2,&role2,&valid,4096,0,&gpu_rows)==1&&gpu_rows==1,"device-only forces dispatch below crossover");
+  // prefill admits through the real helper
+  ok(ggml_expert_store_m2_admit(&u1,1,&one,&pin2,&role2,&valid,4096,1,&gpu_rows)==1,"prefill admits via m2_admit");
+  unsetenv("LLAMA_EXPERT_STORE_CPU_GBPS");
+  ok(ggml_expert_store_unpin_read(&mm2,&pin2),"admit unpin 2");
+  ggml_expert_store_model_end(&mm2);
+ }
+
+ // Dispatcher lifecycle guard: release drains the live node (m2-tests HIGH 1).
+ {
+  auto*lc=ggml_expert_store_lifecycle_init();ok(lc!=nullptr,"lifecycle init");
+  ok(ggml_expert_store_lifecycle_node_begin(lc),"node begin");
+  ok(!ggml_expert_store_lifecycle_node_begin(lc),"second concurrent node rejected");
+  std::atomic<int> phase{0};
+  std::thread releaser([&]{phase=1;ggml_expert_store_lifecycle_release_drain(lc);phase=2;});
+  while(phase!=1)std::this_thread::yield();
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  ok(phase==1,"release blocks while a node is live");
+  ok(!ggml_expert_store_lifecycle_node_begin(lc),"new node rejected once release started");
+  ggml_expert_store_lifecycle_node_end(lc);
+  releaser.join();
+  ok(phase==2&&ggml_expert_store_lifecycle_released(lc),"release proceeds after node end");
+  ok(!ggml_expert_store_lifecycle_node_begin(lc),"released lifecycle admits no nodes");
+  ggml_expert_store_lifecycle_reset(lc);
+  ok(ggml_expert_store_lifecycle_node_begin(lc),"reset re-admits nodes");
+  ggml_expert_store_lifecycle_node_end(lc);
+  ggml_expert_store_lifecycle_free(lc);
+ }
+
+ // Slot-reuse ordering contract (m2-tests item 9): every out-of-order
+ // transition fails closed.
+ {
+  ggml_expert_store_slot_txn t;ggml_expert_store_slot_txn_reset(&t);
+  ok(!ggml_expert_store_slot_txn_upload_begin(&t)&&!ggml_expert_store_slot_txn_publish(&t)&&!ggml_expert_store_slot_txn_retire(&t)&&!ggml_expert_store_slot_txn_reuse(&t,0),"free slot rejects everything but reserve");
+  ok(ggml_expert_store_slot_txn_reserve(&t)&&!ggml_expert_store_slot_txn_reserve(&t),"reserve once");
+  ok(!ggml_expert_store_slot_txn_publish(&t)&&!ggml_expert_store_slot_txn_upload_complete(&t,1),"reserved slot cannot publish or complete");
+  ok(ggml_expert_store_slot_txn_upload_begin(&t)&&!ggml_expert_store_slot_txn_publish(&t),"publish before completion event rejected");
+  ok(!ggml_expert_store_slot_txn_upload_complete(&t,0)&&t.stage==GGML_EXPERT_STORE_SLOT_RESERVED,"unverified completion rolls back to reserved");
+  ok(ggml_expert_store_slot_txn_upload_begin(&t)&&ggml_expert_store_slot_txn_upload_complete(&t,1),"verified completion");
+  ok(ggml_expert_store_slot_txn_publish(&t)&&!ggml_expert_store_slot_txn_publish(&t),"publish exactly once after verified completion");
+  ok(!ggml_expert_store_slot_txn_reuse(&t,0),"published slot cannot be reused before retire");
+  ok(ggml_expert_store_slot_txn_retire(&t),"retire published slot");
+  ok(!ggml_expert_store_slot_txn_reuse(&t,3),"reuse rejected while pins outstanding");
+  ok(ggml_expert_store_slot_txn_reuse(&t,0)&&t.stage==GGML_EXPERT_STORE_SLOT_FREE,"reuse after pin drain");
+ }
+ // Full-tuple placement stress (m2-tests HIGH 3): readers assert that all
+ // three parts belong to one copy (consistent tier/pointer tuple), that
+ // pinned bytes stay immutable until unpin, that exactly one live authority
+ // exists, and that reclaim never removes a pinned copy.
+ {
+  // real byte-backed copies so immutability is observable
+  static unsigned char host_bytes[3][8],dev_bytes[3][8];
+  for(int r=0;r<3;++r){memset(host_bytes[r],0x10+r,8);memset(dev_bytes[r],0x60+r,8);}
+  void*hostp[3]={host_bytes[0],host_bytes[1],host_bytes[2]};void*devp[3]={dev_bytes[0],dev_bytes[1],dev_bytes[2]};
+  int sm=7;int s1=1,s2=2,s3=3;const void*st_[3]={&s1,&s2,&s3};size_t sb[3]={8,8,8};int sroles[3]={1,2,3};
+  ok(ggml_expert_store_model_begin(&sm),"stress model");for(auto*x:st_)ggml_expert_store_expect_tensor(&sm,x);
+  ok(ggml_expert_store_register_bundle(&sm,0,0,sroles,st_,hostp,sb,nullptr,nullptr)&&ggml_expert_store_registration_validate_model(&sm),"stress bundle");
+  std::atomic<bool>sstop{false};std::atomic<int>sfail{0};
+  auto is_set=[&](void*const*set,const ggml_expert_store_pin&p){for(int r=0;r<3;++r)if(p.parts[r]!=set[r])return false;return true;};
+  std::vector<std::thread>rd;
+  for(int k=0;k<4;++k)rd.emplace_back([&]{
+   while(!sstop){
+    ggml_expert_store_pin p{};
+    if(!ggml_expert_store_pin_read(&sm,0,0,&p))continue;
+    // tuple consistency: all three parts from exactly one copy set, and the
+    // tier matches that set
+    const bool h=is_set(hostp,p),d=is_set(devp,p);
+    if(h==d||(h&&p.tier!=GGML_EXPERT_STORE_HOST)||(d&&p.tier!=GGML_EXPERT_STORE_DEVICE))++sfail;
+    // pinned bytes immutable until unpin (publishers never mutate copies)
+    const unsigned char want=h?0x10:0x60;
+    for(int r=0;r<3;++r)for(int b=0;b<8;++b)if(((unsigned char*)p.parts[r])[b]!=(unsigned char)(want+r))++sfail;
+    // exactly one live authority at every instant
+    ggml_expert_store_bundle_debug dbg{};
+    if(!ggml_expert_store_debug_bundle(&sm,0,0,&dbg)||dbg.n_authority_live!=1)++sfail;
+    if(!ggml_expert_store_unpin_read(&sm,&p))++sfail;
+   }});
+  ggml_expert_store_ticket stk{};
+  for(int i=0;i<400;++i){
+   void**loc=(i&1)?devp:hostp;auto tier=(i&1)?GGML_EXPERT_STORE_DEVICE:GGML_EXPERT_STORE_HOST;
+   if(ggml_expert_store_prepare_copy(&sm,0,0,tier,loc,&stk)){
+    if(!ggml_expert_store_publish_copy(&sm,&stk))++sfail;
+    ggml_expert_store_try_reclaim(&sm,0,0);
+    // reclaim must never remove a pinned copy: pinned readers above verify
+    // bytes after this call; additionally the copy count stays bounded
+    ggml_expert_store_bundle_debug dbg{};
+    if(!ggml_expert_store_debug_bundle(&sm,0,0,&dbg)||dbg.n_copies>8||dbg.n_authority_live!=1)++sfail;
+   }
+  }
+  sstop=true;for(auto&th:rd)th.join();
+  ok(sfail==0,"full-tuple stress: tier/pointer tuple, immutability, single authority, bounded copies");
+  ggml_expert_store_model_end(&sm);
+ }
  std::atomic<bool>stop{false},stress_ok{true};std::vector<std::thread>readers;for(int k=0;k<4;++k)readers.emplace_back([&]{while(!stop){ggml_expert_store_pin p{};if(ggml_expert_store_pin_read(&m1,0,0,&p)){if(!p.parts[0]||!ggml_expert_store_unpin_read(&m1,&p))stress_ok=false;}}});for(int i=0;i<200;++i){void**loc=(i&1)?dev:canon;auto tier=(i&1)?GGML_EXPERT_STORE_DEVICE:GGML_EXPERT_STORE_HOST;if(ggml_expert_store_prepare_copy(&m1,0,0,tier,loc,&ticket)){if(!ggml_expert_store_publish_copy(&m1,&ticket))stress_ok=false;ggml_expert_store_try_reclaim(&m1,0,0);}}stop=true;for(auto&th:readers)th.join();ok(stress_ok,"concurrent pin publish unpin stress");ggml_expert_store_model_end(&m1);ggml_expert_store_model_end(&m2);
 
- char path[]="/tmp/expert-split-XXXXXX";int fd=mkstemp(path);const char a[]="gate",u[]="up",d[]="down";write(fd,a,sizeof(a));write(fd,u,sizeof(u));write(fd,d,sizeof(d));int fds[]={fd};auto*src=ggml_expert_model_source_create(fds,1);ok(src,"source create");size_t afi[3]={0,0,0};uint64_t aoff[3]={0,sizeof(a),sizeof(a)+sizeof(u)};size_t an[3]={sizeof(a),sizeof(u),sizeof(d)};ok(ggml_expert_model_source_capture_data(src,0,0,sizeof(a))&&!memcmp(ggml_expert_model_source_capture_data(src,0,0,sizeof(a)),a,sizeof(a)),"capture mapping exposes source bytes");ok(ggml_expert_model_source_add_bundle_ranges(src,5,0,afi,aoff,an)&&ggml_expert_model_source_finish_capture(src),"asynchronous whole-bundle range identity");char ar[32]{};size_t arn=0;ok(ggml_expert_model_source_recovery_read(src,5,0,ar,sizeof(ar),&arn)&&arn==sizeof(a)+sizeof(u)+sizeof(d),"asynchronous range recovery identity");ok(!ggml_expert_model_source_add_part(src,4,0,2,0,sizeof(a),sizeof(u),u),"reordered first part rejected atomically");ok(ggml_expert_model_source_add_part(src,4,0,1,0,0,sizeof(a),a)&&ggml_expert_model_source_add_part(src,4,0,2,0,sizeof(a),sizeof(u),u)&&ggml_expert_model_source_add_part(src,4,0,3,0,sizeof(a)+sizeof(u),sizeof(d),d),"gate up down completes atomically");ok(!ggml_expert_model_source_add_part(src,4,0,3,0,0,sizeof(d),d),"duplicate part rejected");char rr[32]{};size_t rn=0;ok(ggml_expert_model_source_recovery_read(src,4,0,rr,sizeof(rr),&rn),"three-part recovery");ggml_expert_model_source_destroy(src);close(fd);unlink(path);
+ char path[]="/tmp/expert-split-XXXXXX";int fd=mkstemp(path);const char a[]="gate",u[]="up",d[]="down";write(fd,a,sizeof(a));write(fd,u,sizeof(u));write(fd,d,sizeof(d));int fds[]={fd};auto*src=ggml_expert_model_source_create(fds,1);ok(src,"source create");size_t afi[3]={0,0,0};uint64_t aoff[3]={0,sizeof(a),sizeof(a)+sizeof(u)};size_t an[3]={sizeof(a),sizeof(u),sizeof(d)};ok(ggml_expert_model_source_capture_data(src,0,0,sizeof(a))&&!memcmp(ggml_expert_model_source_capture_data(src,0,0,sizeof(a)),a,sizeof(a)),"capture mapping exposes source bytes");ok(ggml_expert_model_source_add_bundle_ranges(src,5,0,afi,aoff,an)&&ggml_expert_model_source_finish_capture(src),"asynchronous whole-bundle range identity");char ar[32]{};size_t arn=0;ok(ggml_expert_model_source_recovery_read(src,5,0,ar,sizeof(ar),&arn)&&arn==sizeof(a)+sizeof(u)+sizeof(d),"asynchronous range recovery identity");ok(!ggml_expert_model_source_add_part(src,4,0,2,0,sizeof(a),sizeof(u),u),"reordered first part rejected atomically");ok(ggml_expert_model_source_add_part(src,4,0,1,0,0,sizeof(a),a)&&ggml_expert_model_source_add_part(src,4,0,2,0,sizeof(a),sizeof(u),u)&&ggml_expert_model_source_add_part(src,4,0,3,0,sizeof(a)+sizeof(u),sizeof(d),d),"gate up down completes atomically");ok(!ggml_expert_model_source_add_part(src,4,0,3,0,0,sizeof(d),d),"duplicate part rejected");char rr[32]{};size_t rn=0;ok(ggml_expert_model_source_recovery_read(src,4,0,rr,sizeof(rr),&rn),"three-part recovery");
+ // xxh3 tamper detection in the ordinary unit run (m2-tests item 5): corrupt
+ // one byte of the on-disk source; every later recovery must fail.
+ {unsigned char x;ok(pread(fd,&x,1,0)==1,"read tamper byte");x^=1;ok(pwrite(fd,&x,1,0)==1,"tamper source byte");
+  ok(!ggml_expert_model_source_recovery_read(src,4,0,rr,sizeof(rr),&rn),"tampered bundle recovery fails (xxh3)");
+  ok(!ggml_expert_model_source_recovery_read(src,5,0,rr,sizeof(rr),&rn),"tampered range-identity bundle recovery fails (xxh3)");
+  x^=1;ok(pwrite(fd,&x,1,0)==1,"restore source byte");
+  ok(ggml_expert_model_source_recovery_read(src,4,0,rr,sizeof(rr),&rn),"restored bundle recovers again");}
+ ggml_expert_model_source_destroy(src);close(fd);unlink(path);
  fprintf(stderr,"Expert Store V2 tests: %s\n",fails?"FAILED":"OK");return fails?1:0;
 }
