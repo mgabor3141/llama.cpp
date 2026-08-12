@@ -158,6 +158,8 @@ struct ggml_moe_cache_api {
 
     // The scheduler owns one cache session. backends contains the scheduler's actual backend set, so the provider can use only selected CUDA devices.
     void * (*session_create)(void * const * backends, int n_backends, const struct ggml_moe_cache_config * config);
+    // Called exactly after KV and worst-case graph reservations. Failure makes the context unusable.
+    int    (*session_post_reserve)(void * session);
     void   (*session_destroy)(void * session);
     // NULL and dormant sessions still create a suppressing thread-local scope.
     void   (*session_enter)(void * session);
@@ -198,6 +200,7 @@ GGML_API struct ggml_moe_cache_api ggml_moe_cache;
 GGML_API void ggml_moe_cache_unregister(const void * owner);
 GGML_API void ggml_backend_sched_set_moe_cache(
         ggml_backend_sched_t sched, enum ggml_moe_cache_mode mode, size_t budget_mib);
+GGML_API int ggml_backend_sched_moe_cache_post_reserve(ggml_backend_sched_t sched);
 
 #ifdef __cplusplus
 }

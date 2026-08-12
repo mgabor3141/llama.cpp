@@ -678,8 +678,9 @@ void llama_context::sched_reserve() {
     const bool moe_cache_eligible = llama_model_has_cacheable_moe_weights(
             model, (llama_moe_cache_mode)cparams.moe_cache_mode,
             cparams.moe_cache_budget_mib, backend_ptrs);
-    const ggml_moe_cache_mode moe_cache_mode = moe_cache_eligible
-        ? (ggml_moe_cache_mode)cparams.moe_cache_mode : GGML_MOE_CACHE_MODE_OFF;
+    const bool expert_store_m2 = ggml_expert_store_v2_enabled() && getenv("LLAMA_EXPERT_STORE_M2");
+    const ggml_moe_cache_mode moe_cache_mode = expert_store_m2 ? GGML_MOE_CACHE_MODE_ON : (moe_cache_eligible
+        ? (ggml_moe_cache_mode)cparams.moe_cache_mode : GGML_MOE_CACHE_MODE_OFF);
     const char * moe_cache_requested = "provider";
     switch (cparams.moe_cache_mode) {
         case LLAMA_MOE_CACHE_MODE_OFF:  moe_cache_requested = "off";  break;
@@ -790,6 +791,10 @@ void llama_context::sched_reserve() {
         LLAMA_LOG_INFO("%s: graph splits = %d\n", __func__, n_splits_pp);
     } else {
         LLAMA_LOG_INFO("%s: graph splits = %d (with bs=%d), %d (with bs=1)\n", __func__, n_splits_pp, n_tokens, n_splits_tg);
+    }
+
+    if (!ggml_backend_sched_moe_cache_post_reserve(sched.get())) {
+        throw std::runtime_error("expert-store device arena post-reserve claim failed");
     }
 
     const int64_t t_end_us = ggml_time_us();

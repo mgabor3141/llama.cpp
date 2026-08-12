@@ -3561,6 +3561,19 @@ static void * moe_cache_session_create(
     }
 }
 
+static int moe_cache_session_post_reserve(void * opaque) {
+    auto * session = (moe_cache_session *) opaque;
+    if (!session) return 1;
+    for (auto & device : session->devices) {
+        if (!moe_cache_prepare_budget(*session, *device)) {
+            MOE_CACHE_LOG("[moe-cache] CUDA%d post-reserve arena quota claim failed closed\n", device->physical);
+            session->dormant.store(true);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static void moe_cache_cancel_queue_locked(
         moe_cache_device & device, const void * base, size_t size, bool all) {
     for (auto it = device.queue.begin(); it != device.queue.end();) {
@@ -7347,6 +7360,7 @@ void ggml_moe_cache_register(const void * owner) {
     ggml_moe_cache.managed_wave_commit = moe_cache_managed_wave_commit;
     ggml_moe_cache.managed_fused_begin = moe_cache_managed_fused_begin;
     ggml_moe_cache.session_create = moe_cache_session_create;
+    ggml_moe_cache.session_post_reserve = moe_cache_session_post_reserve;
     ggml_moe_cache.session_destroy = moe_cache_session_destroy;
     ggml_moe_cache.session_enter = moe_cache_session_enter;
     ggml_moe_cache.session_leave = moe_cache_session_leave;

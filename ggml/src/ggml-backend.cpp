@@ -2019,6 +2019,12 @@ void ggml_backend_sched_set_moe_cache(
             cache_backends, sched->n_backends, &config);
 }
 
+int ggml_backend_sched_moe_cache_post_reserve(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    if (!sched->moe_cache_session || !ggml_moe_cache.session_post_reserve) return 1;
+    return ggml_moe_cache.session_post_reserve(sched->moe_cache_session);
+}
+
 void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {
         return;
