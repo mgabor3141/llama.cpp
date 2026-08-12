@@ -91,6 +91,10 @@ GGML_API int ggml_expert_store_try_reclaim(const void * model, int32_t layer, in
 GGML_API int ggml_expert_store_try_prepare_canonical_host(const void * model, int32_t layer, int64_t expert,
         struct ggml_expert_store_ticket * ticket);
 
+// M2 measured-cost dispatch admission.
+struct ggml_expert_store_admission_costs { double fixed_us[4]; };
+GGML_API int ggml_expert_store_admit_gpu_rows(int rows, int prefill, int device_only, double cpu_row_us, const struct ggml_expert_store_admission_costs * costs);
+
 #ifdef __cplusplus
 }
 #endif

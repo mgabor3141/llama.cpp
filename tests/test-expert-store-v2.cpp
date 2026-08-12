@@ -19,6 +19,7 @@ static void ok(bool v,const char*m){if(!v){fprintf(stderr,"FAIL: %s\n",m);++fail
 template<class F> static void aborts(F fn,const char*m){pid_t p=fork();if(p==0){fn();_exit(0);}int st=0;waitpid(p,&st,0);ok(WIFSIGNALED(st)&&WTERMSIG(st)==SIGABRT,m);}
 
 int main(int argc,char**argv){
+ { ggml_expert_store_admission_costs c{{16.468,26.154,61.459,108.521}}; ok(!ggml_expert_store_admit_gpu_rows(0,0,0,257,&c),"zero rows rejected"); ok(ggml_expert_store_admit_gpu_rows(1,0,0,257,&c),"measured one-row dispatch admitted"); ok(!ggml_expert_store_admit_gpu_rows(1,0,0,10,&c),"small dual-readable node host preferred"); ok(ggml_expert_store_admit_gpu_rows(1,0,1,1,&c),"device-only forces dispatch"); }
  if(argc==4&&std::string(argv[1])=="--fixture-tamper"){
   int in=open(argv[2],O_RDONLY),out=open(argv[3],O_CREAT|O_TRUNC|O_RDWR,0600);if(in<0||out<0||ioctl(out,FICLONE,in))return 10;close(in);
   gguf_init_params gp={true,nullptr};gguf_context*g=gguf_init_from_file(argv[3],gp);if(!g)return 11;size_t off=0,n=0;for(int i=0;i<gguf_get_n_tensors(g);++i)if(strstr(gguf_get_tensor_name(g,i),"ffn_gate_exps.weight")){off=gguf_get_data_offset(g)+gguf_get_tensor_offset(g,i);n=gguf_get_tensor_size(g,i)/64;break;}gguf_free(g);if(!n)return 12;
