@@ -134,6 +134,7 @@ int es2_post_reserve(const void * model, int32_t n_layers, int64_t n_experts) {
     if (!es2_enabled()) {
         return 1;
     }
+    ggml_expert_model_source * source = ggml_expert_store_v2_gpu_source();
     std::lock_guard<std::mutex> lock(g_es2.mu);
     es2_state & s = g_es2;
     if (s.claimed && s.model == model) {
@@ -281,39 +282,37 @@ int es2_post_reserve(const void * model, int32_t n_layers, int64_t n_experts) {
         }
         for (int64_t k = 0; k < per_layer && slot < want_slots; ++k, ++slot) {
             const int64_t expert = order[k];
-            ggml_expert_store_pin pin = {};
-            if (!ggml_expert_store_pin_read(model, layer, expert, &pin)) {
-                ES2_LOG("[expert-store-v2] upload pin failed for (%d,%" PRId64 ")\n", layer, expert);
-                es2_free_all_locked(s);
-                return 0;
+            // Original-format bundle bytes come from the persistent GGUF
+            // source (verified against the first-read xxh3); the host arena
+            // may hold repacked bytes that the GPU kernels cannot consume.
+            const size_t bundle_bytes = s.role_bytes[0] + s.role_bytes[1] + s.role_bytes[2];
+            bool ok = source != nullptr && bundle_bytes <= s.h_staging_bytes;
+            if (ok && bundle_bytes > s.h_staging_bytes - staged) {
+                ok = flush();
+            }
+            char * st = s.h_staging + staged;
+            size_t got = 0;
+            if (ok) {
+                ok = ggml_expert_model_source_recovery_read(source, (uint64_t) layer, expert,
+                                                            st, bundle_bytes, &got) != 0 &&
+                     got == bundle_bytes;
             }
             char * base = s.arena + (size_t) slot * stride;
             void * dev_parts[3];
-            bool ok = pin.tier == GGML_EXPERT_STORE_HOST;
+            size_t part_off = 0;
             for (int r = 0; ok && r < 3; ++r) {
-                ok = pin.part_bytes[r] == s.role_bytes[r];
                 dev_parts[r] = base + s.role_off[r];
-                if (!ok) {
-                    ES2_LOG("[expert-store-v2] bundle (%d,%" PRId64 ") part %d size mismatch\n", layer, expert, r);
-                    break;
-                }
-                if (pin.part_bytes[r] > s.h_staging_bytes - staged) {
-                    ok = flush();
-                }
-                if (ok) {
-                    char * st = s.h_staging + staged;
-                    memcpy(st, pin.parts[r], pin.part_bytes[r]);
-                    staged += pin.part_bytes[r];
-                    ok = es2_cuda_ok(cudaMemcpyAsync(dev_parts[r], st, pin.part_bytes[r],
-                                                     cudaMemcpyHostToDevice, s.stream), "bundle upload");
-                }
+                ok = es2_cuda_ok(cudaMemcpyAsync(dev_parts[r], st + part_off, s.role_bytes[r],
+                                                 cudaMemcpyHostToDevice, s.stream), "bundle upload");
+                part_off += s.role_bytes[r];
             }
+            staged += bundle_bytes;
             ggml_expert_store_ticket ticket = {};
             if (ok) {
                 ok = ggml_expert_store_prepare_copy(model, layer, expert, GGML_EXPERT_STORE_DEVICE, dev_parts, &ticket) != 0;
             }
-            ggml_expert_store_unpin_read(model, &pin);
             if (!ok) {
+                ES2_LOG("[expert-store-v2] source upload failed for (%d,%" PRId64 ")\n", layer, expert);
                 es2_free_all_locked(s);
                 return 0;
             }

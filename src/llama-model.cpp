@@ -1839,7 +1839,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         pimpl->expert_store_test_copies.clear();pimpl->expert_store_test_copies.reserve((all?hparams.n_expert:1)*3);
         for(int e=all?0:expert;e<=(all?(int)hparams.n_expert-1:expert);++e){ggml_expert_store_pin pin{};if(!ggml_expert_store_pin_read(this,layer,e,&pin))throw std::runtime_error("failed to pin device-copy test source");void*parts[3]{};
             for(int r=0;r<3;++r){pimpl->expert_store_test_copies.emplace_back(pin.part_bytes[r]);memcpy(pimpl->expert_store_test_copies.back().data(),pin.parts[r],pin.part_bytes[r]);parts[r]=pimpl->expert_store_test_copies.back().data();}
-            ggml_expert_store_ticket ticket{};if(!ggml_expert_store_prepare_copy(this,layer,e,GGML_EXPERT_STORE_DEVICE,parts,&ticket)||!ggml_expert_store_publish_copy(this,&ticket)||!ggml_expert_store_unpin_read(this,&pin)||!ggml_expert_store_try_reclaim(this,layer,e))throw std::runtime_error("failed to publish device-copy test source");}
+            // M2 semantics: DEVICE-tier copies are real device memory the CPU
+            // kernels must never dereference, so this relocated-copy fixture
+            // publishes at HOST tier (same generation-qualified pin coverage).
+            ggml_expert_store_ticket ticket{};if(!ggml_expert_store_prepare_copy(this,layer,e,GGML_EXPERT_STORE_HOST,parts,&ticket)||!ggml_expert_store_publish_copy(this,&ticket)||!ggml_expert_store_unpin_read(this,&pin)||!ggml_expert_store_try_reclaim(this,layer,e))throw std::runtime_error("failed to publish device-copy test source");}
         fprintf(stderr,"M1_STOCK_DEVICE_COPY=%s\n",spec);
     }
     if (ggml_expert_store_v2_enabled() && getenv("LLAMA_EXPERT_STORE_VALIDATE_SOURCE")) { size_t validated=0;if(!ggml_expert_model_source_validate_all(pimpl->expert_source,&validated)||validated!=layers.size()*hparams.n_expert)throw std::runtime_error("expert source all-bundle validation failed");fprintf(stderr,"M1_SOURCE_BUNDLES_VALIDATED=%zu\n",validated); }
@@ -1914,6 +1917,10 @@ size_t llama_model::n_tensors() const {
 
 size_t llama_model::n_devices() const {
     return devices.size();
+}
+
+struct ggml_expert_model_source * llama_model::expert_store_gguf_source() const {
+    return pimpl->expert_source;
 }
 
 const float * llama_model::tensor_split() const {

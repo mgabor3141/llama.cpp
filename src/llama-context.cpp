@@ -803,7 +803,8 @@ void llama_context::sched_reserve() {
     // Failure is fail-closed: the context is unusable.
     if (ggml_expert_store_v2_enabled() &&
         !ggml_expert_store_v2_post_reserve(&model,
-            (int32_t) model.hparams.n_layer(), (int64_t) model.hparams.n_expert)) {
+            (int32_t) model.hparams.n_layer(), (int64_t) model.hparams.n_expert,
+            model.expert_store_gguf_source())) {
         throw std::runtime_error("expert-store V2 device arena post-reserve claim failed");
     }
 

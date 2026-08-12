@@ -241,4 +241,44 @@ void ggml_expert_store_admission_env(ggml_expert_store_admission_costs*costs,dou
 static ggml_expert_store_gpu_hooks g_gpu_hooks;static std::atomic<bool> g_gpu_hooks_set{false};
 void ggml_expert_store_set_gpu_hooks(const ggml_expert_store_gpu_hooks*h){if(h){g_gpu_hooks=*h;g_gpu_hooks_set=true;}else g_gpu_hooks_set=false;}
 const ggml_expert_store_gpu_hooks*ggml_expert_store_gpu_hooks_get(void){return g_gpu_hooks_set?&g_gpu_hooks:nullptr;}
-int ggml_expert_store_v2_post_reserve(const void*model,int32_t n_layers,int64_t n_experts){const ggml_expert_store_gpu_hooks*h=ggml_expert_store_gpu_hooks_get();if(!h||!h->post_reserve)return 1;return h->post_reserve(model,n_layers,n_experts);}
+static ggml_expert_model_source * g_gpu_source = nullptr;
+ggml_expert_model_source * ggml_expert_store_v2_gpu_source(void){return g_gpu_source;}
+int ggml_expert_store_v2_post_reserve(const void*model,int32_t n_layers,int64_t n_experts,ggml_expert_model_source*source){const ggml_expert_store_gpu_hooks*h=ggml_expert_store_gpu_hooks_get();if(!h||!h->post_reserve)return 1;g_gpu_source=source;const int ok=h->post_reserve(model,n_layers,n_experts);g_gpu_source=nullptr;return ok;}
+
+static int m2_repin_host(const void*tensor,int expert,ggml_expert_store_pin*pin,int*role){
+    ggml_expert_store_pin host_pin;int host_role;
+    if(!ggml_expert_store_pin_tensor_read_tier(tensor,expert,GGML_EXPERT_STORE_HOST,&host_pin,&host_role))return 0;
+    ggml_expert_store_unpin_read(nullptr,pin);*pin=host_pin;*role=host_role;return 1;
+}
+int ggml_expert_store_m2_admit(const void*tensor,int n_as,const int64_t*counts,ggml_expert_store_pin*pins,int*roles,const unsigned char*valid,size_t expert_bytes,int prefill,int64_t*out_gpu_rows){
+    int64_t gpu_rows=0;int gpu_experts=0;
+    for(int e=0;e<n_as;++e)if(counts[e]>0&&valid[e]&&pins[e].tier==GGML_EXPERT_STORE_DEVICE){gpu_rows+=counts[e];++gpu_experts;}
+    if(out_gpu_rows)*out_gpu_rows=gpu_rows;
+    if(gpu_rows==0)return 0;
+    if(gpu_rows<=GGML_EXPERT_STORE_V2_MAX_GPU_ROWS){
+        ggml_expert_store_admission_costs costs;double bw=0;ggml_expert_store_admission_env(&costs,&bw);
+        // CPU alternative streams each GPU-set expert part once per node.
+        const double cpu_row_us=((double)expert_bytes*gpu_experts)/(bw*1000.0*(double)gpu_rows);
+        if(ggml_expert_store_admit_gpu_rows((int)gpu_rows,prefill,0,cpu_row_us,&costs))return 1;
+        // Below the measured crossover: host-preferred execution; device-only
+        // bundles (no live host copy) force dispatch (design r3 §5.4).
+        int device_only=0;
+        for(int e=0;e<n_as;++e){
+            if(!(counts[e]>0&&valid[e]&&pins[e].tier==GGML_EXPERT_STORE_DEVICE))continue;
+            if(!m2_repin_host(tensor,e,&pins[e],&roles[e]))device_only=1;
+        }
+        if(!device_only)return 0;
+        if(out_gpu_rows){*out_gpu_rows=0;for(int e=0;e<n_as;++e)if(counts[e]>0&&valid[e]&&pins[e].tier==GGML_EXPERT_STORE_DEVICE)*out_gpu_rows+=counts[e];}
+        return 1;
+    }
+    // Oversized GPU set (large prefill node): whole node on CPU when host
+    // copies exist; otherwise the caller must fail closed.
+    return ggml_expert_store_m2_host_plan(tensor,n_as,counts,pins,roles,valid)?0:-1;
+}
+int ggml_expert_store_m2_host_plan(const void*tensor,int n_as,const int64_t*counts,ggml_expert_store_pin*pins,int*roles,const unsigned char*valid){
+    for(int e=0;e<n_as;++e){
+        if(!(counts[e]>0&&valid[e]&&pins[e].tier!=GGML_EXPERT_STORE_HOST))continue;
+        if(!m2_repin_host(tensor,e,&pins[e],&roles[e]))return 0;
+    }
+    return 1;
+}

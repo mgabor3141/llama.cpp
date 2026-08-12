@@ -129,7 +129,26 @@ struct ggml_expert_store_gpu_hooks {
 };
 GGML_API void ggml_expert_store_set_gpu_hooks(const struct ggml_expert_store_gpu_hooks * hooks);
 GGML_API const struct ggml_expert_store_gpu_hooks * ggml_expert_store_gpu_hooks_get(void);
-GGML_API int ggml_expert_store_v2_post_reserve(const void * model, int32_t n_layers, int64_t n_experts);
+// The persistent GGUF source supplies original-format bundle bytes for device
+// upload (the host arena may hold repacked bytes).
+GGML_API int ggml_expert_store_v2_post_reserve(const void * model, int32_t n_layers, int64_t n_experts,
+        struct ggml_expert_model_source * source);
+// Valid only during a post_reserve hook invocation.
+GGML_API struct ggml_expert_model_source * ggml_expert_store_v2_gpu_source(void);
+
+// Shared M2 coordinator helpers (thread 0 only). m2_admit applies the
+// measured admission rule to the DEVICE-tier experts of one node: returns 1
+// when the device set must dispatch (pins stay DEVICE), 0 when every routed
+// expert is CPU-executable via live HOST pins, -1 when a CPU-bound expert has
+// no readable host copy (graph-fatal for the caller). m2_host_plan demotes
+// any remaining DEVICE-tier pins with CPU rows to host pins (safety net).
+GGML_API int ggml_expert_store_m2_admit(const void * tensor, int n_as,
+        const int64_t * matrix_row_counts, struct ggml_expert_store_pin * pins,
+        int * roles, const unsigned char * valid, size_t expert_bytes, int prefill,
+        int64_t * out_gpu_rows);
+GGML_API int ggml_expert_store_m2_host_plan(const void * tensor, int n_as,
+        const int64_t * matrix_row_counts, struct ggml_expert_store_pin * pins,
+        int * roles, const unsigned char * valid);
 
 #ifdef __cplusplus
 }

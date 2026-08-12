@@ -656,6 +656,9 @@ struct llama_model {
     size_t size() const; // file size
     size_t n_tensors() const;
     size_t n_devices() const;
+
+    // Expert Store V2: model-owned persistent GGUF source (NULL when off).
+    struct ggml_expert_model_source * expert_store_gguf_source() const;
     const float * tensor_split() const;
 
     uint32_t n_gpu_layers() const;

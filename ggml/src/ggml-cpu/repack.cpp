@@ -19,6 +19,10 @@
 #include "repack.h"
 #include "../ggml-expert-store-v2.h"
 
+// defined in ggml-cpu.c (struct ggml_threadpool is private to it)
+extern "C" void ggml_threadpool_set_ec_failed(struct ggml_threadpool * tp);
+extern "C" int  ggml_threadpool_ec_is_failed(const struct ggml_threadpool * tp);
+
 #if defined(__GNUC__)
 #pragma GCC diagnostic ignored "-Woverlength-strings"
 #endif
@@ -4178,6 +4182,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
                     size += sizeof_mmid_row_mapping*ne02*(ne12 + 1);
                     size += ne02*(sizeof(ggml_expert_store_pin)+sizeof(int)+1);
+                    size += 3*GGML_EXPERT_STORE_V2_MAX_GPU_ROWS*sizeof(void *) + sizeof(int64_t);
 
                     return true;
                 }
@@ -4429,7 +4434,8 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
         GGML_ASSERT(params->wsize >=
                 (GGML_PAD(nbw3, sizeof(int64_t)) +
-                 n_as*(ne12 + 1)*sizeof(mmid_row_mapping) + n_as*(sizeof(ggml_expert_store_pin)+sizeof(int)+1))
+                 n_as*(ne12 + 1)*sizeof(mmid_row_mapping) + n_as*(sizeof(ggml_expert_store_pin)+sizeof(int)+1) +
+                 3*GGML_EXPERT_STORE_V2_MAX_GPU_ROWS*sizeof(void *))
                 );
 
         auto * wdata          = (char *)params->wdata;
@@ -4439,6 +4445,13 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         auto * matrix_row_counts = (int64_t *) (wdata_src1_end);                                        // [n_as]
         struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *) (matrix_row_counts + n_as); // [n_as][ne12]
         auto * store_pins=(ggml_expert_store_pin*)(matrix_rows+n_as*ne12);auto * store_roles=(int*)(store_pins+n_as);auto * store_valid=(unsigned char*)(store_roles+n_as);
+        auto * v2_parts=(const void **)GGML_PAD((uintptr_t)(store_valid+n_as),sizeof(void *));
+        auto * v2_acts=(const float **)(v2_parts+GGML_EXPERT_STORE_V2_MAX_GPU_ROWS);
+        auto * v2_dst=(float **)(v2_acts+GGML_EXPERT_STORE_V2_MAX_GPU_ROWS);
+        const ggml_expert_store_gpu_hooks * v2_hooks =
+            ggml_expert_store_is_buffer(src0->buffer) ? ggml_expert_store_gpu_hooks_get() : nullptr;
+        void * v2_node = nullptr;
+        int    v2_n_rows = 0;
 
         // src1: float32 => param type
         for (int64_t i12 = 0; i12 < ne12; ++i12) {
@@ -4471,8 +4484,76 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         }
 
         ggml_barrier(params->threadpool);
-        if(ith==0&&ggml_expert_store_is_buffer(src0->buffer))for(int e=0;e<n_as;++e)if(matrix_row_counts[e]>0){if(!ggml_expert_store_pin_tensor_read(src0,e,&store_pins[e],&store_roles[e]))GGML_ABORT("expert-store: repack read plan pin failed");store_valid[e]=1;}
+        if(ith==0&&ggml_expert_store_is_buffer(src0->buffer)){
+            for(int e=0;e<n_as;++e)if(matrix_row_counts[e]>0){if(!ggml_expert_store_pin_tensor_read(src0,e,&store_pins[e],&store_roles[e]))GGML_ABORT("expert-store: repack read plan pin failed");store_valid[e]=1;}
+            if (getenv("LLAMA_EXPERT_STORE_TRACE")) {
+                const char * blk = strstr(src0->name, "blk.");
+                const int v2_layer = blk ? atoi(blk + 4) : -1;
+                for (int e = 0; e < n_as; ++e) if (matrix_row_counts[e] > 0) {
+                    fprintf(stderr, "ES2_TRACE layer=%d expert=%d n=%d\n", v2_layer, e, (int) matrix_row_counts[e]);
+                }
+            }
+            // M2 overlap partition (design r3 §5.1a): identical contract to the
+            // stock coordinator in ggml-cpu.c. The device copies hold original-
+            // format bytes (uploaded from the GGUF source), so the GPU set uses
+            // the store dispatcher while CPU rows keep the repacked host bytes.
+            if (v2_hooks && v2_hooks->active && v2_hooks->active(nullptr)) {
+                int64_t v2_gpu_rows = 0;
+                const int v2_admitted = ggml_expert_store_m2_admit(
+                    src0, n_as, matrix_row_counts, store_pins, store_roles, store_valid,
+                    nb02, ids->ne[1] > 1, &v2_gpu_rows);
+                if (v2_admitted < 0) {
+                    GGML_LOG_ERROR("expert-store: oversized GPU set with device-only bundle (graph-fatal)\n");
+                    ggml_threadpool_set_ec_failed(params->threadpool);
+                } else if (v2_admitted > 0 && v2_gpu_rows > 0 &&
+                           v2_hooks->node_begin(nullptr, (int) src0->type, ne00, ne01, (int) v2_gpu_rows, &v2_node)) {
+                    int v2_nr = 0;
+                    for (int e = 0; e < n_as; ++e) {
+                        if (!(matrix_row_counts[e] > 0 && store_valid[e] &&
+                              store_pins[e].tier == GGML_EXPERT_STORE_DEVICE)) {
+                            continue;
+                        }
+                        for (int64_t j = 0; j < matrix_row_counts[e]; ++j) {
+                            const mmid_row_mapping rm = MMID_MATRIX_ROW(e, j);
+                            v2_acts[v2_nr] = (const float *)((const char *) src1->data +
+                                (rm.i1 % ne11)*nb11 + rm.i2*nb12);
+                            v2_dst[v2_nr] = (float *)((char *) dst->data + rm.i1*nb1 + rm.i2*nb2);
+                            v2_parts[v2_nr] = store_pins[e].parts[store_roles[e]];
+                            v2_nr++;
+                        }
+                        matrix_row_counts[e] = 0;
+                    }
+                    v2_n_rows = v2_nr;
+                    if (!v2_hooks->node_enqueue(v2_node, v2_n_rows, v2_parts, v2_acts)) {
+                        GGML_LOG_ERROR("expert-store: M2 GPU enqueue failed (graph-fatal)\n");
+                        v2_hooks->node_end(v2_node);
+                        v2_node = nullptr;
+                        ggml_threadpool_set_ec_failed(params->threadpool);
+                    }
+                } else if (v2_admitted > 0 && v2_gpu_rows > 0) {
+                    if (!ggml_expert_store_m2_host_plan(src0, n_as, matrix_row_counts, store_pins, store_roles, store_valid)) {
+                        GGML_LOG_ERROR("expert-store: GPU shape refusal with device-only bundle (graph-fatal)\n");
+                        ggml_threadpool_set_ec_failed(params->threadpool);
+                    }
+                }
+            }
+            // Safety net: CPU rows must never dereference a device pointer.
+            if (!ggml_threadpool_ec_is_failed(params->threadpool) &&
+                !ggml_expert_store_m2_host_plan(src0, n_as, matrix_row_counts, store_pins, store_roles, store_valid)) {
+                GGML_LOG_ERROR("expert-store: CPU rows over a device-only bundle (graph-fatal)\n");
+                ggml_threadpool_set_ec_failed(params->threadpool);
+            }
+        }
         ggml_barrier(params->threadpool);
+        if (ggml_threadpool_ec_is_failed(params->threadpool)) {
+            ggml_barrier(params->threadpool);
+            if (ith == 0) {
+                if (v2_node && v2_hooks) v2_hooks->node_end(v2_node);
+                for (int e = 0; e < n_as; ++e) if (store_valid[e]) ggml_expert_store_unpin_read(nullptr, &store_pins[e]);
+            }
+            ggml_barrier(params->threadpool);
+            return;
+        }
 
         // compute each matrix multiplication in sequence
         for (int cur_a = 0; cur_a < n_as; ++cur_a) {
@@ -4519,7 +4600,21 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                     src0_cur + src0_cur_start * nb01, src1_col, 1, src0_cur_end - src0_cur_start);
             }
         }
-        ggml_barrier(params->threadpool);if(ith==0)for(int e=0;e<n_as;++e)if(store_valid[e])ggml_expert_store_unpin_read(nullptr,&store_pins[e]);ggml_barrier(params->threadpool);
+        ggml_barrier(params->threadpool);
+        if (ith == 0) {
+            if (v2_node) {
+                // The single CUDA sync per node: event wait + bounce scatter
+                // (§5.1a). Failure is graph-fatal fail-closed (§5.1b).
+                if (!v2_hooks->node_sync_scatter(v2_node, v2_n_rows, v2_dst)) {
+                    GGML_LOG_ERROR("expert-store: M2 post-overlap GPU failure (graph-fatal)\n");
+                    ggml_threadpool_set_ec_failed(params->threadpool);
+                }
+                v2_hooks->node_end(v2_node);
+                v2_node = nullptr;
+            }
+            for(int e=0;e<n_as;++e)if(store_valid[e])ggml_expert_store_unpin_read(nullptr,&store_pins[e]);
+        }
+        ggml_barrier(params->threadpool);
 #undef MMID_MATRIX_ROW
     }
 
