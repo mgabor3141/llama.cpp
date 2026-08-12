@@ -90,6 +90,8 @@ GGML_API int ggml_expert_store_cancel_copy(const void * model, const struct ggml
 GGML_API int ggml_expert_store_try_reclaim(const void * model, int32_t layer, int64_t expert);
 GGML_API int ggml_expert_store_try_prepare_canonical_host(const void * model, int32_t layer, int64_t expert,
         struct ggml_expert_store_ticket * ticket);
+// ggml types of the three registered role tensors (gate/up/down).
+GGML_API int ggml_expert_store_bundle_types(const void * model, int32_t layer, int64_t expert, int32_t types[3]);
 
 // M2 measured-cost dispatch admission.
 struct ggml_expert_store_admission_costs { double fixed_us[4]; };
