@@ -94,6 +94,42 @@ GGML_API int ggml_expert_store_try_prepare_canonical_host(const void * model, in
 // M2 measured-cost dispatch admission.
 struct ggml_expert_store_admission_costs { double fixed_us[4]; };
 GGML_API int ggml_expert_store_admit_gpu_rows(int rows, int prefill, int device_only, double cpu_row_us, const struct ggml_expert_store_admission_costs * costs);
+// Environment-configured admission inputs (LLAMA_EXPERT_STORE_CFIX_US,
+// LLAMA_EXPERT_STORE_CPU_GBPS) with measured defaults; parsed once.
+GGML_API void ggml_expert_store_admission_env(struct ggml_expert_store_admission_costs * costs, double * cpu_gbps);
+
+// M2 dual-readable publish: publish a DEVICE copy while keeping the live
+// HOST copy pinnable (KEEP_HOST_COPY, design r3 §5.4). keep_host is only
+// valid for a DEVICE-tier ticket over a HOST-authority bundle.
+GGML_API int ggml_expert_store_publish_copy_keep_host(const void * model, const struct ggml_expert_store_ticket * ticket);
+// Pin a live (non-retired, verified) copy of the requested tier; fails when
+// the bundle has no such copy. Used for host-preferred execution below the
+// measured dispatch crossover.
+GGML_API int ggml_expert_store_pin_tensor_read_tier(const void * tensor, int64_t expert,
+        enum ggml_expert_store_tier tier, struct ggml_expert_store_pin * pin, int * role);
+
+// M2 store-owned GPU dispatch seam. A CUDA provider registers hooks once at
+// backend load; all node_* entries are called by CPU coordinator thread 0
+// only. Failure after enqueue is graph-fatal fail-closed (design §5.1b).
+#define GGML_EXPERT_STORE_V2_MAX_GPU_ROWS 512
+struct ggml_expert_store_gpu_hooks {
+    // Claims the per-device slot arena + fixed pinned rings and uploads the
+    // static placement. Returns 0 on fail-closed claim failure.
+    int  (*post_reserve)(const void * model, int32_t n_layers, int64_t n_experts);
+    void (*release)(const void * model);
+    // Nonzero when a claimed arena with at least one device slot exists.
+    int  (*active)(const void * model);
+    int  (*node_begin)(const void * model, int wtype, int64_t n_in, int64_t n_out, int n_rows, void ** node);
+    // Async: pinned-staging activation copy, H2D, quantize, slot-indexed
+    // matvec, D2H into the pinned result bounce, one recorded event.
+    int  (*node_enqueue)(void * node, int n_rows, const void * const * dev_parts, const float * const * acts);
+    // The single CUDA sync per node: event wait + bounce scatter into dst.
+    int  (*node_sync_scatter)(void * node, int n_rows, float * const * dst_rows);
+    void (*node_end)(void * node);
+};
+GGML_API void ggml_expert_store_set_gpu_hooks(const struct ggml_expert_store_gpu_hooks * hooks);
+GGML_API const struct ggml_expert_store_gpu_hooks * ggml_expert_store_gpu_hooks_get(void);
+GGML_API int ggml_expert_store_v2_post_reserve(const void * model, int32_t n_layers, int64_t n_experts);
 
 #ifdef __cplusplus
 }

@@ -1,0 +1,520 @@
+// Expert Store V2 M2: store-owned mixed CPU/GPU MUL_MAT_ID dispatch path.
+//
+// Owns (design r3 §5.1c): one per-device slot arena at bundle granularity,
+// a pinned activation staging buffer that thread 0 writes GPU-set rows into,
+// device activation/output buffers, a pinned result bounce buffer, and one
+// store-owned non-blocking compute stream with a single done event per node.
+// Deliberately independent of the V1 moe-cache session/multiwave machinery;
+// only the stateless kernel launchers (quantize_row_q8_1_cuda,
+// ggml_cuda_moe_cache_mmv) are shared.
+//
+// Failure contract (§5.1b): any CUDA failure after enqueue is graph-fatal
+// fail-closed; the dispatcher latches fatal and refuses further nodes.
+
+#include "common.cuh"
+#include "mmvq.cuh"
+#include "quantize.cuh"
+#include "../ggml-expert-store-v2.h"
+
+#include <algorithm>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#define ES2_LOG(...) do { fprintf(stderr, __VA_ARGS__); } while (0)
+
+namespace {
+
+constexpr int     es2_max_rows      = GGML_EXPERT_STORE_V2_MAX_GPU_ROWS;
+constexpr int64_t es2_act_row_cap   = 4096;  // f32 elements per activation row
+constexpr int64_t es2_out_row_cap   = 4096;  // f32 elements per output row
+
+struct es2_state {
+    std::mutex mu;
+    const void * model      = nullptr;
+    int          device     = 0;      // logical CUDA device
+    bool         claimed    = false;  // post_reserve completed for model
+    bool         fatal      = false;  // latched post-enqueue failure
+    bool         node_live  = false;
+
+    // device slot arena (bundle granularity)
+    char *   arena       = nullptr;
+    size_t   arena_bytes = 0;
+    size_t   slot_stride = 0;
+    int64_t  n_slots     = 0;
+    size_t   role_off[3]   = {0, 0, 0};
+    size_t   role_bytes[3] = {0, 0, 0};
+
+    // pinned staging for uploads (fixed, reused per bundle batch)
+    char *   h_staging       = nullptr;
+    size_t   h_staging_bytes = 0;
+
+    // fixed per-node buffers (depth 1: the single event sync inside each
+    // node proves the buffers are idle before the next node enqueues)
+    float *   h_act  = nullptr;   // pinned activation staging (§5.1c (a))
+    int32_t * h_ids  = nullptr;   // pinned slot ids + activation map
+    float *   h_out  = nullptr;   // pinned result bounce
+    char *    d_act  = nullptr;   // device activation ring (f32)
+    void *    d_act_q8 = nullptr; // device quantized activations
+    float *   d_out  = nullptr;   // device output ring
+    int32_t * d_ids  = nullptr;
+
+    cudaStream_t stream = nullptr;
+    cudaEvent_t  done   = nullptr;
+
+    // node bookkeeping
+    int     node_wtype = 0;
+    int     node_rows  = 0;
+    int64_t node_n_in  = 0;
+    int64_t node_n_out = 0;
+
+    // stats
+    long long nodes = 0, rows = 0, act_dedup = 0, refused_shape = 0;
+};
+
+es2_state g_es2;
+
+bool es2_enabled() {
+    const char * e = getenv("LLAMA_EXPERT_STORE_M2");
+    return ggml_expert_store_v2_enabled() && e && *e && strcmp(e, "0") != 0;
+}
+
+bool es2_cuda_ok(cudaError_t err, const char * what) {
+    if (err == cudaSuccess) {
+        return true;
+    }
+    ES2_LOG("[expert-store-v2] CUDA failure (%s): %s\n", what, cudaGetErrorString(err));
+    return false;
+}
+
+void es2_free_all_locked(es2_state & s) {
+    if (s.stream)   { cudaStreamSynchronize(s.stream); }
+    if (s.done)     { cudaEventDestroy(s.done);   s.done = nullptr; }
+    if (s.stream)   { cudaStreamDestroy(s.stream); s.stream = nullptr; }
+    if (s.arena)    { cudaFree(s.arena);    s.arena = nullptr; }
+    if (s.d_act)    { cudaFree(s.d_act);    s.d_act = nullptr; }
+    if (s.d_act_q8) { cudaFree(s.d_act_q8); s.d_act_q8 = nullptr; }
+    if (s.d_out)    { cudaFree(s.d_out);    s.d_out = nullptr; }
+    if (s.d_ids)    { cudaFree(s.d_ids);    s.d_ids = nullptr; }
+    if (s.h_staging){ cudaFreeHost(s.h_staging); s.h_staging = nullptr; }
+    if (s.h_act)    { cudaFreeHost(s.h_act); s.h_act = nullptr; }
+    if (s.h_ids)    { cudaFreeHost(s.h_ids); s.h_ids = nullptr; }
+    if (s.h_out)    { cudaFreeHost(s.h_out); s.h_out = nullptr; }
+    s.claimed = false;
+    s.model = nullptr;
+    s.n_slots = 0;
+    s.node_live = false;
+}
+
+// heat file: "<layer> <expert> <count>" lines (tools/expert-store/generate-heat.py)
+std::map<std::pair<int32_t, int64_t>, double> es2_load_heat(const char * path) {
+    std::map<std::pair<int32_t, int64_t>, double> heat;
+    FILE * f = fopen(path, "r");
+    if (!f) {
+        return heat;
+    }
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        long layer, expert; double count;
+        if (line[0] == '#') continue;
+        if (sscanf(line, "%ld %ld %lf", &layer, &expert, &count) == 3) {
+            heat[{(int32_t) layer, (int64_t) expert}] = count;
+        }
+    }
+    fclose(f);
+    return heat;
+}
+
+int es2_post_reserve(const void * model, int32_t n_layers, int64_t n_experts) {
+    if (!es2_enabled()) {
+        return 1;
+    }
+    std::lock_guard<std::mutex> lock(g_es2.mu);
+    es2_state & s = g_es2;
+    if (s.claimed && s.model == model) {
+        return 1; // idempotent for repeated sched_reserve on the same model
+    }
+    if (s.claimed) {
+        ES2_LOG("[expert-store-v2] second concurrent model claim fails closed\n");
+        return 0;
+    }
+    // Unit-test injection: claim ordering fail-closed.
+    if (getenv("LLAMA_EXPERT_STORE_TEST_CLAIM_FAIL")) {
+        ES2_LOG("[expert-store-v2] injected post-reserve claim failure (fail-closed)\n");
+        return 0;
+    }
+    double coverage = 0.0;
+    if (const char * e = getenv("LLAMA_EXPERT_STORE_COVERAGE")) {
+        coverage = atof(e) / 100.0;
+    }
+    if (coverage <= 0.0) {
+        return 1; // host-only: nothing to claim, dispatcher stays inactive
+    }
+    coverage = std::min(coverage, 1.0);
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
+        ES2_LOG("[expert-store-v2] coverage requested but no CUDA device: fail closed\n");
+        return 0;
+    }
+    s.device = 0;
+    if (const char * e = getenv("LLAMA_EXPERT_STORE_DEVICE")) {
+        s.device = atoi(e);
+    }
+    if (s.device < 0 || s.device >= n_dev || !es2_cuda_ok(cudaSetDevice(s.device), "set device")) {
+        return 0;
+    }
+
+    // Slot geometry from the first registered bundle; every uploaded bundle
+    // is validated against it.
+    ggml_expert_store_pin probe = {};
+    if (!ggml_expert_store_pin_read(model, 0, 0, &probe)) {
+        ES2_LOG("[expert-store-v2] cannot probe bundle (0,0) for slot geometry\n");
+        return 0;
+    }
+    const size_t align = 512;
+    size_t stride = 0;
+    for (int r = 0; r < 3; ++r) {
+        s.role_off[r]   = stride;
+        s.role_bytes[r] = probe.part_bytes[r];
+        stride += (probe.part_bytes[r] + align - 1) & ~(align - 1);
+    }
+    ggml_expert_store_unpin_read(model, &probe);
+    s.slot_stride = stride;
+
+    const int64_t per_layer = std::max<int64_t>(0, (int64_t) (coverage * (double) n_experts + 0.5));
+    const int64_t want_slots = (int64_t) n_layers * std::min<int64_t>(per_layer, n_experts);
+    if (want_slots <= 0) {
+        return 1;
+    }
+
+    // Fixed pinned/device node buffers.
+    const size_t act_bytes = (size_t) es2_max_rows * es2_act_row_cap * sizeof(float);
+    const size_t q8_rows   = (es2_act_row_cap + MATRIX_ROW_PADDING - 1) / MATRIX_ROW_PADDING * MATRIX_ROW_PADDING / QK8_1;
+    const size_t q8_bytes  = (size_t) es2_max_rows * q8_rows * sizeof(block_q8_1);
+    const size_t out_bytes = (size_t) es2_max_rows * es2_out_row_cap * sizeof(float);
+    const size_t ids_bytes = (size_t) es2_max_rows * 2 * sizeof(int32_t);
+    const size_t staging_bytes = 32ull << 20;
+
+    size_t reserve = 3ull << 30;
+    if (const char * e = getenv("LLAMA_EXPERT_STORE_RESERVE_MIB")) {
+        reserve = (size_t) atoll(e) << 20;
+    }
+    size_t free_b = 0, total_b = 0;
+    if (!es2_cuda_ok(cudaMemGetInfo(&free_b, &total_b), "mem info")) {
+        return 0;
+    }
+    const size_t fixed = act_bytes + q8_bytes + out_bytes + ids_bytes;
+    const size_t need  = (size_t) want_slots * stride + fixed;
+    if (free_b < reserve || free_b - reserve < need) {
+        ES2_LOG("[expert-store-v2] arena claim fails closed: need %zu MiB (+%zu MiB reserve), free %zu MiB\n",
+                need >> 20, reserve >> 20, free_b >> 20);
+        return 0;
+    }
+
+    if (!es2_cuda_ok(cudaMalloc((void **) &s.arena, (size_t) want_slots * stride), "arena alloc") ||
+        !es2_cuda_ok(cudaMalloc((void **) &s.d_act, act_bytes), "act alloc") ||
+        !es2_cuda_ok(cudaMalloc(&s.d_act_q8, q8_bytes), "q8 alloc") ||
+        !es2_cuda_ok(cudaMalloc((void **) &s.d_out, out_bytes), "out alloc") ||
+        !es2_cuda_ok(cudaMalloc((void **) &s.d_ids, ids_bytes), "ids alloc") ||
+        !es2_cuda_ok(cudaHostAlloc((void **) &s.h_staging, staging_bytes, cudaHostAllocPortable), "staging alloc") ||
+        !es2_cuda_ok(cudaHostAlloc((void **) &s.h_act, act_bytes, cudaHostAllocPortable), "pinned act alloc") ||
+        !es2_cuda_ok(cudaHostAlloc((void **) &s.h_ids, ids_bytes, cudaHostAllocPortable), "pinned ids alloc") ||
+        !es2_cuda_ok(cudaHostAlloc((void **) &s.h_out, out_bytes, cudaHostAllocPortable), "pinned out alloc") ||
+        !es2_cuda_ok(cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking), "stream create") ||
+        !es2_cuda_ok(cudaEventCreateWithFlags(&s.done, cudaEventDisableTiming), "event create")) {
+        es2_free_all_locked(s);
+        return 0;
+    }
+    s.arena_bytes     = (size_t) want_slots * stride;
+    s.h_staging_bytes = staging_bytes;
+
+    // Static placement: heat file if present, else uniform prior
+    // (lowest-index experts per layer, design §6.3).
+    std::map<std::pair<int32_t, int64_t>, double> heat;
+    if (const char * e = getenv("LLAMA_EXPERT_STORE_HEAT")) {
+        heat = es2_load_heat(e);
+        if (heat.empty()) {
+            ES2_LOG("[expert-store-v2] heat file '%s' unreadable/empty: uniform prior\n", e);
+        }
+    }
+
+    int64_t slot = 0;
+    size_t staged = 0;
+    std::vector<ggml_expert_store_ticket> pending;
+    std::vector<std::pair<int32_t, int64_t>> pending_keys;
+    auto flush = [&]() -> bool {
+        if (pending.empty()) {
+            return true;
+        }
+        if (!es2_cuda_ok(cudaStreamSynchronize(s.stream), "upload sync")) {
+            return false;
+        }
+        for (size_t i = 0; i < pending.size(); ++i) {
+            if (!ggml_expert_store_publish_copy_keep_host(model, &pending[i])) {
+                ES2_LOG("[expert-store-v2] publish failed for (%d,%" PRId64 ")\n",
+                        pending_keys[i].first, pending_keys[i].second);
+                return false;
+            }
+        }
+        pending.clear();
+        pending_keys.clear();
+        staged = 0;
+        return true;
+    };
+
+    for (int32_t layer = 0; layer < n_layers && slot < want_slots; ++layer) {
+        // rank experts for this layer
+        std::vector<int64_t> order(n_experts);
+        for (int64_t e = 0; e < n_experts; ++e) order[e] = e;
+        if (!heat.empty()) {
+            std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
+                auto ha = heat.find({layer, a}), hb = heat.find({layer, b});
+                const double va = ha == heat.end() ? 0.0 : ha->second;
+                const double vb = hb == heat.end() ? 0.0 : hb->second;
+                return va > vb;
+            });
+        }
+        for (int64_t k = 0; k < per_layer && slot < want_slots; ++k, ++slot) {
+            const int64_t expert = order[k];
+            ggml_expert_store_pin pin = {};
+            if (!ggml_expert_store_pin_read(model, layer, expert, &pin)) {
+                ES2_LOG("[expert-store-v2] upload pin failed for (%d,%" PRId64 ")\n", layer, expert);
+                es2_free_all_locked(s);
+                return 0;
+            }
+            char * base = s.arena + (size_t) slot * stride;
+            void * dev_parts[3];
+            bool ok = pin.tier == GGML_EXPERT_STORE_HOST;
+            for (int r = 0; ok && r < 3; ++r) {
+                ok = pin.part_bytes[r] == s.role_bytes[r];
+                dev_parts[r] = base + s.role_off[r];
+                if (!ok) {
+                    ES2_LOG("[expert-store-v2] bundle (%d,%" PRId64 ") part %d size mismatch\n", layer, expert, r);
+                    break;
+                }
+                if (pin.part_bytes[r] > s.h_staging_bytes - staged) {
+                    ok = flush();
+                }
+                if (ok) {
+                    char * st = s.h_staging + staged;
+                    memcpy(st, pin.parts[r], pin.part_bytes[r]);
+                    staged += pin.part_bytes[r];
+                    ok = es2_cuda_ok(cudaMemcpyAsync(dev_parts[r], st, pin.part_bytes[r],
+                                                     cudaMemcpyHostToDevice, s.stream), "bundle upload");
+                }
+            }
+            ggml_expert_store_ticket ticket = {};
+            if (ok) {
+                ok = ggml_expert_store_prepare_copy(model, layer, expert, GGML_EXPERT_STORE_DEVICE, dev_parts, &ticket) != 0;
+            }
+            ggml_expert_store_unpin_read(model, &pin);
+            if (!ok) {
+                es2_free_all_locked(s);
+                return 0;
+            }
+            pending.push_back(ticket);
+            pending_keys.push_back({layer, expert});
+        }
+        if (!flush()) {
+            es2_free_all_locked(s);
+            return 0;
+        }
+    }
+    if (!flush()) {
+        es2_free_all_locked(s);
+        return 0;
+    }
+
+    s.n_slots = slot;
+    s.model   = model;
+    s.claimed = true;
+    s.fatal   = false;
+    ES2_LOG("[expert-store-v2] M2 claim: device=%d slots=%" PRId64 " (%.1f%% coverage) arena=%zu MiB rings=%zu KiB stride=%zu placement=%s\n",
+            s.device, s.n_slots, 100.0 * coverage, s.arena_bytes >> 20, fixed >> 10,
+            s.slot_stride, heat.empty() ? "uniform" : "heat");
+    return 1;
+}
+
+void es2_release(const void * model) {
+    std::lock_guard<std::mutex> lock(g_es2.mu);
+    if (!g_es2.claimed || g_es2.model != model) {
+        return;
+    }
+    cudaSetDevice(g_es2.device);
+    ES2_LOG("[expert-store-v2] M2 stats: nodes=%lld gpu_rows=%lld act_dedup=%lld shape_refusals=%lld\n",
+            g_es2.nodes, g_es2.rows, g_es2.act_dedup, g_es2.refused_shape);
+    es2_free_all_locked(g_es2);
+    ES2_LOG("[expert-store-v2] M2 arena released\n");
+}
+
+int es2_active(const void * model) {
+    // NULL matches the (single) claimed model: the CPU coordinator sees only
+    // tensors, not the llama model pointer.
+    es2_state & s = g_es2;
+    return s.claimed && (model == nullptr || s.model == model) && s.n_slots > 0 && !s.fatal;
+}
+
+int es2_node_begin(const void * model, int wtype, int64_t n_in, int64_t n_out, int n_rows, void ** node) {
+    es2_state & s = g_es2;
+    if (!node || !es2_active(model) || s.node_live) {
+        return 0;
+    }
+    if (n_rows <= 0 || n_rows > es2_max_rows ||
+        n_in <= 0 || n_in > es2_act_row_cap || n_in % QK8_1 != 0 ||
+        n_out <= 0 || n_out > es2_out_row_cap ||
+        ggml_blck_size((ggml_type) wtype) <= 0) {
+        s.refused_shape++;
+        return 0; // shape refusal is a clean host fallback, not an error
+    }
+    s.node_live  = true;
+    s.node_wtype = wtype;
+    s.node_rows  = n_rows;
+    s.node_n_in  = n_in;
+    s.node_n_out = n_out;
+    *node = &s;
+    return 1;
+}
+
+int es2_node_enqueue_impl(es2_state & s, int wtype, int n_rows, const void * const * dev_parts, const float * const * acts) {
+    if (!es2_cuda_ok(cudaSetDevice(s.device), "set device")) {
+        return 0;
+    }
+    // Resolve slot indices and validate every row against the arena. All
+    // rows of one node reference the same role (one weight tensor).
+    size_t role_rem = SIZE_MAX;
+    for (int i = 0; i < n_rows; ++i) {
+        const char * p = (const char *) dev_parts[i];
+        if (p < s.arena || p >= s.arena + s.arena_bytes) {
+            return 0;
+        }
+        const size_t off  = (size_t) (p - s.arena);
+        const size_t slot = off / s.slot_stride;
+        const size_t rem  = off % s.slot_stride;
+        if (role_rem == SIZE_MAX) {
+            role_rem = rem;
+            if (rem != s.role_off[0] && rem != s.role_off[1] && rem != s.role_off[2]) {
+                return 0;
+            }
+        } else if (rem != role_rem) {
+            return 0;
+        }
+        s.h_ids[i] = (int32_t) slot;
+    }
+    // Activation dedup + copy into the pinned staging ring (§5.1c (a)).
+    int n_act = 0;
+    const float * uniq[es2_max_rows];
+    for (int i = 0; i < n_rows; ++i) {
+        int j = 0;
+        while (j < n_act && uniq[j] != acts[i]) {
+            j++;
+        }
+        if (j == n_act) {
+            uniq[n_act++] = acts[i];
+            memcpy(s.h_act + (size_t) j * s.node_n_in, acts[i], (size_t) s.node_n_in * sizeof(float));
+        }
+        s.h_ids[es2_max_rows + i] = j;
+    }
+    s.act_dedup += n_rows - n_act;
+
+    const int64_t padded_n_in = (s.node_n_in + MATRIX_ROW_PADDING - 1) / MATRIX_ROW_PADDING * MATRIX_ROW_PADDING;
+    bool ok =
+        es2_cuda_ok(cudaMemcpyAsync(s.d_ids, s.h_ids, sizeof(int32_t) * es2_max_rows * 2,
+                                    cudaMemcpyHostToDevice, s.stream), "ids H2D") &&
+        es2_cuda_ok(cudaMemcpyAsync(s.d_act, s.h_act, (size_t) n_act * s.node_n_in * sizeof(float),
+                                    cudaMemcpyHostToDevice, s.stream), "act H2D");
+    if (ok) {
+        quantize_row_q8_1_cuda((const float *) s.d_act, nullptr, s.d_act_q8, (ggml_type) wtype,
+                               s.node_n_in, s.node_n_in, (int64_t) n_act * s.node_n_in,
+                               (int64_t) n_act * s.node_n_in, padded_n_in, n_act, 1, 1, s.stream);
+        ok = es2_cuda_ok(cudaPeekAtLastError(), "activation quantize");
+    }
+    if (ok) {
+        ggml_cuda_moe_cache_mmv(s.arena + role_rem, (ggml_type) wtype, (const char *) s.d_act_q8,
+                                s.d_ids, s.d_ids + es2_max_rows, s.d_out,
+                                s.node_n_in, s.node_n_out, s.n_slots, (int64_t) s.slot_stride,
+                                n_rows, n_act, s.stream);
+        ok = es2_cuda_ok(cudaPeekAtLastError(), "expert matvec launch");
+    }
+    ok = ok &&
+        es2_cuda_ok(cudaMemcpyAsync(s.h_out, s.d_out, (size_t) n_rows * s.node_n_out * sizeof(float),
+                                    cudaMemcpyDeviceToHost, s.stream), "result D2H") &&
+        es2_cuda_ok(cudaEventRecord(s.done, s.stream), "event record");
+    if (!ok) {
+        cudaStreamSynchronize(s.stream);
+        s.fatal = true;
+        return 0;
+    }
+    return 1;
+}
+
+int es2_node_enqueue(void * node, int n_rows, const void * const * dev_parts, const float * const * acts) {
+    es2_state & s = g_es2;
+    if (node != &s || !s.node_live || s.fatal || n_rows != s.node_rows || !dev_parts || !acts) {
+        return 0;
+    }
+    if (getenv("LLAMA_EXPERT_STORE_TEST_FAIL_ENQUEUE")) {
+        ES2_LOG("[expert-store-v2] injected enqueue failure\n");
+        s.fatal = true;
+        return 0;
+    }
+    if (!es2_node_enqueue_impl(s, s.node_wtype, n_rows, dev_parts, acts)) {
+        s.fatal = true;
+        return 0;
+    }
+    return 1;
+}
+
+int es2_node_sync_scatter(void * node, int n_rows, float * const * dst_rows) {
+    es2_state & s = g_es2;
+    if (node != &s || !s.node_live || n_rows != s.node_rows || !dst_rows) {
+        s.fatal = true;
+        return 0;
+    }
+    bool ok = !s.fatal;
+    if (ok && getenv("LLAMA_EXPERT_STORE_TEST_FAIL_SYNC")) {
+        ES2_LOG("[expert-store-v2] injected post-overlap GPU failure\n");
+        cudaEventSynchronize(s.done); // quiesce so the latched-fatal state is inert
+        ok = false;
+    }
+    if (ok) {
+        ok = es2_cuda_ok(cudaEventSynchronize(s.done), "done event sync");
+    }
+    if (ok) {
+        for (int i = 0; i < n_rows; ++i) {
+            memcpy(dst_rows[i], s.h_out + (size_t) i * s.node_n_out, (size_t) s.node_n_out * sizeof(float));
+        }
+        s.nodes++;
+        s.rows += n_rows;
+    } else {
+        s.fatal = true;
+    }
+    s.node_live = false;
+    return ok ? 1 : 0;
+}
+
+void es2_node_end(void * node) {
+    es2_state & s = g_es2;
+    if (node == &s) {
+        s.node_live = false;
+    }
+}
+
+} // namespace
+
+extern "C" void ggml_expert_store_v2_gpu_register(void) {
+    static const ggml_expert_store_gpu_hooks hooks = {
+        /*post_reserve      =*/ es2_post_reserve,
+        /*release           =*/ es2_release,
+        /*active            =*/ es2_active,
+        /*node_begin        =*/ es2_node_begin,
+        /*node_enqueue      =*/ es2_node_enqueue,
+        /*node_sync_scatter =*/ es2_node_sync_scatter,
+        /*node_end          =*/ es2_node_end,
+    };
+    ggml_expert_store_set_gpu_hooks(&hooks);
+}

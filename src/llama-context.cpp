@@ -678,9 +678,10 @@ void llama_context::sched_reserve() {
     const bool moe_cache_eligible = llama_model_has_cacheable_moe_weights(
             model, (llama_moe_cache_mode)cparams.moe_cache_mode,
             cparams.moe_cache_budget_mib, backend_ptrs);
-    const bool expert_store_m2 = ggml_expert_store_v2_enabled() && getenv("LLAMA_EXPERT_STORE_M2");
-    const ggml_moe_cache_mode moe_cache_mode = expert_store_m2 ? GGML_MOE_CACHE_MODE_ON : (moe_cache_eligible
-        ? (ggml_moe_cache_mode)cparams.moe_cache_mode : GGML_MOE_CACHE_MODE_OFF);
+    // V2 store-managed tensors never route through the V1 moe-cache session;
+    // the store owns its device arena claim (post-reserve callback below).
+    const ggml_moe_cache_mode moe_cache_mode = moe_cache_eligible
+        ? (ggml_moe_cache_mode)cparams.moe_cache_mode : GGML_MOE_CACHE_MODE_OFF;
     const char * moe_cache_requested = "provider";
     switch (cparams.moe_cache_mode) {
         case LLAMA_MOE_CACHE_MODE_OFF:  moe_cache_requested = "off";  break;
@@ -795,6 +796,15 @@ void llama_context::sched_reserve() {
 
     if (!ggml_backend_sched_moe_cache_post_reserve(sched.get())) {
         throw std::runtime_error("expert-store device arena post-reserve claim failed");
+    }
+
+    // Expert Store V2 M2: claim the store-owned device slot arena and upload
+    // the static placement strictly after KV + worst-case graph reservations.
+    // Failure is fail-closed: the context is unusable.
+    if (ggml_expert_store_v2_enabled() &&
+        !ggml_expert_store_v2_post_reserve(&model,
+            (int32_t) model.hparams.n_layer(), (int64_t) model.hparams.n_expert)) {
+        throw std::runtime_error("expert-store V2 device arena post-reserve claim failed");
     }
 
     const int64_t t_end_us = ggml_time_us();

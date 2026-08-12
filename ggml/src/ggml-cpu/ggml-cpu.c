@@ -1610,8 +1610,20 @@ static void ggml_compute_forward_mul_mat_id_impl(
         incr_ptr_aligned(&wdata_cur, n_as*sizeof(struct ggml_expert_store_pin), sizeof(int64_t));
     int * store_roles = incr_ptr_aligned(&wdata_cur, n_as*sizeof(int), sizeof(int64_t));
     unsigned char * store_valid = incr_ptr_aligned(&wdata_cur, n_as, sizeof(int64_t));
+    const void ** v2_parts = incr_ptr_aligned(&wdata_cur,
+        GGML_EXPERT_STORE_V2_MAX_GPU_ROWS*sizeof(const void *), sizeof(int64_t));
+    const float ** v2_acts = incr_ptr_aligned(&wdata_cur,
+        GGML_EXPERT_STORE_V2_MAX_GPU_ROWS*sizeof(const float *), sizeof(int64_t));
+    float ** v2_dst = incr_ptr_aligned(&wdata_cur,
+        GGML_EXPERT_STORE_V2_MAX_GPU_ROWS*sizeof(float *), sizeof(int64_t));
     ggml_backend_buffer_t src0_buffer = src0->view_src ? src0->view_src->buffer : src0->buffer;
     const bool store_managed = ggml_expert_store_is_buffer(src0_buffer);
+    // M2 store-owned mixed dispatch (thread 0 only). The V1 moe-cache paths
+    // are mutually exclusive with store-managed tensors.
+    const struct ggml_expert_store_gpu_hooks * v2_hooks =
+        store_managed ? ggml_expert_store_gpu_hooks_get() : NULL;
+    void * v2_node = NULL;
+    int    v2_n_rows = 0;
     void * src1_wdata = NULL;
 
     if (src1->type != vec_dot_type) {
@@ -1633,7 +1645,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
     if (ith == 0) {
         memset(store_valid, 0, n_as);
         provider_shared->status = GGML_MOE_PROVIDER_UNMANAGED;
-        if (allow_moe_cache && ggml_moe_cache.classify) {
+        if (allow_moe_cache && !store_managed && ggml_moe_cache.classify) {
             const struct ggml_moe_cache_tensor_desc desc = {
                 src0->name, src0->data, nb02,
                 ne00, ne01, ne02, (int32_t)type,
@@ -1707,7 +1719,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
     if (ith == 0) {
         memset(matrix_row_counts, 0, n_as*sizeof(int64_t));
         memset(store_valid, 0, n_as);
-        const bool cache_eligible = allow_moe_cache &&
+        const bool cache_eligible = allow_moe_cache && !store_managed &&
             ggml_moe_cache.begin && ggml_moe_cache.plan &&
             ggml_moe_cache.dispatch && ggml_moe_cache.collect && ggml_moe_cache.end &&
             src0->op == GGML_OP_NONE && src0_buffer &&
@@ -2002,6 +2014,161 @@ static void ggml_compute_forward_mul_mat_id_impl(
             }
             store_valid[expert] = 1;
         }
+        // Optional routing trace consumed by tools/expert-store/generate-heat.py.
+        if (provider_shared->status != GGML_MOE_PROVIDER_ERROR &&
+            getenv("LLAMA_EXPERT_STORE_TRACE")) {
+            int v2_layer = -1;
+            const char * blk = strstr(src0->name, "blk.");
+            if (blk) {
+                v2_layer = atoi(blk + 4);
+            }
+            for (int expert = 0; expert < n_as; ++expert) if (matrix_row_counts[expert] > 0) {
+                fprintf(stderr, "ES2_TRACE layer=%d expert=%d n=%d\n",
+                        v2_layer, expert, (int) matrix_row_counts[expert]);
+            }
+        }
+    }
+
+    // M2 overlap partition (design r3 §5.1a): thread 0 snapshots pins,
+    // partitions rows by placement under the measured admission rule,
+    // enqueues the GPU set asynchronously on the store-owned stream, and
+    // only then releases workers into the CPU-set rows. The single CUDA
+    // sync happens after the CPU row barrier below.
+    if (ith == 0 && store_managed && v2_hooks && v2_hooks->active && v2_hooks->active(NULL) &&
+        provider_shared->status != GGML_MOE_PROVIDER_ERROR &&
+        !use_row_mask && src1->type == GGML_TYPE_F32 && src1->data && dst->data) {
+        int64_t v2_gpu_rows = 0;
+        int     v2_gpu_experts = 0;
+        for (int expert = 0; expert < n_as; ++expert) {
+            if (matrix_row_counts[expert] > 0 && store_valid[expert] &&
+                store_pins[expert].tier == GGML_EXPERT_STORE_DEVICE) {
+                v2_gpu_rows += matrix_row_counts[expert];
+                v2_gpu_experts++;
+            }
+        }
+        if (v2_gpu_rows > 0 && v2_gpu_rows <= GGML_EXPERT_STORE_V2_MAX_GPU_ROWS) {
+            struct ggml_expert_store_admission_costs v2_costs;
+            double v2_bw = 0.0;
+            ggml_expert_store_admission_env(&v2_costs, &v2_bw);
+            // CPU alternative reads each GPU-set expert part once per node.
+            const double v2_cpu_row_us =
+                ((double) nb02 * v2_gpu_experts) / (v2_bw * 1000.0 * (double) v2_gpu_rows);
+            const int v2_prefill = ids->ne[1] > 1;
+            int v2_admitted = ggml_expert_store_admit_gpu_rows(
+                (int) v2_gpu_rows, v2_prefill, 0, v2_cpu_row_us, &v2_costs);
+            if (!v2_admitted) {
+                // Below the measured crossover: prefer the live host copies.
+                // A bundle without one (device-only) forces dispatch (§5.4).
+                int v2_device_only = 0;
+                for (int expert = 0; expert < n_as; ++expert) {
+                    if (!(matrix_row_counts[expert] > 0 && store_valid[expert] &&
+                          store_pins[expert].tier == GGML_EXPERT_STORE_DEVICE)) {
+                        continue;
+                    }
+                    struct ggml_expert_store_pin host_pin;
+                    int host_role;
+                    if (ggml_expert_store_pin_tensor_read_tier(
+                            src0, expert, GGML_EXPERT_STORE_HOST, &host_pin, &host_role)) {
+                        ggml_expert_store_unpin_read(NULL, &store_pins[expert]);
+                        store_pins[expert] = host_pin;
+                        store_roles[expert] = host_role;
+                    } else {
+                        v2_device_only = 1;
+                    }
+                }
+                if (v2_device_only) {
+                    v2_admitted = ggml_expert_store_admit_gpu_rows(
+                        (int) v2_gpu_rows, v2_prefill, 1, v2_cpu_row_us, &v2_costs);
+                    // recount: some experts may have moved to host pins
+                    v2_gpu_rows = 0;
+                    for (int expert = 0; expert < n_as; ++expert) {
+                        if (matrix_row_counts[expert] > 0 && store_valid[expert] &&
+                            store_pins[expert].tier == GGML_EXPERT_STORE_DEVICE) {
+                            v2_gpu_rows += matrix_row_counts[expert];
+                        }
+                    }
+                }
+            }
+            if (v2_admitted && v2_gpu_rows > 0 &&
+                v2_hooks->node_begin(NULL, (int) type, ne00, ne01, (int) v2_gpu_rows, &v2_node)) {
+                int v2_nr = 0;
+                for (int expert = 0; expert < n_as; ++expert) {
+                    if (!(matrix_row_counts[expert] > 0 && store_valid[expert] &&
+                          store_pins[expert].tier == GGML_EXPERT_STORE_DEVICE)) {
+                        continue;
+                    }
+                    for (int64_t j = 0; j < matrix_row_counts[expert]; ++j) {
+                        const struct mmid_row_mapping rm = MMID_MATRIX_ROW(expert, j);
+                        v2_acts[v2_nr] = (const float *)((const char *) src1->data +
+                            (rm.i1 % ne11)*nb11 + rm.i2*nb12);
+                        v2_dst[v2_nr] = (float *)((char *) dst->data + rm.i2*nb2 + rm.i1*nb1);
+                        v2_parts[v2_nr] = store_pins[expert].parts[store_roles[expert]];
+                        v2_nr++;
+                    }
+                    matrix_row_counts[expert] = 0;
+                }
+                v2_n_rows = v2_nr;
+                if (!v2_hooks->node_enqueue(v2_node, v2_n_rows, v2_parts, v2_acts)) {
+                    // Enqueue failure is graph-fatal fail-closed: the store
+                    // dispatcher never falls back after accepting a node.
+                    GGML_LOG_ERROR("expert-store: M2 GPU enqueue failed (graph-fatal)\n");
+                    v2_hooks->node_end(v2_node);
+                    v2_node = NULL;
+                    provider_shared->status = GGML_MOE_PROVIDER_ERROR;
+                    params->threadpool->ec = GGML_STATUS_FAILED;
+                }
+            } else if (v2_admitted && v2_gpu_rows > 0) {
+                // Shape refusal at begin: clean host fallback via live host
+                // copies; a device-only bundle here means no readable copy on
+                // either tier, which must fail closed.
+                for (int expert = 0; expert < n_as; ++expert) {
+                    if (!(matrix_row_counts[expert] > 0 && store_valid[expert] &&
+                          store_pins[expert].tier == GGML_EXPERT_STORE_DEVICE)) {
+                        continue;
+                    }
+                    struct ggml_expert_store_pin host_pin;
+                    int host_role;
+                    if (ggml_expert_store_pin_tensor_read_tier(
+                            src0, expert, GGML_EXPERT_STORE_HOST, &host_pin, &host_role)) {
+                        ggml_expert_store_unpin_read(NULL, &store_pins[expert]);
+                        store_pins[expert] = host_pin;
+                        store_roles[expert] = host_role;
+                    } else {
+                        GGML_LOG_ERROR("expert-store: expert %d readable on no tier (graph-fatal)\n", expert);
+                        provider_shared->status = GGML_MOE_PROVIDER_ERROR;
+                        params->threadpool->ec = GGML_STATUS_FAILED;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Safety net: every expert still headed for CPU work must expose a HOST
+    // copy. Any residual DEVICE-tier pin (dispatcher inactive/refused, masked
+    // rows, oversized GPU set) is swapped to the live host copy or, if the
+    // bundle is device-only, the node fails closed — the CPU kernel must
+    // never dereference a device pointer.
+    if (ith == 0 && store_managed && provider_shared->status != GGML_MOE_PROVIDER_ERROR) {
+        for (int expert = 0; expert < n_as; ++expert) {
+            if (!(matrix_row_counts[expert] > 0 && store_valid[expert] &&
+                  store_pins[expert].tier != GGML_EXPERT_STORE_HOST)) {
+                continue;
+            }
+            struct ggml_expert_store_pin host_pin;
+            int host_role;
+            if (ggml_expert_store_pin_tensor_read_tier(
+                    src0, expert, GGML_EXPERT_STORE_HOST, &host_pin, &host_role)) {
+                ggml_expert_store_unpin_read(NULL, &store_pins[expert]);
+                store_pins[expert] = host_pin;
+                store_roles[expert] = host_role;
+            } else {
+                GGML_LOG_ERROR("expert-store: CPU rows for device-only expert %d (graph-fatal)\n", expert);
+                provider_shared->status = GGML_MOE_PROVIDER_ERROR;
+                params->threadpool->ec = GGML_STATUS_FAILED;
+                break;
+            }
+        }
     }
 
     // reset current_chunk
@@ -2012,9 +2179,15 @@ static void ggml_compute_forward_mul_mat_id_impl(
 
     ggml_barrier(params->threadpool);
     if (provider_shared->status == GGML_MOE_PROVIDER_ERROR) {
-        if (ith == 0) for (int e = 0; e < n_as; ++e) if (store_valid[e]) {
-            ggml_expert_store_unpin_read(NULL, &store_pins[e]);
-            store_valid[e] = 0;
+        if (ith == 0) {
+            if (v2_node && v2_hooks) {
+                v2_hooks->node_end(v2_node);
+                v2_node = NULL;
+            }
+            for (int e = 0; e < n_as; ++e) if (store_valid[e]) {
+                ggml_expert_store_unpin_read(NULL, &store_pins[e]);
+                store_valid[e] = 0;
+            }
         }
         ggml_barrier(params->threadpool);
         return;
@@ -2097,6 +2270,18 @@ static void ggml_compute_forward_mul_mat_id_impl(
     // releases the operation/source token. Other threads then wait until GPU
     // collection/fallback and end are complete.
     ggml_barrier(params->threadpool);
+    if (ith == 0 && v2_node) {
+        // The single CUDA sync per node (§5.1a): event wait + bounce scatter.
+        // CPU rows are already in dst; failure here is graph-fatal fail-closed
+        // (§5.1b) — partial dst is never observable because the graph aborts.
+        if (!v2_hooks->node_sync_scatter(v2_node, v2_n_rows, v2_dst)) {
+            GGML_LOG_ERROR("expert-store: M2 post-overlap GPU failure (graph-fatal)\n");
+            provider_shared->status = GGML_MOE_PROVIDER_ERROR;
+            params->threadpool->ec = GGML_STATUS_FAILED;
+        }
+        v2_hooks->node_end(v2_node);
+        v2_node = NULL;
+    }
     if (ith == 0) for(int e=0;e<n_as;++e) if(store_valid[e]) { ggml_expert_store_unpin_read(NULL,&store_pins[e]); store_valid[e]=0; }
     ggml_barrier(params->threadpool);
     if (ith == 0 && moe_cache_node) {
@@ -3303,6 +3488,7 @@ struct ggml_cplan ggml_graph_plan(
                         cur += n_as*sizeof(struct ggml_expert_store_pin) + sizeof(int64_t);
                         cur += n_as*sizeof(int) + sizeof(int64_t);
                         cur += n_as + sizeof(int64_t);
+                        cur += 3*(GGML_EXPERT_STORE_V2_MAX_GPU_ROWS*sizeof(void *) + sizeof(int64_t));
                         // src1
                         if (src1->type != vec_dot_type) {
                             cur += ggml_row_size(vec_dot_type, ggml_nelements(src1)) + sizeof(int64_t);

@@ -1,4 +1,5 @@
 #include "ggml-cuda.h"
+extern "C" void ggml_expert_store_v2_gpu_register(void);
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
@@ -5435,6 +5436,7 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
         initialized = true;
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         ggml_moe_cache_register(&reg);
+        ggml_expert_store_v2_gpu_register();
 #endif
     }
 
