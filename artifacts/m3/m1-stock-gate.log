@@ -1,0 +1,1718 @@
+CMAKE_BUILD_TYPE=Release
+-- Warning: ccache not found - consider installing it for faster compilation or disable this warning with GGML_CCACHE=OFF
+-- CMAKE_SYSTEM_PROCESSOR: x86_64
+-- GGML_SYSTEM_ARCH: x86
+-- Including CPU backend
+-- x86 detected
+-- Adding CPU backend variant ggml-cpu: -march=native 
+-- ggml version: 0.18.1
+-- ggml commit:  e5adf9e81-dirty
+-- OpenSSL found: 3.6.3
+-- Generating embedded license file for target: llama-app
+-- Configuring done (0.1s)
+-- Generating done (0.4s)
+-- Build files have been written to: /mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/build-m1-stock
+[  0%] Building CXX object common/CMakeFiles/llama-common-base.dir/build-info.cpp.o
+[  0%] Built target cpp-httplib
+[  2%] Building C object ggml/src/CMakeFiles/ggml-base.dir/ggml.c.o
+[  2%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/ggml.cpp.o
+[  2%] Building C object ggml/src/CMakeFiles/ggml-base.dir/ggml-alloc.c.o
+[  2%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/ggml-backend.cpp.o
+[  2%] Linking CXX static library libllama-common-base.a
+[  2%] Built target llama-common-base
+[  2%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/ggml-backend-meta.cpp.o
+[  4%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/ggml-moe-expert-store.cpp.o
+[  4%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/ggml-expert-store-v2.cpp.o
+[  4%] Building C object ggml/src/CMakeFiles/ggml-base.dir/xxhash.c.o
+[  4%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/ggml-opt.cpp.o
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp: In function 'int publish_copy_impl(const void*, const ggml_expert_store_ticket*, bool)':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:233:2: warning: this 'if' clause does not guard... [-Wmisleading-indentation]
+  233 |  if(t->tier!=GGML_EXPERT_STORE_DEVICE)return 0;bool host_auth=false;for(auto&c:b.copies)if(c.id==b.authority&&c.tier==GGML_EXPERT_STORE_HOST&&!c.retired)host_auth=true;if(!host_auth)return 0;}else{for(auto&c:b.copies)if(c.id==b.authority)c.retired=true;}++b.generation;b.authority=s->next_copy;b.copies.push_back({s->next_copy++,b.generation,t->tier,{t->parts[0],t->parts[1],t->parts[2]},0,false,true});b.preparing=false;return 1;}
+      |  ^~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:233:48: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the 'if'
+  233 |  if(t->tier!=GGML_EXPERT_STORE_DEVICE)return 0;bool host_auth=false;for(auto&c:b.copies)if(c.id==b.authority&&c.tier==GGML_EXPERT_STORE_HOST&&!c.retired)host_auth=true;if(!host_auth)return 0;}else{for(auto&c:b.copies)if(c.id==b.authority)c.retired=true;}++b.generation;b.authority=s->next_copy;b.copies.push_back({s->next_copy++,b.generation,t->tier,{t->parts[0],t->parts[1],t->parts[2]},0,false,true});b.preparing=false;return 1;}
+      |                                                ^~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp: In function 'int ggml_expert_store_lifecycle_node_begin(ggml_expert_store_lifecycle*)':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:295:5: warning: this 'if' clause does not guard... [-Wmisleading-indentation]
+  295 |     if(!lc)return 0;std::lock_guard<std::mutex>l(lc->mu);
+      |     ^~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:295:21: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the 'if'
+  295 |     if(!lc)return 0;std::lock_guard<std::mutex>l(lc->mu);
+      |                     ^~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp: In function 'void ggml_expert_store_lifecycle_node_end(ggml_expert_store_lifecycle*)':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:300:5: warning: this 'if' clause does not guard... [-Wmisleading-indentation]
+  300 |     if(!lc)return;{std::lock_guard<std::mutex>l(lc->mu);lc->node_live=false;}lc->cv.notify_all();
+      |     ^~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:300:19: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the 'if'
+  300 |     if(!lc)return;{std::lock_guard<std::mutex>l(lc->mu);lc->node_live=false;}lc->cv.notify_all();
+      |                   ^
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp: In function 'void ggml_expert_store_lifecycle_release_drain(ggml_expert_store_lifecycle*)':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:303:5: warning: this 'if' clause does not guard... [-Wmisleading-indentation]
+  303 |     if(!lc)return;std::unique_lock<std::mutex>l(lc->mu);
+      |     ^~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:303:19: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the 'if'
+  303 |     if(!lc)return;std::unique_lock<std::mutex>l(lc->mu);
+      |                   ^~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp: In function 'int ggml_expert_store_lifecycle_released(const ggml_expert_store_lifecycle*)':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:308:5: warning: this 'if' clause does not guard... [-Wmisleading-indentation]
+  308 |     if(!lc)return 1;std::lock_guard<std::mutex>l(const_cast<ggml_expert_store_lifecycle*>(lc)->mu);return lc->released;
+      |     ^~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:308:21: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the 'if'
+  308 |     if(!lc)return 1;std::lock_guard<std::mutex>l(const_cast<ggml_expert_store_lifecycle*>(lc)->mu);return lc->released;
+      |                     ^~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp: In function 'void ggml_expert_store_lifecycle_reset(ggml_expert_store_lifecycle*)':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:311:5: warning: this 'if' clause does not guard... [-Wmisleading-indentation]
+  311 |     if(!lc)return;std::lock_guard<std::mutex>l(lc->mu);lc->released=false;lc->node_live=false;
+      |     ^~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:311:19: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the 'if'
+  311 |     if(!lc)return;std::lock_guard<std::mutex>l(lc->mu);lc->released=false;lc->node_live=false;
+      |                   ^~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp: In function 'int ggml_expert_model_source_bundle_hash(const ggml_expert_model_source*, uint64_t, int64_t, uint64_t*)':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:375:5: warning: this 'if' clause does not guard... [-Wmisleading-indentation]
+  375 |     if(!s||!out)return 0;auto*m=const_cast<ggml_expert_model_source*>(s);std::lock_guard<std::mutex>l(m->mu);
+      |     ^~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:375:26: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the 'if'
+  375 |     if(!s||!out)return 0;auto*m=const_cast<ggml_expert_model_source*>(s);std::lock_guard<std::mutex>l(m->mu);
+      |                          ^~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp: In function 'void ggml_expert_store_limiter_session_enter(ggml_expert_store_limiter*, int64_t)':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:405:5: warning: this 'if' clause does not guard... [-Wmisleading-indentation]
+  405 |     if(!l)return;std::lock_guard<std::mutex>lk(l->mu);
+      |     ^~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:405:18: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the 'if'
+  405 |     if(!l)return;std::lock_guard<std::mutex>lk(l->mu);
+      |                  ^~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp: In function 'void ggml_expert_store_limiter_session_leave(ggml_expert_store_limiter*, int64_t)':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:411:5: warning: this 'if' clause does not guard... [-Wmisleading-indentation]
+  411 |     if(!l)return;std::lock_guard<std::mutex>lk(l->mu);l->in_session=false;l->last_leave=t;
+      |     ^~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:411:18: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the 'if'
+  411 |     if(!l)return;std::lock_guard<std::mutex>lk(l->mu);l->in_session=false;l->last_leave=t;
+      |                  ^~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp: In function 'void ggml_expert_store_limiter_counters_get(const ggml_expert_store_limiter*, ggml_expert_store_limiter_counters*)':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:451:5: warning: this 'if' clause does not guard... [-Wmisleading-indentation]
+  451 |     if(!l||!out)return;std::lock_guard<std::mutex>lk(const_cast<ggml_expert_store_limiter*>(l)->mu);*out=l->cnt;
+      |     ^~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:451:24: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the 'if'
+  451 |     if(!l||!out)return;std::lock_guard<std::mutex>lk(const_cast<ggml_expert_store_limiter*>(l)->mu);*out=l->cnt;
+      |                        ^~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp: In function 'void ggml_expert_store_policy_commit_tokens(ggml_expert_store_policy*, int32_t)':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:495:5: warning: this 'if' clause does not guard... [-Wmisleading-indentation]
+  495 |     if(!p||n<=0)return;std::lock_guard<std::mutex>lk(p->mu);p->tokens+=n;
+      |     ^~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:495:24: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the 'if'
+  495 |     if(!p||n<=0)return;std::lock_guard<std::mutex>lk(p->mu);p->tokens+=n;
+      |                        ^~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp: In function 'void ggml_expert_store_policy_set_resident(ggml_expert_store_policy*, int32_t, int32_t, int)':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:498:5: warning: this 'if' clause does not guard... [-Wmisleading-indentation]
+  498 |     if(!pol_ok(p,l,e))return;std::lock_guard<std::mutex>lk(p->mu);const size_t i=pol_ix(p,l,e);
+      |     ^~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:498:30: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the 'if'
+  498 |     if(!pol_ok(p,l,e))return;std::lock_guard<std::mutex>lk(p->mu);const size_t i=pol_ix(p,l,e);
+      |                              ^~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp: In function 'int ggml_expert_store_policy_resident(const ggml_expert_store_policy*, int32_t, int32_t)':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:503:5: warning: this 'if' clause does not guard... [-Wmisleading-indentation]
+  503 |     if(!pol_ok(p,l,e))return 0;auto*q=const_cast<ggml_expert_store_policy*>(p);
+      |     ^~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:503:32: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the 'if'
+  503 |     if(!pol_ok(p,l,e))return 0;auto*q=const_cast<ggml_expert_store_policy*>(p);
+      |                                ^~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp: In function 'double ggml_expert_store_policy_heat(const ggml_expert_store_policy*, int32_t, int32_t)':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:507:5: warning: this 'if' clause does not guard... [-Wmisleading-indentation]
+  507 |     if(!pol_ok(p,l,e))return 0;auto*q=const_cast<ggml_expert_store_policy*>(p);
+      |     ^~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:507:32: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the 'if'
+  507 |     if(!pol_ok(p,l,e))return 0;auto*q=const_cast<ggml_expert_store_policy*>(p);
+      |                                ^~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp: In function 'int64_t ggml_expert_store_policy_tokens(const ggml_expert_store_policy*)':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:511:5: warning: this 'if' clause does not guard... [-Wmisleading-indentation]
+  511 |     if(!p)return 0;auto*q=const_cast<ggml_expert_store_policy*>(p);
+      |     ^~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:511:20: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the 'if'
+  511 |     if(!p)return 0;auto*q=const_cast<ggml_expert_store_policy*>(p);
+      |                    ^~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp: In function 'long long int ggml_expert_store_policy_overdue_max(const ggml_expert_store_policy*)':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:515:5: warning: this 'if' clause does not guard... [-Wmisleading-indentation]
+  515 |     if(!p)return 0;auto*q=const_cast<ggml_expert_store_policy*>(p);
+      |     ^~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:515:20: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the 'if'
+  515 |     if(!p)return 0;auto*q=const_cast<ggml_expert_store_policy*>(p);
+      |                    ^~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp: In function 'int ggml_expert_store_policy_save(const ggml_expert_store_policy*, const char*)':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:554:5: warning: this 'if' clause does not guard... [-Wmisleading-indentation]
+  554 |     if(!p||!path)return 0;auto*q=const_cast<ggml_expert_store_policy*>(p);
+      |     ^~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:554:27: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the 'if'
+  554 |     if(!p||!path)return 0;auto*q=const_cast<ggml_expert_store_policy*>(p);
+      |                           ^~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp: In function 'int ggml_expert_store_policy_load(ggml_expert_store_policy*, const char*)':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:567:5: warning: this 'if' clause does not guard... [-Wmisleading-indentation]
+  567 |     if(!p||!path)return 0;FILE*f=fopen(path,"r");if(!f)return 0;
+      |     ^~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:567:27: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the 'if'
+  567 |     if(!p||!path)return 0;FILE*f=fopen(path,"r");if(!f)return 0;
+      |                           ^~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp: In function 'void ggml_expert_store_engine_counters_get(const ggml_expert_store_engine*, ggml_expert_store_engine_counters*)':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:675:5: warning: this 'if' clause does not guard... [-Wmisleading-indentation]
+  675 |     if(!e||!out)return;auto*q=const_cast<ggml_expert_store_engine*>(e);
+      |     ^~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-expert-store-v2.cpp:675:24: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the 'if'
+  675 |     if(!e||!out)return;auto*q=const_cast<ggml_expert_store_engine*>(e);
+      |                        ^~~~
+[  4%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/ggml-threading.cpp.o
+[  6%] Building C object ggml/src/CMakeFiles/ggml-base.dir/ggml-quants.c.o
+[  6%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/gguf.cpp.o
+[  6%] Linking CXX shared library ../../bin/libggml-base.so
+[  6%] Built target ggml-base
+[  6%] Building C object ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/ggml-cpu.c.o
+[  8%] Building CXX object ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/repack.cpp.o
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/ggml-cpu.c:1464:6: warning: no previous prototype for 'ggml_threadpool_set_ec_failed' [-Wmissing-prototypes]
+ 1464 | void ggml_threadpool_set_ec_failed(struct ggml_threadpool * tp) {
+      |      ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/ggml-cpu.c:1467:5: warning: no previous prototype for 'ggml_threadpool_ec_is_failed' [-Wmissing-prototypes]
+ 1467 | int ggml_threadpool_ec_is_failed(const struct ggml_threadpool * tp) {
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp: In instantiation of 'void ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::forward_mul_mat_id(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q8_0; long int INTER_SIZE = 8; long int NB_COLS = 4; ggml_type PARAM_TYPE = GGML_TYPE_Q8_0]':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4202:17:   required from 'bool ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::compute_forward(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q8_0; long int INTER_SIZE = 8; long int NB_COLS = 4; ggml_type PARAM_TYPE = GGML_TYPE_Q8_0]'
+ 4202 |                 forward_mul_mat_id(params, op);
+      |                 ^~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4196:10:   required from here
+ 4196 |     bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+      |          ^~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4450:23: warning: cast from type 'const float**' to type 'float**' casts away qualifiers [-Wcast-qual]
+ 4450 |         auto * v2_dst=(float **)(v2_acts+GGML_EXPERT_STORE_V2_MAX_GPU_ROWS);
+      |                       ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp: In instantiation of 'void ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::forward_mul_mat_id(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q8_0; long int INTER_SIZE = 4; long int NB_COLS = 4; ggml_type PARAM_TYPE = GGML_TYPE_Q8_0]':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4202:17:   required from 'bool ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::compute_forward(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q8_0; long int INTER_SIZE = 4; long int NB_COLS = 4; ggml_type PARAM_TYPE = GGML_TYPE_Q8_0]'
+ 4202 |                 forward_mul_mat_id(params, op);
+      |                 ^~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4196:10:   required from here
+ 4196 |     bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+      |          ^~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4450:23: warning: cast from type 'const float**' to type 'float**' casts away qualifiers [-Wcast-qual]
+ 4450 |         auto * v2_dst=(float **)(v2_acts+GGML_EXPERT_STORE_V2_MAX_GPU_ROWS);
+      |                       ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp: In instantiation of 'void ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::forward_mul_mat_id(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_mxfp4; long int INTER_SIZE = 8; long int NB_COLS = 8; ggml_type PARAM_TYPE = GGML_TYPE_Q8_0]':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4202:17:   required from 'bool ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::compute_forward(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_mxfp4; long int INTER_SIZE = 8; long int NB_COLS = 8; ggml_type PARAM_TYPE = GGML_TYPE_Q8_0]'
+ 4202 |                 forward_mul_mat_id(params, op);
+      |                 ^~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4196:10:   required from here
+ 4196 |     bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+      |          ^~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4450:23: warning: cast from type 'const float**' to type 'float**' casts away qualifiers [-Wcast-qual]
+ 4450 |         auto * v2_dst=(float **)(v2_acts+GGML_EXPERT_STORE_V2_MAX_GPU_ROWS);
+      |                       ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp: In instantiation of 'void ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::forward_mul_mat_id(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_mxfp4; long int INTER_SIZE = 4; long int NB_COLS = 4; ggml_type PARAM_TYPE = GGML_TYPE_Q8_0]':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4202:17:   required from 'bool ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::compute_forward(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_mxfp4; long int INTER_SIZE = 4; long int NB_COLS = 4; ggml_type PARAM_TYPE = GGML_TYPE_Q8_0]'
+ 4202 |                 forward_mul_mat_id(params, op);
+      |                 ^~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4196:10:   required from here
+ 4196 |     bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+      |          ^~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4450:23: warning: cast from type 'const float**' to type 'float**' casts away qualifiers [-Wcast-qual]
+ 4450 |         auto * v2_dst=(float **)(v2_acts+GGML_EXPERT_STORE_V2_MAX_GPU_ROWS);
+      |                       ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp: In instantiation of 'void ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::forward_mul_mat_id(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_iq4_nl; long int INTER_SIZE = 8; long int NB_COLS = 8; ggml_type PARAM_TYPE = GGML_TYPE_Q8_0]':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4202:17:   required from 'bool ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::compute_forward(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_iq4_nl; long int INTER_SIZE = 8; long int NB_COLS = 8; ggml_type PARAM_TYPE = GGML_TYPE_Q8_0]'
+ 4202 |                 forward_mul_mat_id(params, op);
+      |                 ^~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4196:10:   required from here
+ 4196 |     bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+      |          ^~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4450:23: warning: cast from type 'const float**' to type 'float**' casts away qualifiers [-Wcast-qual]
+ 4450 |         auto * v2_dst=(float **)(v2_acts+GGML_EXPERT_STORE_V2_MAX_GPU_ROWS);
+      |                       ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp: In instantiation of 'void ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::forward_mul_mat_id(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_iq4_nl; long int INTER_SIZE = 4; long int NB_COLS = 4; ggml_type PARAM_TYPE = GGML_TYPE_Q8_0]':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4202:17:   required from 'bool ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::compute_forward(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_iq4_nl; long int INTER_SIZE = 4; long int NB_COLS = 4; ggml_type PARAM_TYPE = GGML_TYPE_Q8_0]'
+ 4202 |                 forward_mul_mat_id(params, op);
+      |                 ^~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4196:10:   required from here
+ 4196 |     bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+      |          ^~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4450:23: warning: cast from type 'const float**' to type 'float**' casts away qualifiers [-Wcast-qual]
+ 4450 |         auto * v2_dst=(float **)(v2_acts+GGML_EXPERT_STORE_V2_MAX_GPU_ROWS);
+      |                       ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp: In instantiation of 'void ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::forward_mul_mat_id(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q2_K; long int INTER_SIZE = 8; long int NB_COLS = 8; ggml_type PARAM_TYPE = GGML_TYPE_Q8_K]':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4202:17:   required from 'bool ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::compute_forward(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q2_K; long int INTER_SIZE = 8; long int NB_COLS = 8; ggml_type PARAM_TYPE = GGML_TYPE_Q8_K]'
+ 4202 |                 forward_mul_mat_id(params, op);
+      |                 ^~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4196:10:   required from here
+ 4196 |     bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+      |          ^~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4450:23: warning: cast from type 'const float**' to type 'float**' casts away qualifiers [-Wcast-qual]
+ 4450 |         auto * v2_dst=(float **)(v2_acts+GGML_EXPERT_STORE_V2_MAX_GPU_ROWS);
+      |                       ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp: In instantiation of 'void ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::forward_mul_mat_id(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q6_K; long int INTER_SIZE = 8; long int NB_COLS = 8; ggml_type PARAM_TYPE = GGML_TYPE_Q8_K]':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4202:17:   required from 'bool ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::compute_forward(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q6_K; long int INTER_SIZE = 8; long int NB_COLS = 8; ggml_type PARAM_TYPE = GGML_TYPE_Q8_K]'
+ 4202 |                 forward_mul_mat_id(params, op);
+      |                 ^~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4196:10:   required from here
+ 4196 |     bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+      |          ^~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4450:23: warning: cast from type 'const float**' to type 'float**' casts away qualifiers [-Wcast-qual]
+ 4450 |         auto * v2_dst=(float **)(v2_acts+GGML_EXPERT_STORE_V2_MAX_GPU_ROWS);
+      |                       ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp: In instantiation of 'void ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::forward_mul_mat_id(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q6_K; long int INTER_SIZE = 4; long int NB_COLS = 8; ggml_type PARAM_TYPE = GGML_TYPE_Q8_K]':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4202:17:   required from 'bool ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::compute_forward(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q6_K; long int INTER_SIZE = 4; long int NB_COLS = 8; ggml_type PARAM_TYPE = GGML_TYPE_Q8_K]'
+ 4202 |                 forward_mul_mat_id(params, op);
+      |                 ^~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4196:10:   required from here
+ 4196 |     bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+      |          ^~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4450:23: warning: cast from type 'const float**' to type 'float**' casts away qualifiers [-Wcast-qual]
+ 4450 |         auto * v2_dst=(float **)(v2_acts+GGML_EXPERT_STORE_V2_MAX_GPU_ROWS);
+      |                       ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp: In instantiation of 'void ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::forward_mul_mat_id(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q5_K; long int INTER_SIZE = 8; long int NB_COLS = 8; ggml_type PARAM_TYPE = GGML_TYPE_Q8_K]':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4202:17:   required from 'bool ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::compute_forward(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q5_K; long int INTER_SIZE = 8; long int NB_COLS = 8; ggml_type PARAM_TYPE = GGML_TYPE_Q8_K]'
+ 4202 |                 forward_mul_mat_id(params, op);
+      |                 ^~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4196:10:   required from here
+ 4196 |     bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+      |          ^~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4450:23: warning: cast from type 'const float**' to type 'float**' casts away qualifiers [-Wcast-qual]
+ 4450 |         auto * v2_dst=(float **)(v2_acts+GGML_EXPERT_STORE_V2_MAX_GPU_ROWS);
+      |                       ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp: In instantiation of 'void ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::forward_mul_mat_id(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q5_K; long int INTER_SIZE = 4; long int NB_COLS = 8; ggml_type PARAM_TYPE = GGML_TYPE_Q8_K]':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4202:17:   required from 'bool ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::compute_forward(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q5_K; long int INTER_SIZE = 4; long int NB_COLS = 8; ggml_type PARAM_TYPE = GGML_TYPE_Q8_K]'
+ 4202 |                 forward_mul_mat_id(params, op);
+      |                 ^~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4196:10:   required from here
+ 4196 |     bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+      |          ^~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4450:23: warning: cast from type 'const float**' to type 'float**' casts away qualifiers [-Wcast-qual]
+ 4450 |         auto * v2_dst=(float **)(v2_acts+GGML_EXPERT_STORE_V2_MAX_GPU_ROWS);
+      |                       ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp: In instantiation of 'void ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::forward_mul_mat_id(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q4_K; long int INTER_SIZE = 8; long int NB_COLS = 8; ggml_type PARAM_TYPE = GGML_TYPE_Q8_K]':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4202:17:   required from 'bool ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::compute_forward(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q4_K; long int INTER_SIZE = 8; long int NB_COLS = 8; ggml_type PARAM_TYPE = GGML_TYPE_Q8_K]'
+ 4202 |                 forward_mul_mat_id(params, op);
+      |                 ^~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4196:10:   required from here
+ 4196 |     bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+      |          ^~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4450:23: warning: cast from type 'const float**' to type 'float**' casts away qualifiers [-Wcast-qual]
+ 4450 |         auto * v2_dst=(float **)(v2_acts+GGML_EXPERT_STORE_V2_MAX_GPU_ROWS);
+      |                       ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp: In instantiation of 'void ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::forward_mul_mat_id(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q4_K; long int INTER_SIZE = 4; long int NB_COLS = 8; ggml_type PARAM_TYPE = GGML_TYPE_Q8_K]':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4202:17:   required from 'bool ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::compute_forward(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q4_K; long int INTER_SIZE = 4; long int NB_COLS = 8; ggml_type PARAM_TYPE = GGML_TYPE_Q8_K]'
+ 4202 |                 forward_mul_mat_id(params, op);
+      |                 ^~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4196:10:   required from here
+ 4196 |     bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+      |          ^~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4450:23: warning: cast from type 'const float**' to type 'float**' casts away qualifiers [-Wcast-qual]
+ 4450 |         auto * v2_dst=(float **)(v2_acts+GGML_EXPERT_STORE_V2_MAX_GPU_ROWS);
+      |                       ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp: In instantiation of 'void ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::forward_mul_mat_id(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q4_0; long int INTER_SIZE = 8; long int NB_COLS = 8; ggml_type PARAM_TYPE = GGML_TYPE_Q8_0]':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4202:17:   required from 'bool ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::compute_forward(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q4_0; long int INTER_SIZE = 8; long int NB_COLS = 8; ggml_type PARAM_TYPE = GGML_TYPE_Q8_0]'
+ 4202 |                 forward_mul_mat_id(params, op);
+      |                 ^~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4196:10:   required from here
+ 4196 |     bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+      |          ^~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4450:23: warning: cast from type 'const float**' to type 'float**' casts away qualifiers [-Wcast-qual]
+ 4450 |         auto * v2_dst=(float **)(v2_acts+GGML_EXPERT_STORE_V2_MAX_GPU_ROWS);
+      |                       ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp: In instantiation of 'void ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::forward_mul_mat_id(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q4_0; long int INTER_SIZE = 8; long int NB_COLS = 4; ggml_type PARAM_TYPE = GGML_TYPE_Q8_0]':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4202:17:   required from 'bool ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::compute_forward(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q4_0; long int INTER_SIZE = 8; long int NB_COLS = 4; ggml_type PARAM_TYPE = GGML_TYPE_Q8_0]'
+ 4202 |                 forward_mul_mat_id(params, op);
+      |                 ^~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4196:10:   required from here
+ 4196 |     bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+      |          ^~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4450:23: warning: cast from type 'const float**' to type 'float**' casts away qualifiers [-Wcast-qual]
+ 4450 |         auto * v2_dst=(float **)(v2_acts+GGML_EXPERT_STORE_V2_MAX_GPU_ROWS);
+      |                       ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp: In instantiation of 'void ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::forward_mul_mat_id(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q4_0; long int INTER_SIZE = 4; long int NB_COLS = 4; ggml_type PARAM_TYPE = GGML_TYPE_Q8_0]':
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4202:17:   required from 'bool ggml::cpu::repack::tensor_traits<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>::compute_forward(ggml_compute_params*, ggml_tensor*) [with BLOC_TYPE = block_q4_0; long int INTER_SIZE = 4; long int NB_COLS = 4; ggml_type PARAM_TYPE = GGML_TYPE_Q8_0]'
+ 4202 |                 forward_mul_mat_id(params, op);
+      |                 ^~~~~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4196:10:   required from here
+ 4196 |     bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+      |          ^~~~~~~~~~~~~~~
+/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/ggml/src/ggml-cpu/repack.cpp:4450:23: warning: cast from type 'const float**' to type 'float**' casts away qualifiers [-Wcast-qual]
+ 4450 |         auto * v2_dst=(float **)(v2_acts+GGML_EXPERT_STORE_V2_MAX_GPU_ROWS);
+      |                       ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+[  8%] Linking CXX shared library ../../bin/libggml-cpu.so
+[ 13%] Built target ggml-cpu
+[ 13%] Linking CXX shared library ../../bin/libggml.so
+[ 13%] Built target ggml
+[ 13%] Building CXX object src/CMakeFiles/llama.dir/llama-context.cpp.o
+[ 13%] Building CXX object src/CMakeFiles/llama.dir/llama-model-loader.cpp.o
+[ 13%] Building CXX object src/CMakeFiles/llama.dir/llama-model.cpp.o
+[ 15%] Building CXX object src/CMakeFiles/llama.dir/models/olmoe.cpp.o
+[ 15%] Linking CXX shared library ../bin/libllama.so
+[ 84%] Built target llama
+[ 84%] Linking CXX shared library ../bin/libllama-common.so
+[100%] Built target llama-common
+[100%] Linking CXX executable ../bin/m1-logits-dump
+[100%] Built target m1-logits-dump
+llama_model_loader: loaded meta data with 38 key-value pairs and 195 tensors from /opt/ai/cache/llama.cpp/olmoe-1b-7b-q4km/olmoe-1b-7b-0924-instruct-q4_k_m.gguf (version GGUF V3 (latest))
+llama_model_loader: Dumping metadata keys/values. Note: KV overrides do not apply in this output.
+llama_model_loader: - kv   0:                       general.architecture str              = olmoe
+llama_model_loader: - kv   1:                               general.type str              = model
+llama_model_loader: - kv   2:                               general.name str              = Olmoe Instruct Hf
+llama_model_loader: - kv   3:                           general.finetune str              = instruct-hf
+llama_model_loader: - kv   4:                           general.basename str              = olmoe
+llama_model_loader: - kv   5:                         general.size_label str              = 64x577M
+llama_model_loader: - kv   6:                            general.license str              = apache-2.0
+llama_model_loader: - kv   7:                   general.base_model.count u32              = 1
+llama_model_loader: - kv   8:                  general.base_model.0.name str              = OLMoE 1B 7B 0924 SFT
+llama_model_loader: - kv   9:               general.base_model.0.version str              = 0924
+llama_model_loader: - kv  10:          general.base_model.0.organization str              = Allenai
+llama_model_loader: - kv  11:              general.base_model.0.repo_url str              = https://huggingface.co/allenai/OLMoE-...
+llama_model_loader: - kv  12:                               general.tags arr[str,3]       = ["moe", "olmo", "olmoe"]
+llama_model_loader: - kv  13:                          general.languages arr[str,1]       = ["en"]
+llama_model_loader: - kv  14:                           general.datasets arr[str,1]       = ["allenai/ultrafeedback_binarized_cle...
+llama_model_loader: - kv  15:                          olmoe.block_count u32              = 16
+llama_model_loader: - kv  16:                       olmoe.context_length u32              = 4096
+llama_model_loader: - kv  17:                     olmoe.embedding_length u32              = 2048
+llama_model_loader: - kv  18:                  olmoe.feed_forward_length u32              = 1024
+llama_model_loader: - kv  19:                 olmoe.attention.head_count u32              = 16
+llama_model_loader: - kv  20:              olmoe.attention.head_count_kv u32              = 16
+llama_model_loader: - kv  21:                       olmoe.rope.freq_base f32              = 10000.000000
+llama_model_loader: - kv  22:                    olmoe.expert_used_count u32              = 8
+llama_model_loader: - kv  23:                          general.file_type u32              = 15
+llama_model_loader: - kv  24:     olmoe.attention.layer_norm_rms_epsilon f32              = 0.000010
+llama_model_loader: - kv  25:                         olmoe.expert_count u32              = 64
+llama_model_loader: - kv  26:                       tokenizer.ggml.model str              = gpt2
+llama_model_loader: - kv  27:                         tokenizer.ggml.pre str              = olmo
+llama_model_loader: - kv  28:                      tokenizer.ggml.tokens arr[str,50304]   = ["|||IP_ADDRESS|||", "<|padding|>", "...
+llama_model_loader: - kv  29:                  tokenizer.ggml.token_type arr[i32,50304]   = [4, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, ...
+llama_model_loader: - kv  30:                      tokenizer.ggml.merges arr[str,50009]   = ["Ġ Ġ", "Ġ t", "Ġ a", "h e", "i n...
+llama_model_loader: - kv  31:                tokenizer.ggml.bos_token_id u32              = 50279
+llama_model_loader: - kv  32:                tokenizer.ggml.eos_token_id u32              = 50279
+llama_model_loader: - kv  33:            tokenizer.ggml.padding_token_id u32              = 50280
+llama_model_loader: - kv  34:               tokenizer.ggml.add_bos_token bool             = false
+llama_model_loader: - kv  35:               tokenizer.ggml.add_eos_token bool             = false
+llama_model_loader: - kv  36:                    tokenizer.chat_template str              = {{ bos_token }}{% for message in mess...
+llama_model_loader: - kv  37:               general.quantization_version u32              = 2
+llama_model_loader: - type  f32:   81 tensors
+llama_model_loader: - type q4_K:   97 tensors
+llama_model_loader: - type q6_K:   17 tensors
+print_info: file format = GGUF V3 (latest)
+print_info: file type   = Q4_K - Medium
+print_info: file size   = 3.92 GiB (4.87 BPW) 
+init_tokenizer: initializing tokenizer for type 2
+load: 0 unused tokens
+load: control token:  50280 '<pad>' is not marked as EOG
+load: control token:      1 '<|padding|>' is not marked as EOG
+load: printing all EOG tokens:
+load:   - 50279 ('<|endoftext|>')
+load: special tokens cache size = 29
+load: token to piece cache size = 0.2985 MB
+print_info: arch                  = olmoe
+print_info: vocab_only            = 0
+print_info: no_alloc              = 0
+print_info: n_ctx_train           = 4096
+print_info: n_embd_inp            = 2048
+print_info: n_embd                = 2048
+print_info: n_embd_out            = 2048
+print_info: n_layer               = 16
+print_info: n_layer_all           = 16
+print_info: n_head                = 16
+print_info: n_head_kv             = 16
+print_info: n_rot                 = 128
+print_info: n_swa                 = 0
+print_info: is_swa_any            = 0
+print_info: n_embd_head_k         = 128
+print_info: n_embd_head_v         = 128
+print_info: n_gqa                 = 1
+print_info: n_embd_k_gqa          = 2048
+print_info: n_embd_v_gqa          = 2048
+print_info: f_norm_eps            = 0.0e+00
+print_info: f_norm_rms_eps        = 1.0e-05
+print_info: f_clamp_kqv           = 0.0e+00
+print_info: f_max_alibi_bias      = 0.0e+00
+print_info: f_logit_scale         = 0.0e+00
+print_info: f_attn_scale          = 0.0e+00
+print_info: f_attn_value_scale    = 0.0000
+print_info: n_ff                  = 1024
+print_info: n_expert              = 64
+print_info: n_expert_used         = 8
+print_info: n_expert_groups       = 0
+print_info: n_group_used          = 0
+print_info: causal attn           = 1
+print_info: pooling type          = -1
+print_info: rope type             = 2
+print_info: rope scaling          = linear
+print_info: freq_base_train       = 10000.0
+print_info: freq_scale_train      = 1
+print_info: n_ctx_orig_yarn       = 4096
+print_info: rope_yarn_log_mul     = 0.0000
+print_info: rope_finetuned        = unknown
+print_info: model type            = A1.7B
+print_info: model params          = 6.92 B
+print_info: general.name          = Olmoe Instruct Hf
+print_info: vocab type            = BPE
+print_info: n_vocab               = 50304
+print_info: n_merges              = 50009
+print_info: BOS token             = 50279 '<|endoftext|>'
+print_info: EOS token             = 50279 '<|endoftext|>'
+print_info: EOT token             = 50279 '<|endoftext|>'
+print_info: PAD token             = 50280 '<pad>'
+print_info: LF token              = 187 'Ċ'
+print_info: EOG token             = 50279 '<|endoftext|>'
+print_info: max token length      = 1024
+load_tensors: loading model tensors, this can take a while... (load_mode = none)
+load_tensors: layer   0 assigned to device CPU, is_swa = 0
+load_tensors: layer   1 assigned to device CPU, is_swa = 0
+load_tensors: layer   2 assigned to device CPU, is_swa = 0
+load_tensors: layer   3 assigned to device CPU, is_swa = 0
+load_tensors: layer   4 assigned to device CPU, is_swa = 0
+load_tensors: layer   5 assigned to device CPU, is_swa = 0
+load_tensors: layer   6 assigned to device CPU, is_swa = 0
+load_tensors: layer   7 assigned to device CPU, is_swa = 0
+load_tensors: layer   8 assigned to device CPU, is_swa = 0
+load_tensors: layer   9 assigned to device CPU, is_swa = 0
+load_tensors: layer  10 assigned to device CPU, is_swa = 0
+load_tensors: layer  11 assigned to device CPU, is_swa = 0
+load_tensors: layer  12 assigned to device CPU, is_swa = 0
+load_tensors: layer  13 assigned to device CPU, is_swa = 0
+load_tensors: layer  14 assigned to device CPU, is_swa = 0
+load_tensors: layer  15 assigned to device CPU, is_swa = 0
+load_tensors: layer  16 assigned to device CPU, is_swa = 0
+create_tensor: loading tensor token_embd.weight
+create_tensor: loading tensor output_norm.weight
+create_tensor: loading tensor output.weight
+create_tensor: loading tensor blk.0.attn_norm.weight
+create_tensor: loading tensor blk.0.attn_qkv.weight
+create_tensor: loading tensor blk.0.attn_q.weight
+create_tensor: loading tensor blk.0.attn_k.weight
+create_tensor: loading tensor blk.0.attn_v.weight
+create_tensor: loading tensor blk.0.attn_q.bias
+create_tensor: loading tensor blk.0.attn_k.bias
+create_tensor: loading tensor blk.0.attn_v.bias
+create_tensor: loading tensor blk.0.attn_output.weight
+create_tensor: loading tensor blk.0.attn_q_norm.weight
+create_tensor: loading tensor blk.0.attn_k_norm.weight
+create_tensor: loading tensor blk.0.ffn_norm.weight
+create_tensor: loading tensor blk.0.ffn_gate_inp.weight
+create_tensor: loading tensor blk.0.ffn_gate_exps.weight
+create_tensor: loading tensor blk.0.ffn_up_exps.weight
+create_tensor: loading tensor blk.0.ffn_down_exps.weight
+create_tensor: loading tensor blk.1.attn_norm.weight
+create_tensor: loading tensor blk.1.attn_qkv.weight
+create_tensor: loading tensor blk.1.attn_q.weight
+create_tensor: loading tensor blk.1.attn_k.weight
+create_tensor: loading tensor blk.1.attn_v.weight
+create_tensor: loading tensor blk.1.attn_q.bias
+create_tensor: loading tensor blk.1.attn_k.bias
+create_tensor: loading tensor blk.1.attn_v.bias
+create_tensor: loading tensor blk.1.attn_output.weight
+create_tensor: loading tensor blk.1.attn_q_norm.weight
+create_tensor: loading tensor blk.1.attn_k_norm.weight
+create_tensor: loading tensor blk.1.ffn_norm.weight
+create_tensor: loading tensor blk.1.ffn_gate_inp.weight
+create_tensor: loading tensor blk.1.ffn_gate_exps.weight
+create_tensor: loading tensor blk.1.ffn_up_exps.weight
+create_tensor: loading tensor blk.1.ffn_down_exps.weight
+create_tensor: loading tensor blk.2.attn_norm.weight
+create_tensor: loading tensor blk.2.attn_qkv.weight
+create_tensor: loading tensor blk.2.attn_q.weight
+create_tensor: loading tensor blk.2.attn_k.weight
+create_tensor: loading tensor blk.2.attn_v.weight
+create_tensor: loading tensor blk.2.attn_q.bias
+create_tensor: loading tensor blk.2.attn_k.bias
+create_tensor: loading tensor blk.2.attn_v.bias
+create_tensor: loading tensor blk.2.attn_output.weight
+create_tensor: loading tensor blk.2.attn_q_norm.weight
+create_tensor: loading tensor blk.2.attn_k_norm.weight
+create_tensor: loading tensor blk.2.ffn_norm.weight
+create_tensor: loading tensor blk.2.ffn_gate_inp.weight
+create_tensor: loading tensor blk.2.ffn_gate_exps.weight
+create_tensor: loading tensor blk.2.ffn_up_exps.weight
+create_tensor: loading tensor blk.2.ffn_down_exps.weight
+create_tensor: loading tensor blk.3.attn_norm.weight
+create_tensor: loading tensor blk.3.attn_qkv.weight
+create_tensor: loading tensor blk.3.attn_q.weight
+create_tensor: loading tensor blk.3.attn_k.weight
+create_tensor: loading tensor blk.3.attn_v.weight
+create_tensor: loading tensor blk.3.attn_q.bias
+create_tensor: loading tensor blk.3.attn_k.bias
+create_tensor: loading tensor blk.3.attn_v.bias
+create_tensor: loading tensor blk.3.attn_output.weight
+create_tensor: loading tensor blk.3.attn_q_norm.weight
+create_tensor: loading tensor blk.3.attn_k_norm.weight
+create_tensor: loading tensor blk.3.ffn_norm.weight
+create_tensor: loading tensor blk.3.ffn_gate_inp.weight
+create_tensor: loading tensor blk.3.ffn_gate_exps.weight
+create_tensor: loading tensor blk.3.ffn_up_exps.weight
+create_tensor: loading tensor blk.3.ffn_down_exps.weight
+create_tensor: loading tensor blk.4.attn_norm.weight
+create_tensor: loading tensor blk.4.attn_qkv.weight
+create_tensor: loading tensor blk.4.attn_q.weight
+create_tensor: loading tensor blk.4.attn_k.weight
+create_tensor: loading tensor blk.4.attn_v.weight
+create_tensor: loading tensor blk.4.attn_q.bias
+create_tensor: loading tensor blk.4.attn_k.bias
+create_tensor: loading tensor blk.4.attn_v.bias
+create_tensor: loading tensor blk.4.attn_output.weight
+create_tensor: loading tensor blk.4.attn_q_norm.weight
+create_tensor: loading tensor blk.4.attn_k_norm.weight
+create_tensor: loading tensor blk.4.ffn_norm.weight
+create_tensor: loading tensor blk.4.ffn_gate_inp.weight
+create_tensor: loading tensor blk.4.ffn_gate_exps.weight
+create_tensor: loading tensor blk.4.ffn_up_exps.weight
+create_tensor: loading tensor blk.4.ffn_down_exps.weight
+create_tensor: loading tensor blk.5.attn_norm.weight
+create_tensor: loading tensor blk.5.attn_qkv.weight
+create_tensor: loading tensor blk.5.attn_q.weight
+create_tensor: loading tensor blk.5.attn_k.weight
+create_tensor: loading tensor blk.5.attn_v.weight
+create_tensor: loading tensor blk.5.attn_q.bias
+create_tensor: loading tensor blk.5.attn_k.bias
+create_tensor: loading tensor blk.5.attn_v.bias
+create_tensor: loading tensor blk.5.attn_output.weight
+create_tensor: loading tensor blk.5.attn_q_norm.weight
+create_tensor: loading tensor blk.5.attn_k_norm.weight
+create_tensor: loading tensor blk.5.ffn_norm.weight
+create_tensor: loading tensor blk.5.ffn_gate_inp.weight
+create_tensor: loading tensor blk.5.ffn_gate_exps.weight
+create_tensor: loading tensor blk.5.ffn_up_exps.weight
+create_tensor: loading tensor blk.5.ffn_down_exps.weight
+create_tensor: loading tensor blk.6.attn_norm.weight
+create_tensor: loading tensor blk.6.attn_qkv.weight
+create_tensor: loading tensor blk.6.attn_q.weight
+create_tensor: loading tensor blk.6.attn_k.weight
+create_tensor: loading tensor blk.6.attn_v.weight
+create_tensor: loading tensor blk.6.attn_q.bias
+create_tensor: loading tensor blk.6.attn_k.bias
+create_tensor: loading tensor blk.6.attn_v.bias
+create_tensor: loading tensor blk.6.attn_output.weight
+create_tensor: loading tensor blk.6.attn_q_norm.weight
+create_tensor: loading tensor blk.6.attn_k_norm.weight
+create_tensor: loading tensor blk.6.ffn_norm.weight
+create_tensor: loading tensor blk.6.ffn_gate_inp.weight
+create_tensor: loading tensor blk.6.ffn_gate_exps.weight
+create_tensor: loading tensor blk.6.ffn_up_exps.weight
+create_tensor: loading tensor blk.6.ffn_down_exps.weight
+create_tensor: loading tensor blk.7.attn_norm.weight
+create_tensor: loading tensor blk.7.attn_qkv.weight
+create_tensor: loading tensor blk.7.attn_q.weight
+create_tensor: loading tensor blk.7.attn_k.weight
+create_tensor: loading tensor blk.7.attn_v.weight
+create_tensor: loading tensor blk.7.attn_q.bias
+create_tensor: loading tensor blk.7.attn_k.bias
+create_tensor: loading tensor blk.7.attn_v.bias
+create_tensor: loading tensor blk.7.attn_output.weight
+create_tensor: loading tensor blk.7.attn_q_norm.weight
+create_tensor: loading tensor blk.7.attn_k_norm.weight
+create_tensor: loading tensor blk.7.ffn_norm.weight
+create_tensor: loading tensor blk.7.ffn_gate_inp.weight
+create_tensor: loading tensor blk.7.ffn_gate_exps.weight
+create_tensor: loading tensor blk.7.ffn_up_exps.weight
+create_tensor: loading tensor blk.7.ffn_down_exps.weight
+create_tensor: loading tensor blk.8.attn_norm.weight
+create_tensor: loading tensor blk.8.attn_qkv.weight
+create_tensor: loading tensor blk.8.attn_q.weight
+create_tensor: loading tensor blk.8.attn_k.weight
+create_tensor: loading tensor blk.8.attn_v.weight
+create_tensor: loading tensor blk.8.attn_q.bias
+create_tensor: loading tensor blk.8.attn_k.bias
+create_tensor: loading tensor blk.8.attn_v.bias
+create_tensor: loading tensor blk.8.attn_output.weight
+create_tensor: loading tensor blk.8.attn_q_norm.weight
+create_tensor: loading tensor blk.8.attn_k_norm.weight
+create_tensor: loading tensor blk.8.ffn_norm.weight
+create_tensor: loading tensor blk.8.ffn_gate_inp.weight
+create_tensor: loading tensor blk.8.ffn_gate_exps.weight
+create_tensor: loading tensor blk.8.ffn_up_exps.weight
+create_tensor: loading tensor blk.8.ffn_down_exps.weight
+create_tensor: loading tensor blk.9.attn_norm.weight
+create_tensor: loading tensor blk.9.attn_qkv.weight
+create_tensor: loading tensor blk.9.attn_q.weight
+create_tensor: loading tensor blk.9.attn_k.weight
+create_tensor: loading tensor blk.9.attn_v.weight
+create_tensor: loading tensor blk.9.attn_q.bias
+create_tensor: loading tensor blk.9.attn_k.bias
+create_tensor: loading tensor blk.9.attn_v.bias
+create_tensor: loading tensor blk.9.attn_output.weight
+create_tensor: loading tensor blk.9.attn_q_norm.weight
+create_tensor: loading tensor blk.9.attn_k_norm.weight
+create_tensor: loading tensor blk.9.ffn_norm.weight
+create_tensor: loading tensor blk.9.ffn_gate_inp.weight
+create_tensor: loading tensor blk.9.ffn_gate_exps.weight
+create_tensor: loading tensor blk.9.ffn_up_exps.weight
+create_tensor: loading tensor blk.9.ffn_down_exps.weight
+create_tensor: loading tensor blk.10.attn_norm.weight
+create_tensor: loading tensor blk.10.attn_qkv.weight
+create_tensor: loading tensor blk.10.attn_q.weight
+create_tensor: loading tensor blk.10.attn_k.weight
+create_tensor: loading tensor blk.10.attn_v.weight
+create_tensor: loading tensor blk.10.attn_q.bias
+create_tensor: loading tensor blk.10.attn_k.bias
+create_tensor: loading tensor blk.10.attn_v.bias
+create_tensor: loading tensor blk.10.attn_output.weight
+create_tensor: loading tensor blk.10.attn_q_norm.weight
+create_tensor: loading tensor blk.10.attn_k_norm.weight
+create_tensor: loading tensor blk.10.ffn_norm.weight
+create_tensor: loading tensor blk.10.ffn_gate_inp.weight
+create_tensor: loading tensor blk.10.ffn_gate_exps.weight
+create_tensor: loading tensor blk.10.ffn_up_exps.weight
+create_tensor: loading tensor blk.10.ffn_down_exps.weight
+create_tensor: loading tensor blk.11.attn_norm.weight
+create_tensor: loading tensor blk.11.attn_qkv.weight
+create_tensor: loading tensor blk.11.attn_q.weight
+create_tensor: loading tensor blk.11.attn_k.weight
+create_tensor: loading tensor blk.11.attn_v.weight
+create_tensor: loading tensor blk.11.attn_q.bias
+create_tensor: loading tensor blk.11.attn_k.bias
+create_tensor: loading tensor blk.11.attn_v.bias
+create_tensor: loading tensor blk.11.attn_output.weight
+create_tensor: loading tensor blk.11.attn_q_norm.weight
+create_tensor: loading tensor blk.11.attn_k_norm.weight
+create_tensor: loading tensor blk.11.ffn_norm.weight
+create_tensor: loading tensor blk.11.ffn_gate_inp.weight
+create_tensor: loading tensor blk.11.ffn_gate_exps.weight
+create_tensor: loading tensor blk.11.ffn_up_exps.weight
+create_tensor: loading tensor blk.11.ffn_down_exps.weight
+create_tensor: loading tensor blk.12.attn_norm.weight
+create_tensor: loading tensor blk.12.attn_qkv.weight
+create_tensor: loading tensor blk.12.attn_q.weight
+create_tensor: loading tensor blk.12.attn_k.weight
+create_tensor: loading tensor blk.12.attn_v.weight
+create_tensor: loading tensor blk.12.attn_q.bias
+create_tensor: loading tensor blk.12.attn_k.bias
+create_tensor: loading tensor blk.12.attn_v.bias
+create_tensor: loading tensor blk.12.attn_output.weight
+create_tensor: loading tensor blk.12.attn_q_norm.weight
+create_tensor: loading tensor blk.12.attn_k_norm.weight
+create_tensor: loading tensor blk.12.ffn_norm.weight
+create_tensor: loading tensor blk.12.ffn_gate_inp.weight
+create_tensor: loading tensor blk.12.ffn_gate_exps.weight
+create_tensor: loading tensor blk.12.ffn_up_exps.weight
+create_tensor: loading tensor blk.12.ffn_down_exps.weight
+create_tensor: loading tensor blk.13.attn_norm.weight
+create_tensor: loading tensor blk.13.attn_qkv.weight
+create_tensor: loading tensor blk.13.attn_q.weight
+create_tensor: loading tensor blk.13.attn_k.weight
+create_tensor: loading tensor blk.13.attn_v.weight
+create_tensor: loading tensor blk.13.attn_q.bias
+create_tensor: loading tensor blk.13.attn_k.bias
+create_tensor: loading tensor blk.13.attn_v.bias
+create_tensor: loading tensor blk.13.attn_output.weight
+create_tensor: loading tensor blk.13.attn_q_norm.weight
+create_tensor: loading tensor blk.13.attn_k_norm.weight
+create_tensor: loading tensor blk.13.ffn_norm.weight
+create_tensor: loading tensor blk.13.ffn_gate_inp.weight
+create_tensor: loading tensor blk.13.ffn_gate_exps.weight
+create_tensor: loading tensor blk.13.ffn_up_exps.weight
+create_tensor: loading tensor blk.13.ffn_down_exps.weight
+create_tensor: loading tensor blk.14.attn_norm.weight
+create_tensor: loading tensor blk.14.attn_qkv.weight
+create_tensor: loading tensor blk.14.attn_q.weight
+create_tensor: loading tensor blk.14.attn_k.weight
+create_tensor: loading tensor blk.14.attn_v.weight
+create_tensor: loading tensor blk.14.attn_q.bias
+create_tensor: loading tensor blk.14.attn_k.bias
+create_tensor: loading tensor blk.14.attn_v.bias
+create_tensor: loading tensor blk.14.attn_output.weight
+create_tensor: loading tensor blk.14.attn_q_norm.weight
+create_tensor: loading tensor blk.14.attn_k_norm.weight
+create_tensor: loading tensor blk.14.ffn_norm.weight
+create_tensor: loading tensor blk.14.ffn_gate_inp.weight
+create_tensor: loading tensor blk.14.ffn_gate_exps.weight
+create_tensor: loading tensor blk.14.ffn_up_exps.weight
+create_tensor: loading tensor blk.14.ffn_down_exps.weight
+create_tensor: loading tensor blk.15.attn_norm.weight
+create_tensor: loading tensor blk.15.attn_qkv.weight
+create_tensor: loading tensor blk.15.attn_q.weight
+create_tensor: loading tensor blk.15.attn_k.weight
+create_tensor: loading tensor blk.15.attn_v.weight
+create_tensor: loading tensor blk.15.attn_q.bias
+create_tensor: loading tensor blk.15.attn_k.bias
+create_tensor: loading tensor blk.15.attn_v.bias
+create_tensor: loading tensor blk.15.attn_output.weight
+create_tensor: loading tensor blk.15.attn_q_norm.weight
+create_tensor: loading tensor blk.15.attn_k_norm.weight
+create_tensor: loading tensor blk.15.ffn_norm.weight
+create_tensor: loading tensor blk.15.ffn_gate_inp.weight
+create_tensor: loading tensor blk.15.ffn_gate_exps.weight
+create_tensor: loading tensor blk.15.ffn_up_exps.weight
+create_tensor: loading tensor blk.15.ffn_down_exps.weight
+create_tensor: loading tensor blk.0.attn_q.scale
+create_tensor: loading tensor blk.0.attn_k.scale
+create_tensor: loading tensor blk.0.attn_v.scale
+create_tensor: loading tensor blk.0.attn_output.scale
+create_tensor: loading tensor blk.0.ffn_gate_exps.scale
+create_tensor: loading tensor blk.0.ffn_down_exps.scale
+create_tensor: loading tensor blk.0.ffn_up_exps.scale
+create_tensor: loading tensor blk.0.attn_q.input_scale
+create_tensor: loading tensor blk.0.attn_k.input_scale
+create_tensor: loading tensor blk.0.attn_v.input_scale
+create_tensor: loading tensor blk.0.attn_output.input_scale
+create_tensor: loading tensor blk.0.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.0.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.0.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.1.attn_q.scale
+create_tensor: loading tensor blk.1.attn_k.scale
+create_tensor: loading tensor blk.1.attn_v.scale
+create_tensor: loading tensor blk.1.attn_output.scale
+create_tensor: loading tensor blk.1.ffn_gate_exps.scale
+create_tensor: loading tensor blk.1.ffn_down_exps.scale
+create_tensor: loading tensor blk.1.ffn_up_exps.scale
+create_tensor: loading tensor blk.1.attn_q.input_scale
+create_tensor: loading tensor blk.1.attn_k.input_scale
+create_tensor: loading tensor blk.1.attn_v.input_scale
+create_tensor: loading tensor blk.1.attn_output.input_scale
+create_tensor: loading tensor blk.1.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.1.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.1.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.2.attn_q.scale
+create_tensor: loading tensor blk.2.attn_k.scale
+create_tensor: loading tensor blk.2.attn_v.scale
+create_tensor: loading tensor blk.2.attn_output.scale
+create_tensor: loading tensor blk.2.ffn_gate_exps.scale
+create_tensor: loading tensor blk.2.ffn_down_exps.scale
+create_tensor: loading tensor blk.2.ffn_up_exps.scale
+create_tensor: loading tensor blk.2.attn_q.input_scale
+create_tensor: loading tensor blk.2.attn_k.input_scale
+create_tensor: loading tensor blk.2.attn_v.input_scale
+create_tensor: loading tensor blk.2.attn_output.input_scale
+create_tensor: loading tensor blk.2.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.2.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.2.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.3.attn_q.scale
+create_tensor: loading tensor blk.3.attn_k.scale
+create_tensor: loading tensor blk.3.attn_v.scale
+create_tensor: loading tensor blk.3.attn_output.scale
+create_tensor: loading tensor blk.3.ffn_gate_exps.scale
+create_tensor: loading tensor blk.3.ffn_down_exps.scale
+create_tensor: loading tensor blk.3.ffn_up_exps.scale
+create_tensor: loading tensor blk.3.attn_q.input_scale
+create_tensor: loading tensor blk.3.attn_k.input_scale
+create_tensor: loading tensor blk.3.attn_v.input_scale
+create_tensor: loading tensor blk.3.attn_output.input_scale
+create_tensor: loading tensor blk.3.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.3.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.3.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.4.attn_q.scale
+create_tensor: loading tensor blk.4.attn_k.scale
+create_tensor: loading tensor blk.4.attn_v.scale
+create_tensor: loading tensor blk.4.attn_output.scale
+create_tensor: loading tensor blk.4.ffn_gate_exps.scale
+create_tensor: loading tensor blk.4.ffn_down_exps.scale
+create_tensor: loading tensor blk.4.ffn_up_exps.scale
+create_tensor: loading tensor blk.4.attn_q.input_scale
+create_tensor: loading tensor blk.4.attn_k.input_scale
+create_tensor: loading tensor blk.4.attn_v.input_scale
+create_tensor: loading tensor blk.4.attn_output.input_scale
+create_tensor: loading tensor blk.4.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.4.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.4.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.5.attn_q.scale
+create_tensor: loading tensor blk.5.attn_k.scale
+create_tensor: loading tensor blk.5.attn_v.scale
+create_tensor: loading tensor blk.5.attn_output.scale
+create_tensor: loading tensor blk.5.ffn_gate_exps.scale
+create_tensor: loading tensor blk.5.ffn_down_exps.scale
+create_tensor: loading tensor blk.5.ffn_up_exps.scale
+create_tensor: loading tensor blk.5.attn_q.input_scale
+create_tensor: loading tensor blk.5.attn_k.input_scale
+create_tensor: loading tensor blk.5.attn_v.input_scale
+create_tensor: loading tensor blk.5.attn_output.input_scale
+create_tensor: loading tensor blk.5.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.5.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.5.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.6.attn_q.scale
+create_tensor: loading tensor blk.6.attn_k.scale
+create_tensor: loading tensor blk.6.attn_v.scale
+create_tensor: loading tensor blk.6.attn_output.scale
+create_tensor: loading tensor blk.6.ffn_gate_exps.scale
+create_tensor: loading tensor blk.6.ffn_down_exps.scale
+create_tensor: loading tensor blk.6.ffn_up_exps.scale
+create_tensor: loading tensor blk.6.attn_q.input_scale
+create_tensor: loading tensor blk.6.attn_k.input_scale
+create_tensor: loading tensor blk.6.attn_v.input_scale
+create_tensor: loading tensor blk.6.attn_output.input_scale
+create_tensor: loading tensor blk.6.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.6.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.6.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.7.attn_q.scale
+create_tensor: loading tensor blk.7.attn_k.scale
+create_tensor: loading tensor blk.7.attn_v.scale
+create_tensor: loading tensor blk.7.attn_output.scale
+create_tensor: loading tensor blk.7.ffn_gate_exps.scale
+create_tensor: loading tensor blk.7.ffn_down_exps.scale
+create_tensor: loading tensor blk.7.ffn_up_exps.scale
+create_tensor: loading tensor blk.7.attn_q.input_scale
+create_tensor: loading tensor blk.7.attn_k.input_scale
+create_tensor: loading tensor blk.7.attn_v.input_scale
+create_tensor: loading tensor blk.7.attn_output.input_scale
+create_tensor: loading tensor blk.7.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.7.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.7.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.8.attn_q.scale
+create_tensor: loading tensor blk.8.attn_k.scale
+create_tensor: loading tensor blk.8.attn_v.scale
+create_tensor: loading tensor blk.8.attn_output.scale
+create_tensor: loading tensor blk.8.ffn_gate_exps.scale
+create_tensor: loading tensor blk.8.ffn_down_exps.scale
+create_tensor: loading tensor blk.8.ffn_up_exps.scale
+create_tensor: loading tensor blk.8.attn_q.input_scale
+create_tensor: loading tensor blk.8.attn_k.input_scale
+create_tensor: loading tensor blk.8.attn_v.input_scale
+create_tensor: loading tensor blk.8.attn_output.input_scale
+create_tensor: loading tensor blk.8.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.8.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.8.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.9.attn_q.scale
+create_tensor: loading tensor blk.9.attn_k.scale
+create_tensor: loading tensor blk.9.attn_v.scale
+create_tensor: loading tensor blk.9.attn_output.scale
+create_tensor: loading tensor blk.9.ffn_gate_exps.scale
+create_tensor: loading tensor blk.9.ffn_down_exps.scale
+create_tensor: loading tensor blk.9.ffn_up_exps.scale
+create_tensor: loading tensor blk.9.attn_q.input_scale
+create_tensor: loading tensor blk.9.attn_k.input_scale
+create_tensor: loading tensor blk.9.attn_v.input_scale
+create_tensor: loading tensor blk.9.attn_output.input_scale
+create_tensor: loading tensor blk.9.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.9.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.9.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.10.attn_q.scale
+create_tensor: loading tensor blk.10.attn_k.scale
+create_tensor: loading tensor blk.10.attn_v.scale
+create_tensor: loading tensor blk.10.attn_output.scale
+create_tensor: loading tensor blk.10.ffn_gate_exps.scale
+create_tensor: loading tensor blk.10.ffn_down_exps.scale
+create_tensor: loading tensor blk.10.ffn_up_exps.scale
+create_tensor: loading tensor blk.10.attn_q.input_scale
+create_tensor: loading tensor blk.10.attn_k.input_scale
+create_tensor: loading tensor blk.10.attn_v.input_scale
+create_tensor: loading tensor blk.10.attn_output.input_scale
+create_tensor: loading tensor blk.10.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.10.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.10.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.11.attn_q.scale
+create_tensor: loading tensor blk.11.attn_k.scale
+create_tensor: loading tensor blk.11.attn_v.scale
+create_tensor: loading tensor blk.11.attn_output.scale
+create_tensor: loading tensor blk.11.ffn_gate_exps.scale
+create_tensor: loading tensor blk.11.ffn_down_exps.scale
+create_tensor: loading tensor blk.11.ffn_up_exps.scale
+create_tensor: loading tensor blk.11.attn_q.input_scale
+create_tensor: loading tensor blk.11.attn_k.input_scale
+create_tensor: loading tensor blk.11.attn_v.input_scale
+create_tensor: loading tensor blk.11.attn_output.input_scale
+create_tensor: loading tensor blk.11.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.11.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.11.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.12.attn_q.scale
+create_tensor: loading tensor blk.12.attn_k.scale
+create_tensor: loading tensor blk.12.attn_v.scale
+create_tensor: loading tensor blk.12.attn_output.scale
+create_tensor: loading tensor blk.12.ffn_gate_exps.scale
+create_tensor: loading tensor blk.12.ffn_down_exps.scale
+create_tensor: loading tensor blk.12.ffn_up_exps.scale
+create_tensor: loading tensor blk.12.attn_q.input_scale
+create_tensor: loading tensor blk.12.attn_k.input_scale
+create_tensor: loading tensor blk.12.attn_v.input_scale
+create_tensor: loading tensor blk.12.attn_output.input_scale
+create_tensor: loading tensor blk.12.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.12.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.12.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.13.attn_q.scale
+create_tensor: loading tensor blk.13.attn_k.scale
+create_tensor: loading tensor blk.13.attn_v.scale
+create_tensor: loading tensor blk.13.attn_output.scale
+create_tensor: loading tensor blk.13.ffn_gate_exps.scale
+create_tensor: loading tensor blk.13.ffn_down_exps.scale
+create_tensor: loading tensor blk.13.ffn_up_exps.scale
+create_tensor: loading tensor blk.13.attn_q.input_scale
+create_tensor: loading tensor blk.13.attn_k.input_scale
+create_tensor: loading tensor blk.13.attn_v.input_scale
+create_tensor: loading tensor blk.13.attn_output.input_scale
+create_tensor: loading tensor blk.13.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.13.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.13.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.14.attn_q.scale
+create_tensor: loading tensor blk.14.attn_k.scale
+create_tensor: loading tensor blk.14.attn_v.scale
+create_tensor: loading tensor blk.14.attn_output.scale
+create_tensor: loading tensor blk.14.ffn_gate_exps.scale
+create_tensor: loading tensor blk.14.ffn_down_exps.scale
+create_tensor: loading tensor blk.14.ffn_up_exps.scale
+create_tensor: loading tensor blk.14.attn_q.input_scale
+create_tensor: loading tensor blk.14.attn_k.input_scale
+create_tensor: loading tensor blk.14.attn_v.input_scale
+create_tensor: loading tensor blk.14.attn_output.input_scale
+create_tensor: loading tensor blk.14.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.14.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.14.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.15.attn_q.scale
+create_tensor: loading tensor blk.15.attn_k.scale
+create_tensor: loading tensor blk.15.attn_v.scale
+create_tensor: loading tensor blk.15.attn_output.scale
+create_tensor: loading tensor blk.15.ffn_gate_exps.scale
+create_tensor: loading tensor blk.15.ffn_down_exps.scale
+create_tensor: loading tensor blk.15.ffn_up_exps.scale
+create_tensor: loading tensor blk.15.attn_q.input_scale
+create_tensor: loading tensor blk.15.attn_k.input_scale
+create_tensor: loading tensor blk.15.attn_v.input_scale
+create_tensor: loading tensor blk.15.attn_output.input_scale
+create_tensor: loading tensor blk.15.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.15.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.15.ffn_up_exps.input_scale
+done_getting_tensors: tensor 'blk.0.ffn_gate_exps.weight' (q4_K) (and 47 others) cannot be used with preferred buffer type CPU, using ExpertStoreV2Host instead
+load_tensors:          CPU model buffer size =   296.62 MiB
+load_tensors: ExpertStoreV2Host model buffer size =  3720.00 MiB
+load_all_data: no device found for buffer type CPU for async uploads
+......load_all_data: expert-store phases read=0.075 s hash_index=0.000 s
+load_all_data: no device found for buffer type ExpertStoreV2Host for async uploads
+................................................
+load_tensors: expert inventory model=1 groups=16 bundles=1024 parts=48 bytes=3720.00 MiB rejected=0
+llama_context: constructing llama_context
+llama_context: n_seq_max     = 1
+llama_context: n_ctx         = 512
+llama_context: n_ctx_seq     = 512
+llama_context: n_batch       = 512
+llama_context: n_ubatch      = 512
+llama_context: causal_attn   = 1
+llama_context: flash_attn    = auto
+llama_context: kv_unified    = false
+llama_context: freq_base     = 10000.0
+llama_context: freq_scale    = 1
+llama_context: n_rs_seq      = 0
+llama_context: n_outputs_max = 512
+llama_context: n_ctx_seq (512) < n_ctx_train (4096) -- the full capacity of the model will not be utilized
+set_abort_callback: call
+llama_context:        CPU  output buffer size =     0.19 MiB
+llama_kv_cache: layer   0: dev = CPU
+llama_kv_cache: layer   1: dev = CPU
+llama_kv_cache: layer   2: dev = CPU
+llama_kv_cache: layer   3: dev = CPU
+llama_kv_cache: layer   4: dev = CPU
+llama_kv_cache: layer   5: dev = CPU
+llama_kv_cache: layer   6: dev = CPU
+llama_kv_cache: layer   7: dev = CPU
+llama_kv_cache: layer   8: dev = CPU
+llama_kv_cache: layer   9: dev = CPU
+llama_kv_cache: layer  10: dev = CPU
+llama_kv_cache: layer  11: dev = CPU
+llama_kv_cache: layer  12: dev = CPU
+llama_kv_cache: layer  13: dev = CPU
+llama_kv_cache: layer  14: dev = CPU
+llama_kv_cache: layer  15: dev = CPU
+llama_kv_cache:        CPU KV buffer size =    64.00 MiB
+llama_kv_cache: size =   64.00 MiB (   512 cells,  16 layers,  1/1 seqs), K (f16):   32.00 MiB, V (f16):   32.00 MiB
+llama_kv_cache: attn_rot_k = 0, n_embd_head_k_all = 128
+llama_kv_cache: attn_rot_v = 0, n_embd_head_k_all = 128
+llama_context: enumerating backends
+llama_context: backend_ptrs.size() = 1
+sched_reserve: reserving ...
+sched_reserve: max_nodes = 1560
+sched_reserve: MoE cache requested=provider resolved=off
+sched_reserve: reserving full memory module
+sched_reserve: worst-case: n_tokens = 512, n_seqs = 1, n_outputs = 1
+graph_reserve: reserving a graph for ubatch with n_tokens =    1, n_seqs =  1, n_outputs =    1
+resolve_fused_ops: Flash Attention enabled
+resolve_fused_ops: resolving fused Gated Delta Net support:
+graph_reserve: reserving a graph for ubatch with n_tokens =    1, n_seqs =  1, n_outputs =    1
+resolve_fused_ops: fused Gated Delta Net (autoregressive) enabled
+graph_reserve: reserving a graph for ubatch with n_tokens =   16, n_seqs =  1, n_outputs =   16
+resolve_fused_ops: fused Gated Delta Net (chunked) enabled
+resolve_fused_ops: resolving fused Lightning Indexer support:
+graph_reserve: reserving a graph for ubatch with n_tokens =    1, n_seqs =  1, n_outputs =    1
+resolve_fused_ops: Lightning Indexer enabled
+resolve_fused_ops: resolving fused DeepSeek V4 HC support:
+graph_reserve: reserving a graph for ubatch with n_tokens =    1, n_seqs =  1, n_outputs =    1
+resolve_fused_ops: fused DeepSeek V4 HC pre enabled
+graph_reserve: reserving a graph for ubatch with n_tokens =    1, n_seqs =  1, n_outputs =    1
+resolve_fused_ops: fused DeepSeek V4 HC comb enabled
+graph_reserve: reserving a graph for ubatch with n_tokens =    1, n_seqs =  1, n_outputs =    1
+resolve_fused_ops: fused DeepSeek V4 HC post enabled
+graph_reserve: reserving a graph for ubatch with n_tokens =  512, n_seqs =  1, n_outputs =  512
+graph_reserve: reserving a graph for ubatch with n_tokens =    1, n_seqs =  1, n_outputs =    1
+graph_reserve: reserving a graph for ubatch with n_tokens =  512, n_seqs =  1, n_outputs =  512
+sched_reserve:        CPU compute buffer size =   106.25 MiB
+sched_reserve: graph nodes  = 934
+sched_reserve: graph splits = 1
+sched_reserve: reserve took 4.39 ms, sched copies = 1
+~llama_context:        CPU compute buffer size is 106.2520 MiB, matches expectation of 106.2520 MiB
+llama_model_loader: loaded meta data with 38 key-value pairs and 195 tensors from /opt/ai/cache/llama.cpp/olmoe-1b-7b-q4km/olmoe-1b-7b-0924-instruct-q4_k_m.gguf (version GGUF V3 (latest))
+llama_model_loader: Dumping metadata keys/values. Note: KV overrides do not apply in this output.
+llama_model_loader: - kv   0:                       general.architecture str              = olmoe
+llama_model_loader: - kv   1:                               general.type str              = model
+llama_model_loader: - kv   2:                               general.name str              = Olmoe Instruct Hf
+llama_model_loader: - kv   3:                           general.finetune str              = instruct-hf
+llama_model_loader: - kv   4:                           general.basename str              = olmoe
+llama_model_loader: - kv   5:                         general.size_label str              = 64x577M
+llama_model_loader: - kv   6:                            general.license str              = apache-2.0
+llama_model_loader: - kv   7:                   general.base_model.count u32              = 1
+llama_model_loader: - kv   8:                  general.base_model.0.name str              = OLMoE 1B 7B 0924 SFT
+llama_model_loader: - kv   9:               general.base_model.0.version str              = 0924
+llama_model_loader: - kv  10:          general.base_model.0.organization str              = Allenai
+llama_model_loader: - kv  11:              general.base_model.0.repo_url str              = https://huggingface.co/allenai/OLMoE-...
+llama_model_loader: - kv  12:                               general.tags arr[str,3]       = ["moe", "olmo", "olmoe"]
+llama_model_loader: - kv  13:                          general.languages arr[str,1]       = ["en"]
+llama_model_loader: - kv  14:                           general.datasets arr[str,1]       = ["allenai/ultrafeedback_binarized_cle...
+llama_model_loader: - kv  15:                          olmoe.block_count u32              = 16
+llama_model_loader: - kv  16:                       olmoe.context_length u32              = 4096
+llama_model_loader: - kv  17:                     olmoe.embedding_length u32              = 2048
+llama_model_loader: - kv  18:                  olmoe.feed_forward_length u32              = 1024
+llama_model_loader: - kv  19:                 olmoe.attention.head_count u32              = 16
+llama_model_loader: - kv  20:              olmoe.attention.head_count_kv u32              = 16
+llama_model_loader: - kv  21:                       olmoe.rope.freq_base f32              = 10000.000000
+llama_model_loader: - kv  22:                    olmoe.expert_used_count u32              = 8
+llama_model_loader: - kv  23:                          general.file_type u32              = 15
+llama_model_loader: - kv  24:     olmoe.attention.layer_norm_rms_epsilon f32              = 0.000010
+llama_model_loader: - kv  25:                         olmoe.expert_count u32              = 64
+llama_model_loader: - kv  26:                       tokenizer.ggml.model str              = gpt2
+llama_model_loader: - kv  27:                         tokenizer.ggml.pre str              = olmo
+llama_model_loader: - kv  28:                      tokenizer.ggml.tokens arr[str,50304]   = ["|||IP_ADDRESS|||", "<|padding|>", "...
+llama_model_loader: - kv  29:                  tokenizer.ggml.token_type arr[i32,50304]   = [4, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, ...
+llama_model_loader: - kv  30:                      tokenizer.ggml.merges arr[str,50009]   = ["Ġ Ġ", "Ġ t", "Ġ a", "h e", "i n...
+llama_model_loader: - kv  31:                tokenizer.ggml.bos_token_id u32              = 50279
+llama_model_loader: - kv  32:                tokenizer.ggml.eos_token_id u32              = 50279
+llama_model_loader: - kv  33:            tokenizer.ggml.padding_token_id u32              = 50280
+llama_model_loader: - kv  34:               tokenizer.ggml.add_bos_token bool             = false
+llama_model_loader: - kv  35:               tokenizer.ggml.add_eos_token bool             = false
+llama_model_loader: - kv  36:                    tokenizer.chat_template str              = {{ bos_token }}{% for message in mess...
+llama_model_loader: - kv  37:               general.quantization_version u32              = 2
+llama_model_loader: - type  f32:   81 tensors
+llama_model_loader: - type q4_K:   97 tensors
+llama_model_loader: - type q6_K:   17 tensors
+print_info: file format = GGUF V3 (latest)
+print_info: file type   = Q4_K - Medium
+print_info: file size   = 3.92 GiB (4.87 BPW) 
+init_tokenizer: initializing tokenizer for type 2
+load: 0 unused tokens
+load: control token:  50280 '<pad>' is not marked as EOG
+load: control token:      1 '<|padding|>' is not marked as EOG
+load: printing all EOG tokens:
+load:   - 50279 ('<|endoftext|>')
+load: special tokens cache size = 29
+load: token to piece cache size = 0.2985 MB
+print_info: arch                  = olmoe
+print_info: vocab_only            = 0
+print_info: no_alloc              = 0
+print_info: n_ctx_train           = 4096
+print_info: n_embd_inp            = 2048
+print_info: n_embd                = 2048
+print_info: n_embd_out            = 2048
+print_info: n_layer               = 16
+print_info: n_layer_all           = 16
+print_info: n_head                = 16
+print_info: n_head_kv             = 16
+print_info: n_rot                 = 128
+print_info: n_swa                 = 0
+print_info: is_swa_any            = 0
+print_info: n_embd_head_k         = 128
+print_info: n_embd_head_v         = 128
+print_info: n_gqa                 = 1
+print_info: n_embd_k_gqa          = 2048
+print_info: n_embd_v_gqa          = 2048
+print_info: f_norm_eps            = 0.0e+00
+print_info: f_norm_rms_eps        = 1.0e-05
+print_info: f_clamp_kqv           = 0.0e+00
+print_info: f_max_alibi_bias      = 0.0e+00
+print_info: f_logit_scale         = 0.0e+00
+print_info: f_attn_scale          = 0.0e+00
+print_info: f_attn_value_scale    = 0.0000
+print_info: n_ff                  = 1024
+print_info: n_expert              = 64
+print_info: n_expert_used         = 8
+print_info: n_expert_groups       = 0
+print_info: n_group_used          = 0
+print_info: causal attn           = 1
+print_info: pooling type          = -1
+print_info: rope type             = 2
+print_info: rope scaling          = linear
+print_info: freq_base_train       = 10000.0
+print_info: freq_scale_train      = 1
+print_info: n_ctx_orig_yarn       = 4096
+print_info: rope_yarn_log_mul     = 0.0000
+print_info: rope_finetuned        = unknown
+print_info: model type            = A1.7B
+print_info: model params          = 6.92 B
+print_info: general.name          = Olmoe Instruct Hf
+print_info: vocab type            = BPE
+print_info: n_vocab               = 50304
+print_info: n_merges              = 50009
+print_info: BOS token             = 50279 '<|endoftext|>'
+print_info: EOS token             = 50279 '<|endoftext|>'
+print_info: EOT token             = 50279 '<|endoftext|>'
+print_info: PAD token             = 50280 '<pad>'
+print_info: LF token              = 187 'Ċ'
+print_info: EOG token             = 50279 '<|endoftext|>'
+print_info: max token length      = 1024
+load_tensors: loading model tensors, this can take a while... (load_mode = none)
+load_tensors: layer   0 assigned to device CPU, is_swa = 0
+load_tensors: layer   1 assigned to device CPU, is_swa = 0
+load_tensors: layer   2 assigned to device CPU, is_swa = 0
+load_tensors: layer   3 assigned to device CPU, is_swa = 0
+load_tensors: layer   4 assigned to device CPU, is_swa = 0
+load_tensors: layer   5 assigned to device CPU, is_swa = 0
+load_tensors: layer   6 assigned to device CPU, is_swa = 0
+load_tensors: layer   7 assigned to device CPU, is_swa = 0
+load_tensors: layer   8 assigned to device CPU, is_swa = 0
+load_tensors: layer   9 assigned to device CPU, is_swa = 0
+load_tensors: layer  10 assigned to device CPU, is_swa = 0
+load_tensors: layer  11 assigned to device CPU, is_swa = 0
+load_tensors: layer  12 assigned to device CPU, is_swa = 0
+load_tensors: layer  13 assigned to device CPU, is_swa = 0
+load_tensors: layer  14 assigned to device CPU, is_swa = 0
+load_tensors: layer  15 assigned to device CPU, is_swa = 0
+load_tensors: layer  16 assigned to device CPU, is_swa = 0
+create_tensor: loading tensor token_embd.weight
+create_tensor: loading tensor output_norm.weight
+create_tensor: loading tensor output.weight
+create_tensor: loading tensor blk.0.attn_norm.weight
+create_tensor: loading tensor blk.0.attn_qkv.weight
+create_tensor: loading tensor blk.0.attn_q.weight
+create_tensor: loading tensor blk.0.attn_k.weight
+create_tensor: loading tensor blk.0.attn_v.weight
+create_tensor: loading tensor blk.0.attn_q.bias
+create_tensor: loading tensor blk.0.attn_k.bias
+create_tensor: loading tensor blk.0.attn_v.bias
+create_tensor: loading tensor blk.0.attn_output.weight
+create_tensor: loading tensor blk.0.attn_q_norm.weight
+create_tensor: loading tensor blk.0.attn_k_norm.weight
+create_tensor: loading tensor blk.0.ffn_norm.weight
+create_tensor: loading tensor blk.0.ffn_gate_inp.weight
+create_tensor: loading tensor blk.0.ffn_gate_exps.weight
+create_tensor: loading tensor blk.0.ffn_up_exps.weight
+create_tensor: loading tensor blk.0.ffn_down_exps.weight
+create_tensor: loading tensor blk.1.attn_norm.weight
+create_tensor: loading tensor blk.1.attn_qkv.weight
+create_tensor: loading tensor blk.1.attn_q.weight
+create_tensor: loading tensor blk.1.attn_k.weight
+create_tensor: loading tensor blk.1.attn_v.weight
+create_tensor: loading tensor blk.1.attn_q.bias
+create_tensor: loading tensor blk.1.attn_k.bias
+create_tensor: loading tensor blk.1.attn_v.bias
+create_tensor: loading tensor blk.1.attn_output.weight
+create_tensor: loading tensor blk.1.attn_q_norm.weight
+create_tensor: loading tensor blk.1.attn_k_norm.weight
+create_tensor: loading tensor blk.1.ffn_norm.weight
+create_tensor: loading tensor blk.1.ffn_gate_inp.weight
+create_tensor: loading tensor blk.1.ffn_gate_exps.weight
+create_tensor: loading tensor blk.1.ffn_up_exps.weight
+create_tensor: loading tensor blk.1.ffn_down_exps.weight
+create_tensor: loading tensor blk.2.attn_norm.weight
+create_tensor: loading tensor blk.2.attn_qkv.weight
+create_tensor: loading tensor blk.2.attn_q.weight
+create_tensor: loading tensor blk.2.attn_k.weight
+create_tensor: loading tensor blk.2.attn_v.weight
+create_tensor: loading tensor blk.2.attn_q.bias
+create_tensor: loading tensor blk.2.attn_k.bias
+create_tensor: loading tensor blk.2.attn_v.bias
+create_tensor: loading tensor blk.2.attn_output.weight
+create_tensor: loading tensor blk.2.attn_q_norm.weight
+create_tensor: loading tensor blk.2.attn_k_norm.weight
+create_tensor: loading tensor blk.2.ffn_norm.weight
+create_tensor: loading tensor blk.2.ffn_gate_inp.weight
+create_tensor: loading tensor blk.2.ffn_gate_exps.weight
+create_tensor: loading tensor blk.2.ffn_up_exps.weight
+create_tensor: loading tensor blk.2.ffn_down_exps.weight
+create_tensor: loading tensor blk.3.attn_norm.weight
+create_tensor: loading tensor blk.3.attn_qkv.weight
+create_tensor: loading tensor blk.3.attn_q.weight
+create_tensor: loading tensor blk.3.attn_k.weight
+create_tensor: loading tensor blk.3.attn_v.weight
+create_tensor: loading tensor blk.3.attn_q.bias
+create_tensor: loading tensor blk.3.attn_k.bias
+create_tensor: loading tensor blk.3.attn_v.bias
+create_tensor: loading tensor blk.3.attn_output.weight
+create_tensor: loading tensor blk.3.attn_q_norm.weight
+create_tensor: loading tensor blk.3.attn_k_norm.weight
+create_tensor: loading tensor blk.3.ffn_norm.weight
+create_tensor: loading tensor blk.3.ffn_gate_inp.weight
+create_tensor: loading tensor blk.3.ffn_gate_exps.weight
+create_tensor: loading tensor blk.3.ffn_up_exps.weight
+create_tensor: loading tensor blk.3.ffn_down_exps.weight
+create_tensor: loading tensor blk.4.attn_norm.weight
+create_tensor: loading tensor blk.4.attn_qkv.weight
+create_tensor: loading tensor blk.4.attn_q.weight
+create_tensor: loading tensor blk.4.attn_k.weight
+create_tensor: loading tensor blk.4.attn_v.weight
+create_tensor: loading tensor blk.4.attn_q.bias
+create_tensor: loading tensor blk.4.attn_k.bias
+create_tensor: loading tensor blk.4.attn_v.bias
+create_tensor: loading tensor blk.4.attn_output.weight
+create_tensor: loading tensor blk.4.attn_q_norm.weight
+create_tensor: loading tensor blk.4.attn_k_norm.weight
+create_tensor: loading tensor blk.4.ffn_norm.weight
+create_tensor: loading tensor blk.4.ffn_gate_inp.weight
+create_tensor: loading tensor blk.4.ffn_gate_exps.weight
+create_tensor: loading tensor blk.4.ffn_up_exps.weight
+create_tensor: loading tensor blk.4.ffn_down_exps.weight
+create_tensor: loading tensor blk.5.attn_norm.weight
+create_tensor: loading tensor blk.5.attn_qkv.weight
+create_tensor: loading tensor blk.5.attn_q.weight
+create_tensor: loading tensor blk.5.attn_k.weight
+create_tensor: loading tensor blk.5.attn_v.weight
+create_tensor: loading tensor blk.5.attn_q.bias
+create_tensor: loading tensor blk.5.attn_k.bias
+create_tensor: loading tensor blk.5.attn_v.bias
+create_tensor: loading tensor blk.5.attn_output.weight
+create_tensor: loading tensor blk.5.attn_q_norm.weight
+create_tensor: loading tensor blk.5.attn_k_norm.weight
+create_tensor: loading tensor blk.5.ffn_norm.weight
+create_tensor: loading tensor blk.5.ffn_gate_inp.weight
+create_tensor: loading tensor blk.5.ffn_gate_exps.weight
+create_tensor: loading tensor blk.5.ffn_up_exps.weight
+create_tensor: loading tensor blk.5.ffn_down_exps.weight
+create_tensor: loading tensor blk.6.attn_norm.weight
+create_tensor: loading tensor blk.6.attn_qkv.weight
+create_tensor: loading tensor blk.6.attn_q.weight
+create_tensor: loading tensor blk.6.attn_k.weight
+create_tensor: loading tensor blk.6.attn_v.weight
+create_tensor: loading tensor blk.6.attn_q.bias
+create_tensor: loading tensor blk.6.attn_k.bias
+create_tensor: loading tensor blk.6.attn_v.bias
+create_tensor: loading tensor blk.6.attn_output.weight
+create_tensor: loading tensor blk.6.attn_q_norm.weight
+create_tensor: loading tensor blk.6.attn_k_norm.weight
+create_tensor: loading tensor blk.6.ffn_norm.weight
+create_tensor: loading tensor blk.6.ffn_gate_inp.weight
+create_tensor: loading tensor blk.6.ffn_gate_exps.weight
+create_tensor: loading tensor blk.6.ffn_up_exps.weight
+create_tensor: loading tensor blk.6.ffn_down_exps.weight
+create_tensor: loading tensor blk.7.attn_norm.weight
+create_tensor: loading tensor blk.7.attn_qkv.weight
+create_tensor: loading tensor blk.7.attn_q.weight
+create_tensor: loading tensor blk.7.attn_k.weight
+create_tensor: loading tensor blk.7.attn_v.weight
+create_tensor: loading tensor blk.7.attn_q.bias
+create_tensor: loading tensor blk.7.attn_k.bias
+create_tensor: loading tensor blk.7.attn_v.bias
+create_tensor: loading tensor blk.7.attn_output.weight
+create_tensor: loading tensor blk.7.attn_q_norm.weight
+create_tensor: loading tensor blk.7.attn_k_norm.weight
+create_tensor: loading tensor blk.7.ffn_norm.weight
+create_tensor: loading tensor blk.7.ffn_gate_inp.weight
+create_tensor: loading tensor blk.7.ffn_gate_exps.weight
+create_tensor: loading tensor blk.7.ffn_up_exps.weight
+create_tensor: loading tensor blk.7.ffn_down_exps.weight
+create_tensor: loading tensor blk.8.attn_norm.weight
+create_tensor: loading tensor blk.8.attn_qkv.weight
+create_tensor: loading tensor blk.8.attn_q.weight
+create_tensor: loading tensor blk.8.attn_k.weight
+create_tensor: loading tensor blk.8.attn_v.weight
+create_tensor: loading tensor blk.8.attn_q.bias
+create_tensor: loading tensor blk.8.attn_k.bias
+create_tensor: loading tensor blk.8.attn_v.bias
+create_tensor: loading tensor blk.8.attn_output.weight
+create_tensor: loading tensor blk.8.attn_q_norm.weight
+create_tensor: loading tensor blk.8.attn_k_norm.weight
+create_tensor: loading tensor blk.8.ffn_norm.weight
+create_tensor: loading tensor blk.8.ffn_gate_inp.weight
+create_tensor: loading tensor blk.8.ffn_gate_exps.weight
+create_tensor: loading tensor blk.8.ffn_up_exps.weight
+create_tensor: loading tensor blk.8.ffn_down_exps.weight
+create_tensor: loading tensor blk.9.attn_norm.weight
+create_tensor: loading tensor blk.9.attn_qkv.weight
+create_tensor: loading tensor blk.9.attn_q.weight
+create_tensor: loading tensor blk.9.attn_k.weight
+create_tensor: loading tensor blk.9.attn_v.weight
+create_tensor: loading tensor blk.9.attn_q.bias
+create_tensor: loading tensor blk.9.attn_k.bias
+create_tensor: loading tensor blk.9.attn_v.bias
+create_tensor: loading tensor blk.9.attn_output.weight
+create_tensor: loading tensor blk.9.attn_q_norm.weight
+create_tensor: loading tensor blk.9.attn_k_norm.weight
+create_tensor: loading tensor blk.9.ffn_norm.weight
+create_tensor: loading tensor blk.9.ffn_gate_inp.weight
+create_tensor: loading tensor blk.9.ffn_gate_exps.weight
+create_tensor: loading tensor blk.9.ffn_up_exps.weight
+create_tensor: loading tensor blk.9.ffn_down_exps.weight
+create_tensor: loading tensor blk.10.attn_norm.weight
+create_tensor: loading tensor blk.10.attn_qkv.weight
+create_tensor: loading tensor blk.10.attn_q.weight
+create_tensor: loading tensor blk.10.attn_k.weight
+create_tensor: loading tensor blk.10.attn_v.weight
+create_tensor: loading tensor blk.10.attn_q.bias
+create_tensor: loading tensor blk.10.attn_k.bias
+create_tensor: loading tensor blk.10.attn_v.bias
+create_tensor: loading tensor blk.10.attn_output.weight
+create_tensor: loading tensor blk.10.attn_q_norm.weight
+create_tensor: loading tensor blk.10.attn_k_norm.weight
+create_tensor: loading tensor blk.10.ffn_norm.weight
+create_tensor: loading tensor blk.10.ffn_gate_inp.weight
+create_tensor: loading tensor blk.10.ffn_gate_exps.weight
+create_tensor: loading tensor blk.10.ffn_up_exps.weight
+create_tensor: loading tensor blk.10.ffn_down_exps.weight
+create_tensor: loading tensor blk.11.attn_norm.weight
+create_tensor: loading tensor blk.11.attn_qkv.weight
+create_tensor: loading tensor blk.11.attn_q.weight
+create_tensor: loading tensor blk.11.attn_k.weight
+create_tensor: loading tensor blk.11.attn_v.weight
+create_tensor: loading tensor blk.11.attn_q.bias
+create_tensor: loading tensor blk.11.attn_k.bias
+create_tensor: loading tensor blk.11.attn_v.bias
+create_tensor: loading tensor blk.11.attn_output.weight
+create_tensor: loading tensor blk.11.attn_q_norm.weight
+create_tensor: loading tensor blk.11.attn_k_norm.weight
+create_tensor: loading tensor blk.11.ffn_norm.weight
+create_tensor: loading tensor blk.11.ffn_gate_inp.weight
+create_tensor: loading tensor blk.11.ffn_gate_exps.weight
+create_tensor: loading tensor blk.11.ffn_up_exps.weight
+create_tensor: loading tensor blk.11.ffn_down_exps.weight
+create_tensor: loading tensor blk.12.attn_norm.weight
+create_tensor: loading tensor blk.12.attn_qkv.weight
+create_tensor: loading tensor blk.12.attn_q.weight
+create_tensor: loading tensor blk.12.attn_k.weight
+create_tensor: loading tensor blk.12.attn_v.weight
+create_tensor: loading tensor blk.12.attn_q.bias
+create_tensor: loading tensor blk.12.attn_k.bias
+create_tensor: loading tensor blk.12.attn_v.bias
+create_tensor: loading tensor blk.12.attn_output.weight
+create_tensor: loading tensor blk.12.attn_q_norm.weight
+create_tensor: loading tensor blk.12.attn_k_norm.weight
+create_tensor: loading tensor blk.12.ffn_norm.weight
+create_tensor: loading tensor blk.12.ffn_gate_inp.weight
+create_tensor: loading tensor blk.12.ffn_gate_exps.weight
+create_tensor: loading tensor blk.12.ffn_up_exps.weight
+create_tensor: loading tensor blk.12.ffn_down_exps.weight
+create_tensor: loading tensor blk.13.attn_norm.weight
+create_tensor: loading tensor blk.13.attn_qkv.weight
+create_tensor: loading tensor blk.13.attn_q.weight
+create_tensor: loading tensor blk.13.attn_k.weight
+create_tensor: loading tensor blk.13.attn_v.weight
+create_tensor: loading tensor blk.13.attn_q.bias
+create_tensor: loading tensor blk.13.attn_k.bias
+create_tensor: loading tensor blk.13.attn_v.bias
+create_tensor: loading tensor blk.13.attn_output.weight
+create_tensor: loading tensor blk.13.attn_q_norm.weight
+create_tensor: loading tensor blk.13.attn_k_norm.weight
+create_tensor: loading tensor blk.13.ffn_norm.weight
+create_tensor: loading tensor blk.13.ffn_gate_inp.weight
+create_tensor: loading tensor blk.13.ffn_gate_exps.weight
+create_tensor: loading tensor blk.13.ffn_up_exps.weight
+create_tensor: loading tensor blk.13.ffn_down_exps.weight
+create_tensor: loading tensor blk.14.attn_norm.weight
+create_tensor: loading tensor blk.14.attn_qkv.weight
+create_tensor: loading tensor blk.14.attn_q.weight
+create_tensor: loading tensor blk.14.attn_k.weight
+create_tensor: loading tensor blk.14.attn_v.weight
+create_tensor: loading tensor blk.14.attn_q.bias
+create_tensor: loading tensor blk.14.attn_k.bias
+create_tensor: loading tensor blk.14.attn_v.bias
+create_tensor: loading tensor blk.14.attn_output.weight
+create_tensor: loading tensor blk.14.attn_q_norm.weight
+create_tensor: loading tensor blk.14.attn_k_norm.weight
+create_tensor: loading tensor blk.14.ffn_norm.weight
+create_tensor: loading tensor blk.14.ffn_gate_inp.weight
+create_tensor: loading tensor blk.14.ffn_gate_exps.weight
+create_tensor: loading tensor blk.14.ffn_up_exps.weight
+create_tensor: loading tensor blk.14.ffn_down_exps.weight
+create_tensor: loading tensor blk.15.attn_norm.weight
+create_tensor: loading tensor blk.15.attn_qkv.weight
+create_tensor: loading tensor blk.15.attn_q.weight
+create_tensor: loading tensor blk.15.attn_k.weight
+create_tensor: loading tensor blk.15.attn_v.weight
+create_tensor: loading tensor blk.15.attn_q.bias
+create_tensor: loading tensor blk.15.attn_k.bias
+create_tensor: loading tensor blk.15.attn_v.bias
+create_tensor: loading tensor blk.15.attn_output.weight
+create_tensor: loading tensor blk.15.attn_q_norm.weight
+create_tensor: loading tensor blk.15.attn_k_norm.weight
+create_tensor: loading tensor blk.15.ffn_norm.weight
+create_tensor: loading tensor blk.15.ffn_gate_inp.weight
+create_tensor: loading tensor blk.15.ffn_gate_exps.weight
+create_tensor: loading tensor blk.15.ffn_up_exps.weight
+create_tensor: loading tensor blk.15.ffn_down_exps.weight
+create_tensor: loading tensor blk.0.attn_q.scale
+create_tensor: loading tensor blk.0.attn_k.scale
+create_tensor: loading tensor blk.0.attn_v.scale
+create_tensor: loading tensor blk.0.attn_output.scale
+create_tensor: loading tensor blk.0.ffn_gate_exps.scale
+create_tensor: loading tensor blk.0.ffn_down_exps.scale
+create_tensor: loading tensor blk.0.ffn_up_exps.scale
+create_tensor: loading tensor blk.0.attn_q.input_scale
+create_tensor: loading tensor blk.0.attn_k.input_scale
+create_tensor: loading tensor blk.0.attn_v.input_scale
+create_tensor: loading tensor blk.0.attn_output.input_scale
+create_tensor: loading tensor blk.0.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.0.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.0.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.1.attn_q.scale
+create_tensor: loading tensor blk.1.attn_k.scale
+create_tensor: loading tensor blk.1.attn_v.scale
+create_tensor: loading tensor blk.1.attn_output.scale
+create_tensor: loading tensor blk.1.ffn_gate_exps.scale
+create_tensor: loading tensor blk.1.ffn_down_exps.scale
+create_tensor: loading tensor blk.1.ffn_up_exps.scale
+create_tensor: loading tensor blk.1.attn_q.input_scale
+create_tensor: loading tensor blk.1.attn_k.input_scale
+create_tensor: loading tensor blk.1.attn_v.input_scale
+create_tensor: loading tensor blk.1.attn_output.input_scale
+create_tensor: loading tensor blk.1.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.1.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.1.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.2.attn_q.scale
+create_tensor: loading tensor blk.2.attn_k.scale
+create_tensor: loading tensor blk.2.attn_v.scale
+create_tensor: loading tensor blk.2.attn_output.scale
+create_tensor: loading tensor blk.2.ffn_gate_exps.scale
+create_tensor: loading tensor blk.2.ffn_down_exps.scale
+create_tensor: loading tensor blk.2.ffn_up_exps.scale
+create_tensor: loading tensor blk.2.attn_q.input_scale
+create_tensor: loading tensor blk.2.attn_k.input_scale
+create_tensor: loading tensor blk.2.attn_v.input_scale
+create_tensor: loading tensor blk.2.attn_output.input_scale
+create_tensor: loading tensor blk.2.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.2.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.2.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.3.attn_q.scale
+create_tensor: loading tensor blk.3.attn_k.scale
+create_tensor: loading tensor blk.3.attn_v.scale
+create_tensor: loading tensor blk.3.attn_output.scale
+create_tensor: loading tensor blk.3.ffn_gate_exps.scale
+create_tensor: loading tensor blk.3.ffn_down_exps.scale
+create_tensor: loading tensor blk.3.ffn_up_exps.scale
+create_tensor: loading tensor blk.3.attn_q.input_scale
+create_tensor: loading tensor blk.3.attn_k.input_scale
+create_tensor: loading tensor blk.3.attn_v.input_scale
+create_tensor: loading tensor blk.3.attn_output.input_scale
+create_tensor: loading tensor blk.3.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.3.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.3.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.4.attn_q.scale
+create_tensor: loading tensor blk.4.attn_k.scale
+create_tensor: loading tensor blk.4.attn_v.scale
+create_tensor: loading tensor blk.4.attn_output.scale
+create_tensor: loading tensor blk.4.ffn_gate_exps.scale
+create_tensor: loading tensor blk.4.ffn_down_exps.scale
+create_tensor: loading tensor blk.4.ffn_up_exps.scale
+create_tensor: loading tensor blk.4.attn_q.input_scale
+create_tensor: loading tensor blk.4.attn_k.input_scale
+create_tensor: loading tensor blk.4.attn_v.input_scale
+create_tensor: loading tensor blk.4.attn_output.input_scale
+create_tensor: loading tensor blk.4.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.4.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.4.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.5.attn_q.scale
+create_tensor: loading tensor blk.5.attn_k.scale
+create_tensor: loading tensor blk.5.attn_v.scale
+create_tensor: loading tensor blk.5.attn_output.scale
+create_tensor: loading tensor blk.5.ffn_gate_exps.scale
+create_tensor: loading tensor blk.5.ffn_down_exps.scale
+create_tensor: loading tensor blk.5.ffn_up_exps.scale
+create_tensor: loading tensor blk.5.attn_q.input_scale
+create_tensor: loading tensor blk.5.attn_k.input_scale
+create_tensor: loading tensor blk.5.attn_v.input_scale
+create_tensor: loading tensor blk.5.attn_output.input_scale
+create_tensor: loading tensor blk.5.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.5.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.5.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.6.attn_q.scale
+create_tensor: loading tensor blk.6.attn_k.scale
+create_tensor: loading tensor blk.6.attn_v.scale
+create_tensor: loading tensor blk.6.attn_output.scale
+create_tensor: loading tensor blk.6.ffn_gate_exps.scale
+create_tensor: loading tensor blk.6.ffn_down_exps.scale
+create_tensor: loading tensor blk.6.ffn_up_exps.scale
+create_tensor: loading tensor blk.6.attn_q.input_scale
+create_tensor: loading tensor blk.6.attn_k.input_scale
+create_tensor: loading tensor blk.6.attn_v.input_scale
+create_tensor: loading tensor blk.6.attn_output.input_scale
+create_tensor: loading tensor blk.6.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.6.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.6.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.7.attn_q.scale
+create_tensor: loading tensor blk.7.attn_k.scale
+create_tensor: loading tensor blk.7.attn_v.scale
+create_tensor: loading tensor blk.7.attn_output.scale
+create_tensor: loading tensor blk.7.ffn_gate_exps.scale
+create_tensor: loading tensor blk.7.ffn_down_exps.scale
+create_tensor: loading tensor blk.7.ffn_up_exps.scale
+create_tensor: loading tensor blk.7.attn_q.input_scale
+create_tensor: loading tensor blk.7.attn_k.input_scale
+create_tensor: loading tensor blk.7.attn_v.input_scale
+create_tensor: loading tensor blk.7.attn_output.input_scale
+create_tensor: loading tensor blk.7.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.7.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.7.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.8.attn_q.scale
+create_tensor: loading tensor blk.8.attn_k.scale
+create_tensor: loading tensor blk.8.attn_v.scale
+create_tensor: loading tensor blk.8.attn_output.scale
+create_tensor: loading tensor blk.8.ffn_gate_exps.scale
+create_tensor: loading tensor blk.8.ffn_down_exps.scale
+create_tensor: loading tensor blk.8.ffn_up_exps.scale
+create_tensor: loading tensor blk.8.attn_q.input_scale
+create_tensor: loading tensor blk.8.attn_k.input_scale
+create_tensor: loading tensor blk.8.attn_v.input_scale
+create_tensor: loading tensor blk.8.attn_output.input_scale
+create_tensor: loading tensor blk.8.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.8.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.8.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.9.attn_q.scale
+create_tensor: loading tensor blk.9.attn_k.scale
+create_tensor: loading tensor blk.9.attn_v.scale
+create_tensor: loading tensor blk.9.attn_output.scale
+create_tensor: loading tensor blk.9.ffn_gate_exps.scale
+create_tensor: loading tensor blk.9.ffn_down_exps.scale
+create_tensor: loading tensor blk.9.ffn_up_exps.scale
+create_tensor: loading tensor blk.9.attn_q.input_scale
+create_tensor: loading tensor blk.9.attn_k.input_scale
+create_tensor: loading tensor blk.9.attn_v.input_scale
+create_tensor: loading tensor blk.9.attn_output.input_scale
+create_tensor: loading tensor blk.9.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.9.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.9.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.10.attn_q.scale
+create_tensor: loading tensor blk.10.attn_k.scale
+create_tensor: loading tensor blk.10.attn_v.scale
+create_tensor: loading tensor blk.10.attn_output.scale
+create_tensor: loading tensor blk.10.ffn_gate_exps.scale
+create_tensor: loading tensor blk.10.ffn_down_exps.scale
+create_tensor: loading tensor blk.10.ffn_up_exps.scale
+create_tensor: loading tensor blk.10.attn_q.input_scale
+create_tensor: loading tensor blk.10.attn_k.input_scale
+create_tensor: loading tensor blk.10.attn_v.input_scale
+create_tensor: loading tensor blk.10.attn_output.input_scale
+create_tensor: loading tensor blk.10.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.10.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.10.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.11.attn_q.scale
+create_tensor: loading tensor blk.11.attn_k.scale
+create_tensor: loading tensor blk.11.attn_v.scale
+create_tensor: loading tensor blk.11.attn_output.scale
+create_tensor: loading tensor blk.11.ffn_gate_exps.scale
+create_tensor: loading tensor blk.11.ffn_down_exps.scale
+create_tensor: loading tensor blk.11.ffn_up_exps.scale
+create_tensor: loading tensor blk.11.attn_q.input_scale
+create_tensor: loading tensor blk.11.attn_k.input_scale
+create_tensor: loading tensor blk.11.attn_v.input_scale
+create_tensor: loading tensor blk.11.attn_output.input_scale
+create_tensor: loading tensor blk.11.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.11.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.11.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.12.attn_q.scale
+create_tensor: loading tensor blk.12.attn_k.scale
+create_tensor: loading tensor blk.12.attn_v.scale
+create_tensor: loading tensor blk.12.attn_output.scale
+create_tensor: loading tensor blk.12.ffn_gate_exps.scale
+create_tensor: loading tensor blk.12.ffn_down_exps.scale
+create_tensor: loading tensor blk.12.ffn_up_exps.scale
+create_tensor: loading tensor blk.12.attn_q.input_scale
+create_tensor: loading tensor blk.12.attn_k.input_scale
+create_tensor: loading tensor blk.12.attn_v.input_scale
+create_tensor: loading tensor blk.12.attn_output.input_scale
+create_tensor: loading tensor blk.12.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.12.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.12.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.13.attn_q.scale
+create_tensor: loading tensor blk.13.attn_k.scale
+create_tensor: loading tensor blk.13.attn_v.scale
+create_tensor: loading tensor blk.13.attn_output.scale
+create_tensor: loading tensor blk.13.ffn_gate_exps.scale
+create_tensor: loading tensor blk.13.ffn_down_exps.scale
+create_tensor: loading tensor blk.13.ffn_up_exps.scale
+create_tensor: loading tensor blk.13.attn_q.input_scale
+create_tensor: loading tensor blk.13.attn_k.input_scale
+create_tensor: loading tensor blk.13.attn_v.input_scale
+create_tensor: loading tensor blk.13.attn_output.input_scale
+create_tensor: loading tensor blk.13.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.13.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.13.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.14.attn_q.scale
+create_tensor: loading tensor blk.14.attn_k.scale
+create_tensor: loading tensor blk.14.attn_v.scale
+create_tensor: loading tensor blk.14.attn_output.scale
+create_tensor: loading tensor blk.14.ffn_gate_exps.scale
+create_tensor: loading tensor blk.14.ffn_down_exps.scale
+create_tensor: loading tensor blk.14.ffn_up_exps.scale
+create_tensor: loading tensor blk.14.attn_q.input_scale
+create_tensor: loading tensor blk.14.attn_k.input_scale
+create_tensor: loading tensor blk.14.attn_v.input_scale
+create_tensor: loading tensor blk.14.attn_output.input_scale
+create_tensor: loading tensor blk.14.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.14.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.14.ffn_up_exps.input_scale
+create_tensor: loading tensor blk.15.attn_q.scale
+create_tensor: loading tensor blk.15.attn_k.scale
+create_tensor: loading tensor blk.15.attn_v.scale
+create_tensor: loading tensor blk.15.attn_output.scale
+create_tensor: loading tensor blk.15.ffn_gate_exps.scale
+create_tensor: loading tensor blk.15.ffn_down_exps.scale
+create_tensor: loading tensor blk.15.ffn_up_exps.scale
+create_tensor: loading tensor blk.15.attn_q.input_scale
+create_tensor: loading tensor blk.15.attn_k.input_scale
+create_tensor: loading tensor blk.15.attn_v.input_scale
+create_tensor: loading tensor blk.15.attn_output.input_scale
+create_tensor: loading tensor blk.15.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.15.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.15.ffn_up_exps.input_scale
+done_getting_tensors: tensor 'blk.0.ffn_gate_exps.weight' (q4_K) (and 47 others) cannot be used with preferred buffer type CPU, using ExpertStoreV2Host instead
+load_tensors:          CPU model buffer size =   296.62 MiB
+load_tensors: ExpertStoreV2Host model buffer size =  3720.00 MiB
+load_all_data: no device found for buffer type CPU for async uploads
+......load_all_data: expert-store phases read=0.077 s hash_index=0.000 s
+load_all_data: no device found for buffer type ExpertStoreV2Host for async uploads
+................................................
+load_tensors: expert inventory model=1 groups=16 bundles=1024 parts=48 bytes=3720.00 MiB rejected=0
+M1_STOCK_DEVICE_COPY=15:*
+llama_context: constructing llama_context
+llama_context: n_seq_max     = 1
+llama_context: n_ctx         = 512
+llama_context: n_ctx_seq     = 512
+llama_context: n_batch       = 512
+llama_context: n_ubatch      = 512
+llama_context: causal_attn   = 1
+llama_context: flash_attn    = auto
+llama_context: kv_unified    = false
+llama_context: freq_base     = 10000.0
+llama_context: freq_scale    = 1
+llama_context: n_rs_seq      = 0
+llama_context: n_outputs_max = 512
+llama_context: n_ctx_seq (512) < n_ctx_train (4096) -- the full capacity of the model will not be utilized
+set_abort_callback: call
+llama_context:        CPU  output buffer size =     0.19 MiB
+llama_kv_cache: layer   0: dev = CPU
+llama_kv_cache: layer   1: dev = CPU
+llama_kv_cache: layer   2: dev = CPU
+llama_kv_cache: layer   3: dev = CPU
+llama_kv_cache: layer   4: dev = CPU
+llama_kv_cache: layer   5: dev = CPU
+llama_kv_cache: layer   6: dev = CPU
+llama_kv_cache: layer   7: dev = CPU
+llama_kv_cache: layer   8: dev = CPU
+llama_kv_cache: layer   9: dev = CPU
+llama_kv_cache: layer  10: dev = CPU
+llama_kv_cache: layer  11: dev = CPU
+llama_kv_cache: layer  12: dev = CPU
+llama_kv_cache: layer  13: dev = CPU
+llama_kv_cache: layer  14: dev = CPU
+llama_kv_cache: layer  15: dev = CPU
+llama_kv_cache:        CPU KV buffer size =    64.00 MiB
+llama_kv_cache: size =   64.00 MiB (   512 cells,  16 layers,  1/1 seqs), K (f16):   32.00 MiB, V (f16):   32.00 MiB
+llama_kv_cache: attn_rot_k = 0, n_embd_head_k_all = 128
+llama_kv_cache: attn_rot_v = 0, n_embd_head_k_all = 128
+llama_context: enumerating backends
+llama_context: backend_ptrs.size() = 1
+sched_reserve: reserving ...
+sched_reserve: max_nodes = 1560
+sched_reserve: MoE cache requested=provider resolved=off
+sched_reserve: reserving full memory module
+sched_reserve: worst-case: n_tokens = 512, n_seqs = 1, n_outputs = 1
+graph_reserve: reserving a graph for ubatch with n_tokens =    1, n_seqs =  1, n_outputs =    1
+resolve_fused_ops: Flash Attention enabled
+resolve_fused_ops: resolving fused Gated Delta Net support:
+graph_reserve: reserving a graph for ubatch with n_tokens =    1, n_seqs =  1, n_outputs =    1
+resolve_fused_ops: fused Gated Delta Net (autoregressive) enabled
+graph_reserve: reserving a graph for ubatch with n_tokens =   16, n_seqs =  1, n_outputs =   16
+resolve_fused_ops: fused Gated Delta Net (chunked) enabled
+resolve_fused_ops: resolving fused Lightning Indexer support:
+graph_reserve: reserving a graph for ubatch with n_tokens =    1, n_seqs =  1, n_outputs =    1
+resolve_fused_ops: Lightning Indexer enabled
+resolve_fused_ops: resolving fused DeepSeek V4 HC support:
+graph_reserve: reserving a graph for ubatch with n_tokens =    1, n_seqs =  1, n_outputs =    1
+resolve_fused_ops: fused DeepSeek V4 HC pre enabled
+graph_reserve: reserving a graph for ubatch with n_tokens =    1, n_seqs =  1, n_outputs =    1
+resolve_fused_ops: fused DeepSeek V4 HC comb enabled
+graph_reserve: reserving a graph for ubatch with n_tokens =    1, n_seqs =  1, n_outputs =    1
+resolve_fused_ops: fused DeepSeek V4 HC post enabled
+graph_reserve: reserving a graph for ubatch with n_tokens =  512, n_seqs =  1, n_outputs =  512
+graph_reserve: reserving a graph for ubatch with n_tokens =    1, n_seqs =  1, n_outputs =    1
+graph_reserve: reserving a graph for ubatch with n_tokens =  512, n_seqs =  1, n_outputs =  512
+sched_reserve:        CPU compute buffer size =   106.25 MiB
+sched_reserve: graph nodes  = 934
+sched_reserve: graph splits = 1
+sched_reserve: reserve took 4.34 ms, sched copies = 1
+~llama_context:        CPU compute buffer size is 106.2520 MiB, matches expectation of 106.2520 MiB
+stock kernel hole loud-fail and device-location bitwise read: PASS
+M1S_RC=0

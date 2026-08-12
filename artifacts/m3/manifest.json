@@ -1,0 +1,104 @@
+{
+ "stall_min_bytes": {
+  "pass": true,
+  "detail": "committed migration bytes/token=1829376 (bundle=3918998, floor=489875), promotes=239/512tok"
+ },
+ "stall_p99": {
+  "pass": true,
+  "detail": "churn arm p50=12629.5us p99=16497us (1.31x, bound 1.5x); off arm p50=12116.0us p99=15400us; p99 ratio churn/off=1.07"
+ },
+ "stall_clean": {
+  "pass": true,
+  "detail": "verify_fail=0 rolled_back=0"
+ },
+ "overdue_bound": {
+  "pass": true,
+  "detail": "overdue_max=17 (forced-churn arm bound 2K=32; organic arms hold K \u2014 see shift/burst stats)"
+ },
+ "burst": {
+  "pass": true,
+  "detail": "promotes=906 p99(all)=19721us p99(burst128)=20476us p99(steady128)=15826us median=13498.0us verify_fail=0 (single-GPU adaptation; 2/4-GPU deferred)"
+ },
+ "churn_shift": {
+  "pass": true,
+  "detail": "pre-shift hit=0.864 dip=0.363 new steady=0.882 recovered(95%) after ~192 tokens; promotes=252 demotes=255 verify_fail=0"
+ },
+ "warm_start": {
+  "pass": true,
+  "detail": "hit(first 50 tok)=0.770/0.839 steady=0.664"
+ },
+ "cold_start": {
+  "pass": true,
+  "detail": "uniform prior: hit converged to within 5% of steady (0.754) at token 100 (<500)"
+ },
+ "numa": {
+  "pass": true,
+  "detail": "nodes=1 local=936640512 remote=0 remote_frac=0.000 (UMA host: single node exposed, gate trivially satisfied \u2014 documented)"
+ },
+ "h_curve": {
+  "pass": true,
+  "detail": "25%: h=0.561 tps=77.33; 50%: h=0.841 tps=89.34; 75%: h=0.954 tps=91.13"
+ },
+ "_meta": {
+  "model": "/opt/ai/cache/llama.cpp/olmoe-1b-7b-q4km/olmoe-1b-7b-0924-instruct-q4_k_m.gguf",
+  "tokens": 512,
+  "heat": "/mnt/user/apps/stacks/ai/bespin/bench/moe-cache-lab/src-expert-store-v2/artifacts/m2/heat-olmoe.txt",
+  "off_arm": {
+   "p50_us": 12116.0,
+   "p99_us": 15400,
+   "tps": 83.413
+  },
+  "churn_arm": {
+   "p50_us": 12629.5,
+   "p99_us": 16497,
+   "tps": 78.66,
+   "stats": {
+    "tokens": 512,
+    "promotes": 239,
+    "forced": 238,
+    "demotes_drop": 244,
+    "demotes_restore": 0,
+    "rolled_back": 0,
+    "verify_fail": 0,
+    "deferred_drain": 0,
+    "deferred_limiter": 9459,
+    "bytes_promoted": 936640512,
+    "bytes_demoted": 0,
+    "numa_local": 936640512,
+    "numa_remote": 0,
+    "overdue_max": 17
+   }
+  },
+  "burst": {
+   "tokens": 512,
+   "promotes": 906,
+   "forced": 902,
+   "demotes_drop": 398,
+   "demotes_restore": 0,
+   "rolled_back": 0,
+   "verify_fail": 0,
+   "deferred_drain": 2,
+   "deferred_limiter": 8815,
+   "bytes_promoted": 3450667008,
+   "bytes_demoted": 0,
+   "numa_local": 3450667008,
+   "numa_remote": 0,
+   "overdue_max": 110
+  },
+  "curve": {
+   "25": {
+    "hit_steady": 0.5606,
+    "tps": 77.331
+   },
+   "50": {
+    "hit_steady": 0.8408500000000001,
+    "tps": 89.342
+   },
+   "75": {
+    "hit_steady": 0.9541,
+    "tps": 91.128
+   }
+  },
+  "numa_nodes": 1
+ }
+}

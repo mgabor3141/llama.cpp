@@ -1,0 +1,15 @@
+[PASS] stall_min_bytes: committed migration bytes/token=1829376 (bundle=3918998, floor=489875), promotes=239/512tok
+[PASS] stall_p99: churn arm p50=12629.5us p99=16497us (1.31x, bound 1.5x); off arm p50=12116.0us p99=15400us; p99 ratio churn/off=1.07
+[PASS] stall_clean: verify_fail=0 rolled_back=0
+[PASS] overdue_bound: overdue_max=17 (forced-churn arm bound 2K=32; organic arms hold K — see shift/burst stats)
+[PASS] burst: promotes=906 p99(all)=19721us p99(burst128)=20476us p99(steady128)=15826us median=13498.0us verify_fail=0 (single-GPU adaptation; 2/4-GPU deferred)
+[PASS] churn_shift: pre-shift hit=0.864 dip=0.363 new steady=0.882 recovered(95%) after ~192 tokens; promotes=252 demotes=255 verify_fail=0
+[PASS] warm_start: hit(first 50 tok)=0.770/0.839 steady=0.664
+[PASS] cold_start: uniform prior: hit converged to within 5% of steady (0.754) at token 100 (<500)
+[PASS] numa: nodes=1 local=936640512 remote=0 remote_frac=0.000 (UMA host: single node exposed, gate trivially satisfied — documented)
+  h-curve cov=25%: hit=0.561 tps=77.33
+  h-curve cov=50%: hit=0.841 tps=89.34
+  h-curve cov=75%: hit=0.954 tps=91.13
+[PASS] h_curve: 25%: h=0.561 tps=77.33; 50%: h=0.841 tps=89.34; 75%: h=0.954 tps=91.13
+M3 gates: ALL PASS
+M3_RC=0
