@@ -272,3 +272,23 @@ tools/expert-store/generate-heat.py trace.err -o heat.txt --layers 16 --experts 
 # gates (requires 1 idle GPU)
 python3 scripts/m2/run-m2-gates.py --model .../olmoe...gguf --heat artifacts/m2/heat-olmoe.txt
 ```
+
+## Review round r3 (final verification, 3 items — commit 746d88cda)
+
+1. `run-m2-gates.py` exits non-zero on any FAIL.
+2. Dispatcher entry points all take the release mutex (documented locking
+   protocol; lifecycle guard still orders release against the node span).
+3. Calibration/gate split: the control envelope comes from the calibration
+   prompt set; the gate runs on three disjoint held-out prompts. Immutable
+   per-position evidence (npz: max |Δlogit|, paired NLL, top-1s, margins,
+   divergence top-k overlaps + baseline token streams) is committed under
+   `artifacts/m2-gates/evidence/` with provenance in the manifest.
+
+Held-out rerun (gates_rc=0, all PASS): mixed p99 |Δlogit| 1.781 (50 %) /
+1.828 (75 %) vs calibration control envelope 1.886 — below 1×, well within
+the 2× gate; 31/37 top-1 divergences, all rounding-class (0 margin
+exceptions); PPL ratio 1.0025 [1.0002, 1.0048] and 1.0037 [1.0008, 1.0066],
+inside the 2 % bound. Throughput (interleaved): 65.05±1.58 → 79.18±0.92 →
+90.32±1.06 → 93.39±1.87 t/s; ≥50 % clears the host upper CI bound. All
+injections incl. mid-claim/publish-phase recovery PASS. Unit suites +
+coordinator fake-hook suite still OK after the locking change.
