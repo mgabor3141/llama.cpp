@@ -102,6 +102,7 @@ struct ggml_expert_store_bundle_debug {
     uint64_t authority_copy_id, generation;
     int32_t  authority_tier; // -1 when the authority copy is missing
     int32_t  preparing;
+    uint32_t n_live_host;    // live (non-retired) verified HOST copies
 };
 GGML_API int ggml_expert_store_debug_bundle(const void * model, int32_t layer, int64_t expert,
         struct ggml_expert_store_bundle_debug * out);
@@ -197,6 +198,145 @@ GGML_API int ggml_expert_store_m2_admit(const void * tensor, int n_as,
 GGML_API int ggml_expert_store_m2_host_plan(const void * tensor, int n_as,
         const int64_t * matrix_row_counts, struct ggml_expert_store_pin * pins,
         int * roles, const unsigned char * valid);
+
+// ==== M3: async migration engine + placement policy (design r3 §4, §6.4, §6.5) ====
+
+// Load-time first-read xxh3 of one bundle (verify anchor for D2H demotes).
+GGML_API int ggml_expert_model_source_bundle_hash(const struct ggml_expert_model_source * source,
+        uint64_t owner, int64_t expert, uint64_t * xxh3);
+
+// Phase is signaled explicitly by the caller (llama_context sets DECODE for
+// n_tokens==1; PREFILL/SPEC only when the caller says so — never inferred
+// from n_tokens>1, design §7.2).
+enum ggml_expert_store_phase {
+    GGML_EXPERT_STORE_PHASE_DECODE  = 0,
+    GGML_EXPERT_STORE_PHASE_PREFILL = 1,
+    GGML_EXPERT_STORE_PHASE_SPEC    = 2,
+};
+GGML_API void    ggml_expert_store_set_phase(int32_t phase);
+GGML_API int32_t ggml_expert_store_get_phase(void);
+
+// Global root-complex-aware rate limiter (§4.4). Pure state machine over an
+// explicit clock: admission controls ISSUE only; non-preemptible DMA residue
+// is bounded by sizing issues to one bundle (see design §4.4 risk note).
+struct ggml_expert_store_limiter;
+struct ggml_expert_store_limiter_cfg {
+    double  bytes_per_sec;   // global per-direction byte budget
+    double  burst_bytes;     // token-bucket capacity
+    int32_t w_decode;        // in-flight per device while decode cadence active (design: 1)
+    int32_t w_idle;          // in-flight per device when idle (design: 4)
+    int64_t guard_floor_us;  // guard-interval floor before expected next session_enter
+    int64_t idle_after_us;   // no session_enter for this long => idle (bulk) windows
+    int32_t n_devices;
+};
+struct ggml_expert_store_limiter_counters {
+    long long admitted, refused_session, refused_window, refused_guard, refused_budget, forced;
+    long long admitted_bytes;
+};
+GGML_API void ggml_expert_store_limiter_cfg_default(struct ggml_expert_store_limiter_cfg * cfg);
+GGML_API struct ggml_expert_store_limiter * ggml_expert_store_limiter_create(const struct ggml_expert_store_limiter_cfg * cfg);
+GGML_API void ggml_expert_store_limiter_free(struct ggml_expert_store_limiter * l);
+GGML_API void ggml_expert_store_limiter_session_enter(struct ggml_expert_store_limiter * l, int64_t t_us);
+GGML_API void ggml_expert_store_limiter_session_leave(struct ggml_expert_store_limiter * l, int64_t t_us);
+// force!=0 bypasses session/guard/budget refusals (bounded-promotion-delay
+// clause, §6.5) but still honors the per-device in-flight window.
+GGML_API int  ggml_expert_store_limiter_admit(struct ggml_expert_store_limiter * l, int64_t t_us,
+        int32_t device, size_t bytes, int64_t expected_copy_us, int force);
+GGML_API void ggml_expert_store_limiter_complete(struct ggml_expert_store_limiter * l, int32_t device, size_t bytes);
+GGML_API void ggml_expert_store_limiter_counters_get(const struct ggml_expert_store_limiter * l,
+        struct ggml_expert_store_limiter_counters * out);
+
+// Heat/LRU policy with delayed admission (§6.5). Phase-weighted decayed heat
+// per bundle; eviction candidate = coldest resident; promotion requires the
+// candidate to stay above margin×victim for admit_delay committed tokens and
+// becomes overdue (limiter-forcing) after max_promote_delay more.
+struct ggml_expert_store_policy;
+struct ggml_expert_store_policy_cfg {
+    int32_t n_layers, n_experts, slots_per_layer;
+    double  decay;             // per committed token multiplicative decay
+    double  w_decode, w_prefill, w_spec; // phase weights (accepted decode > spec > prefill)
+    double  admit_margin;      // candidate heat must exceed margin×victim heat
+    int64_t admit_delay;       // committed tokens above threshold before promote
+    int64_t max_promote_delay; // K: promote within K once eligible (§6.5)
+};
+GGML_API void ggml_expert_store_policy_cfg_default(struct ggml_expert_store_policy_cfg * cfg);
+GGML_API struct ggml_expert_store_policy * ggml_expert_store_policy_create(const struct ggml_expert_store_policy_cfg * cfg);
+GGML_API void ggml_expert_store_policy_free(struct ggml_expert_store_policy * p);
+GGML_API void ggml_expert_store_policy_touch(struct ggml_expert_store_policy * p, int32_t layer, int32_t expert, int64_t rows, int32_t phase);
+GGML_API void ggml_expert_store_policy_commit_tokens(struct ggml_expert_store_policy * p, int32_t n);
+GGML_API void ggml_expert_store_policy_set_resident(struct ggml_expert_store_policy * p, int32_t layer, int32_t expert, int resident);
+GGML_API int  ggml_expert_store_policy_resident(const struct ggml_expert_store_policy * p, int32_t layer, int32_t expert);
+GGML_API double  ggml_expert_store_policy_heat(const struct ggml_expert_store_policy * p, int32_t layer, int32_t expert);
+GGML_API int64_t ggml_expert_store_policy_tokens(const struct ggml_expert_store_policy * p);
+// One migration suggestion for one layer: returns 1 and fills promote (and
+// demote, or -1 when a free slot suffices); overdue out is the committed
+// tokens the candidate has waited beyond eligibility (>= max_promote_delay
+// => the engine must force). skip_demote excludes one (pinned) victim.
+GGML_API int ggml_expert_store_policy_suggest(struct ggml_expert_store_policy * p, int32_t layer,
+        int32_t free_slots, int32_t skip_demote, int32_t * promote, int32_t * demote, int64_t * overdue);
+GGML_API long long ggml_expert_store_policy_overdue_max(const struct ggml_expert_store_policy * p);
+// Heat persistence: text "layer expert heat" lines — the same format the M2
+// static-placement loader consumes, so warm start reuses the M2 path.
+GGML_API int ggml_expert_store_policy_save(const struct ggml_expert_store_policy * p, const char * path);
+GGML_API int ggml_expert_store_policy_load(struct ggml_expert_store_policy * p, const char * path);
+
+// Migration copy backend seam. The engine owns ordering (slot_txn contract),
+// verification and rollback; hooks only move bytes / manage slots.
+struct ggml_expert_store_migrate_hooks {
+    void * backend;
+    int  (*slot_acquire)(void * backend, void * dev_parts[3], void ** slot);
+    void (*slot_release)(void * backend, void * slot);
+    // pinned staging region (engine partitions it across in-flight ops)
+    void * (*staging)(void * backend, size_t * bytes);
+    // async copies; return 0 on issue failure, else set *op (freed by poll)
+    int  (*h2d_begin)(void * backend, void * slot, const void * staging, const size_t part_bytes[3], void ** op);
+    int  (*d2h_begin)(void * backend, void * const dev_parts[3], const size_t part_bytes[3], void * staging, void ** op);
+    int  (*poll)(void * backend, void * op); // <0 error, 0 pending, >0 complete (op freed on != 0)
+};
+
+struct ggml_expert_store_engine;
+struct ggml_expert_store_engine_cfg {
+    int32_t n_layers, n_experts;
+    int32_t max_inflight;   // bounded in-flight migration window (engine cap; limiter W also applies)
+    int64_t cycle_us;       // background worker cadence
+    int64_t churn_period;   // forced promote/demote churn: every N committed tokens…
+    int32_t churn_bundles;  // …demote this many hottest residents (G-STALL clause)
+};
+struct ggml_expert_store_engine_counters {
+    long long promotes, demotes_drop, demotes_restore, rolled_back, verify_fail,
+              deferred_drain, deferred_limiter, forced_promotes;
+    long long bytes_promoted, bytes_demoted, bytes_local, bytes_remote;
+    long long inflight, pending_free;
+};
+GGML_API void ggml_expert_store_engine_cfg_default(struct ggml_expert_store_engine_cfg * cfg);
+GGML_API struct ggml_expert_store_engine * ggml_expert_store_engine_create(const void * model,
+        struct ggml_expert_model_source * source, struct ggml_expert_store_policy * policy,
+        struct ggml_expert_store_limiter * limiter, const struct ggml_expert_store_migrate_hooks * hooks,
+        const struct ggml_expert_store_engine_cfg * cfg);
+GGML_API void ggml_expert_store_engine_free(struct ggml_expert_store_engine * e); // stops + drains first
+GGML_API void ggml_expert_store_engine_start(struct ggml_expert_store_engine * e); // background worker (NUMA-bound, §6.4)
+GGML_API void ggml_expert_store_engine_stop(struct ggml_expert_store_engine * e);
+// Deterministic single step for tests (also what the worker calls).
+GGML_API int  ggml_expert_store_engine_step(struct ggml_expert_store_engine * e, int64_t t_us);
+// Registers an initially-placed bundle (claim-time upload) with its slot.
+GGML_API int  ggml_expert_store_engine_note_resident(struct ggml_expert_store_engine * e, int32_t layer, int32_t expert, void * slot);
+GGML_API int  ggml_expert_store_engine_resident(const struct ggml_expert_store_engine * e, int32_t layer, int32_t expert);
+GGML_API int  ggml_expert_store_engine_converged(struct ggml_expert_store_engine * e);
+GGML_API void ggml_expert_store_engine_counters_get(const struct ggml_expert_store_engine * e,
+        struct ggml_expert_store_engine_counters * out);
+
+// Global M3 runtime registry: the claimed backend registers its engine so the
+// coordinators and llama_context can signal it without a model pointer.
+GGML_API void ggml_expert_store_m3_set_engine(struct ggml_expert_store_engine * e);
+GGML_API struct ggml_expert_store_engine * ggml_expert_store_m3_engine(void);
+GGML_API void ggml_expert_store_session_enter(int64_t t_us); // no-op without an engine
+GGML_API void ggml_expert_store_session_leave(int64_t t_us);
+GGML_API void ggml_expert_store_commit_tokens(int32_t n);
+// Thread-0 heat/hit plumbing from the coordinators: touches policy heat with
+// the current phase and accumulates device-row hit counters.
+GGML_API void ggml_expert_store_m3_touch(const struct ggml_expert_store_pin * pins,
+        const unsigned char * valid, const int64_t * counts, int n_as);
+GGML_API void ggml_expert_store_m3_hit_counters(int64_t * rows_total, int64_t * rows_device);
 
 #ifdef __cplusplus
 }

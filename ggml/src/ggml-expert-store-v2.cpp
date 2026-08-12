@@ -263,7 +263,7 @@ int ggml_expert_store_debug_bundle(const void*m,int32_t layer,int64_t expert,ggm
     auto i=s->bundles.find({layer,expert});if(i==s->bundles.end())return 0;const auto&b=i->second;
     *out={};out->authority_tier=-1;out->generation=b.generation;out->authority_copy_id=b.authority;out->preparing=b.preparing;
     for(const auto&c:b.copies){++out->n_copies;out->pins_total+=c.pins;
-        if(c.retired)++out->n_retired;else{++out->n_live;if(c.id==b.authority){++out->n_authority_live;out->authority_tier=(int32_t)c.tier;}}}
+        if(c.retired)++out->n_retired;else{++out->n_live;if(c.tier==GGML_EXPERT_STORE_HOST&&c.verified)++out->n_live_host;if(c.id==b.authority){++out->n_authority_live;out->authority_tier=(int32_t)c.tier;}}}
     return 1;
 }
 int ggml_expert_store_bundle_types(const void*m,int32_t layer,int64_t expert,int32_t types[3]){auto s=get_model(m);if(!s||!types)return 0;std::lock_guard<std::mutex>l(s->mu);auto i=s->bundles.find({layer,expert});if(i==s->bundles.end())return 0;for(int r=0;r<3;++r){const ggml_tensor*t=(const ggml_tensor*)i->second.tensors[r];if(!t)return 0;types[r]=(int32_t)t->type;}return 1;}
@@ -362,4 +362,654 @@ int ggml_expert_store_m2_host_plan(const void*tensor,int n_as,const int64_t*coun
         if(!m2_repin_host(tensor,e,&pins[e],&roles[e]))return 0;
     }
     return 1;
+}
+
+// ==== M3: async migration engine + placement policy (design r3 §4, §6.4, §6.5) ====
+
+#include <cmath>
+#include <string>
+#include <sched.h>
+#include <sys/syscall.h>
+
+int ggml_expert_model_source_bundle_hash(const ggml_expert_model_source*s,uint64_t owner,int64_t expert,uint64_t*out){
+    if(!s||!out)return 0;auto*m=const_cast<ggml_expert_model_source*>(s);std::lock_guard<std::mutex>l(m->mu);
+    auto it=s->bundles.find({owner,expert});if(it==s->bundles.end()||it->second.hash_state)return 0;*out=it->second.xxh3;return 1;
+}
+
+static std::atomic<int32_t> g_es_phase{GGML_EXPERT_STORE_PHASE_DECODE};
+void ggml_expert_store_set_phase(int32_t phase){if(phase>=0&&phase<=2)g_es_phase=phase;}
+int32_t ggml_expert_store_get_phase(void){return g_es_phase.load();}
+
+// ---- rate limiter (§4.4): pure state machine over an explicit clock ----
+struct ggml_expert_store_limiter {
+    std::mutex mu;
+    ggml_expert_store_limiter_cfg cfg;
+    ggml_expert_store_limiter_counters cnt{};
+    bool in_session=false;
+    int64_t last_enter=INT64_MIN/2, last_leave=INT64_MIN/2, last_refill=0;
+    double ewma_gap_us=0.0, bucket;
+    std::vector<int32_t> inflight;
+};
+void ggml_expert_store_limiter_cfg_default(ggml_expert_store_limiter_cfg*c){
+    if(!c)return;
+    *c={/*bytes_per_sec*/1.0*(1u<<30),/*burst_bytes*/64.0*(1u<<20),/*w_decode*/1,/*w_idle*/4,
+        /*guard_floor_us*/2000,/*idle_after_us*/250000,/*n_devices*/1};
+}
+ggml_expert_store_limiter*ggml_expert_store_limiter_create(const ggml_expert_store_limiter_cfg*c){
+    if(!c||c->n_devices<=0||c->bytes_per_sec<=0||c->w_decode<=0||c->w_idle<=0)return nullptr;
+    auto*l=new(std::nothrow)ggml_expert_store_limiter;if(!l)return nullptr;
+    l->cfg=*c;l->bucket=c->burst_bytes;l->inflight.assign((size_t)c->n_devices,0);return l;
+}
+void ggml_expert_store_limiter_free(ggml_expert_store_limiter*l){delete l;}
+void ggml_expert_store_limiter_session_enter(ggml_expert_store_limiter*l,int64_t t){
+    if(!l)return;std::lock_guard<std::mutex>lk(l->mu);
+    if(l->last_enter>INT64_MIN/4){const double gap=(double)(t-l->last_enter);
+        l->ewma_gap_us=l->ewma_gap_us>0?0.8*l->ewma_gap_us+0.2*gap:gap;}
+    l->last_enter=t;l->in_session=true;
+}
+void ggml_expert_store_limiter_session_leave(ggml_expert_store_limiter*l,int64_t t){
+    if(!l)return;std::lock_guard<std::mutex>lk(l->mu);l->in_session=false;l->last_leave=t;
+}
+int ggml_expert_store_limiter_admit(ggml_expert_store_limiter*l,int64_t t,int32_t dev,size_t bytes,int64_t copy_us,int force){
+    if(!l||dev<0||dev>=(int32_t)l->inflight.size())return 0;
+    std::lock_guard<std::mutex>lk(l->mu);
+    const bool decode_active=(t-l->last_enter)<=l->cfg.idle_after_us;
+    const int32_t w=decode_active?l->cfg.w_decode:l->cfg.w_idle;
+    // The in-flight window is never bypassed: it bounds the non-preemptible
+    // DMA residue to w bundles per device (design §4.4 risk note).
+    if(l->inflight[dev]>=w){l->cnt.refused_window++;return 0;}
+    if(!force){
+        // no new transfer once a graph is entering / while one is running
+        if(l->in_session){l->cnt.refused_session++;return 0;}
+        if(decode_active&&l->ewma_gap_us>0){
+            // guard interval before the expected next session_enter: the
+            // transfer must be expected to complete at least guard_floor
+            // before the predicted enter (§4.4; see M3-RESULTS deviation
+            // note on the formula interpretation)
+            const int64_t predicted=l->last_enter+(int64_t)l->ewma_gap_us;
+            if(predicted-t<copy_us+l->cfg.guard_floor_us){l->cnt.refused_guard++;return 0;}
+        }
+        // global per-direction byte budget (token bucket)
+        if(t>l->last_refill){
+            l->bucket=std::min(l->cfg.burst_bytes,l->bucket+(double)(t-l->last_refill)*1e-6*l->cfg.bytes_per_sec);
+            l->last_refill=t;
+        }
+        if(l->bucket<(double)bytes){l->cnt.refused_budget++;return 0;}
+        l->bucket-=(double)bytes;
+    } else {
+        l->cnt.forced++;
+        if(t>l->last_refill)l->last_refill=t;
+        l->bucket=std::max(0.0,l->bucket-(double)bytes); // forced issues still drain the budget
+    }
+    l->inflight[dev]++;l->cnt.admitted++;l->cnt.admitted_bytes+=(long long)bytes;return 1;
+}
+void ggml_expert_store_limiter_complete(ggml_expert_store_limiter*l,int32_t dev,size_t bytes){
+    (void)bytes;if(!l||dev<0||dev>=(int32_t)l->inflight.size())return;
+    std::lock_guard<std::mutex>lk(l->mu);if(l->inflight[dev]>0)l->inflight[dev]--;
+}
+void ggml_expert_store_limiter_counters_get(const ggml_expert_store_limiter*l,ggml_expert_store_limiter_counters*out){
+    if(!l||!out)return;std::lock_guard<std::mutex>lk(const_cast<ggml_expert_store_limiter*>(l)->mu);*out=l->cnt;
+}
+
+// ---- heat/LRU policy with delayed admission (§6.5) ----
+struct ggml_expert_store_policy {
+    std::mutex mu;
+    ggml_expert_store_policy_cfg cfg;
+    std::vector<double> heat;         // decayed lazily via per-entry stamp
+    std::vector<int64_t> stamp;       // committed-token clock of last touch/decay
+    std::vector<int64_t> above_since; // -1 = not above the admission threshold
+    std::vector<uint8_t> resident;
+    std::vector<int32_t> res_count;   // per layer
+    int64_t tokens=0;
+    long long overdue_max=0;
+};
+void ggml_expert_store_policy_cfg_default(ggml_expert_store_policy_cfg*c){
+    if(!c)return;
+    *c={/*n_layers*/0,/*n_experts*/0,/*slots_per_layer*/0,/*decay*/0.995,
+        /*w_decode*/1.0,/*w_prefill*/0.25,/*w_spec*/0.5,
+        /*admit_margin*/1.25,/*admit_delay*/32,/*max_promote_delay*/256};
+}
+ggml_expert_store_policy*ggml_expert_store_policy_create(const ggml_expert_store_policy_cfg*c){
+    if(!c||c->n_layers<=0||c->n_experts<=0||c->slots_per_layer<0||c->slots_per_layer>c->n_experts||
+       !(c->decay>0)||c->decay>1.0||c->admit_delay<0||c->max_promote_delay<=0)return nullptr;
+    auto*p=new(std::nothrow)ggml_expert_store_policy;if(!p)return nullptr;
+    p->cfg=*c;const size_t n=(size_t)c->n_layers*c->n_experts;
+    p->heat.assign(n,0.0);p->stamp.assign(n,0);p->above_since.assign(n,-1);
+    p->resident.assign(n,0);p->res_count.assign((size_t)c->n_layers,0);return p;
+}
+void ggml_expert_store_policy_free(ggml_expert_store_policy*p){delete p;}
+static inline size_t pol_ix(const ggml_expert_store_policy*p,int32_t l,int32_t e){return (size_t)l*p->cfg.n_experts+e;}
+static inline bool pol_ok(const ggml_expert_store_policy*p,int32_t l,int32_t e){return p&&l>=0&&l<p->cfg.n_layers&&e>=0&&e<p->cfg.n_experts;}
+static inline double pol_eff_locked(ggml_expert_store_policy*p,size_t i){
+    if(p->stamp[i]!=p->tokens){p->heat[i]*=std::pow(p->cfg.decay,(double)(p->tokens-p->stamp[i]));p->stamp[i]=p->tokens;}
+    return p->heat[i];
+}
+void ggml_expert_store_policy_touch(ggml_expert_store_policy*p,int32_t l,int32_t e,int64_t rows,int32_t phase){
+    if(!pol_ok(p,l,e)||rows<=0)return;
+    const double w=phase==GGML_EXPERT_STORE_PHASE_PREFILL?p->cfg.w_prefill:
+                   phase==GGML_EXPERT_STORE_PHASE_SPEC   ?p->cfg.w_spec:p->cfg.w_decode;
+    std::lock_guard<std::mutex>lk(p->mu);const size_t i=pol_ix(p,l,e);
+    p->heat[i]=pol_eff_locked(p,i)+w*(double)rows;
+}
+void ggml_expert_store_policy_commit_tokens(ggml_expert_store_policy*p,int32_t n){
+    if(!p||n<=0)return;std::lock_guard<std::mutex>lk(p->mu);p->tokens+=n;
+}
+void ggml_expert_store_policy_set_resident(ggml_expert_store_policy*p,int32_t l,int32_t e,int r){
+    if(!pol_ok(p,l,e))return;std::lock_guard<std::mutex>lk(p->mu);const size_t i=pol_ix(p,l,e);
+    if((int)p->resident[i]==(r?1:0))return;
+    p->resident[i]=r?1:0;p->res_count[l]+=r?1:-1;p->above_since[i]=-1;
+}
+int ggml_expert_store_policy_resident(const ggml_expert_store_policy*p,int32_t l,int32_t e){
+    if(!pol_ok(p,l,e))return 0;auto*q=const_cast<ggml_expert_store_policy*>(p);
+    std::lock_guard<std::mutex>lk(q->mu);return p->resident[pol_ix(p,l,e)];
+}
+double ggml_expert_store_policy_heat(const ggml_expert_store_policy*p,int32_t l,int32_t e){
+    if(!pol_ok(p,l,e))return 0;auto*q=const_cast<ggml_expert_store_policy*>(p);
+    std::lock_guard<std::mutex>lk(q->mu);return pol_eff_locked(q,pol_ix(p,l,e));
+}
+int64_t ggml_expert_store_policy_tokens(const ggml_expert_store_policy*p){
+    if(!p)return 0;auto*q=const_cast<ggml_expert_store_policy*>(p);
+    std::lock_guard<std::mutex>lk(q->mu);return p->tokens;
+}
+long long ggml_expert_store_policy_overdue_max(const ggml_expert_store_policy*p){
+    if(!p)return 0;auto*q=const_cast<ggml_expert_store_policy*>(p);
+    std::lock_guard<std::mutex>lk(q->mu);return p->overdue_max;
+}
+int ggml_expert_store_policy_suggest(ggml_expert_store_policy*p,int32_t layer,int32_t free_slots,
+        int32_t skip_demote,int32_t*promote,int32_t*demote,int64_t*overdue){
+    if(!p||layer<0||layer>=p->cfg.n_layers||!promote||!demote||p->cfg.slots_per_layer==0)return 0;
+    std::lock_guard<std::mutex>lk(p->mu);
+    // coldest unpinned resident is the eviction candidate (pin check is the
+    // engine's job via skip_demote)
+    int32_t vict=-1;double vheat=0.0;
+    for(int32_t e=0;e<p->cfg.n_experts;++e){
+        const size_t i=pol_ix(p,layer,e);if(!p->resident[i]||e==skip_demote)continue;
+        const double h=pol_eff_locked(p,i);if(vict<0||h<vheat){vict=e;vheat=h;}
+    }
+    const bool have_free_capacity=p->res_count[layer]<p->cfg.slots_per_layer&&free_slots>0;
+    int32_t best=-1;double bheat=0.0;int64_t bover=-1;
+    for(int32_t e=0;e<p->cfg.n_experts;++e){
+        const size_t i=pol_ix(p,layer,e);if(p->resident[i])continue;
+        const double h=pol_eff_locked(p,i);
+        const bool above=h>1e-12&&(have_free_capacity||(vict>=0&&h>p->cfg.admit_margin*vheat));
+        if(!above){p->above_since[i]=-1;continue;}
+        if(p->above_since[i]<0)p->above_since[i]=p->tokens;
+        const int64_t waited=p->tokens-p->above_since[i];
+        const int64_t delay=have_free_capacity?0:p->cfg.admit_delay; // free slots fill immediately
+        if(waited<delay)continue;
+        const int64_t over=waited-delay;
+        if(over>p->overdue_max)p->overdue_max=over;
+        if(best<0||h>bheat){best=e;bheat=h;bover=over;}
+    }
+    if(best<0)return 0;
+    *promote=best;*demote=have_free_capacity?-1:vict;if(overdue)*overdue=bover;
+    return 1;
+}
+int ggml_expert_store_policy_save(const ggml_expert_store_policy*p,const char*path){
+    if(!p||!path)return 0;auto*q=const_cast<ggml_expert_store_policy*>(p);
+    std::string tmp=std::string(path)+".tmp";FILE*f=fopen(tmp.c_str(),"w");if(!f)return 0;
+    bool ok=fprintf(f,"# expert-store-v2 heat v1 tokens=%lld\n",(long long)p->tokens)>0;
+    {std::lock_guard<std::mutex>lk(q->mu);
+     for(int32_t l=0;ok&&l<p->cfg.n_layers;++l)for(int32_t e=0;ok&&e<p->cfg.n_experts;++e){
+        const double h=pol_eff_locked(q,pol_ix(p,l,e));
+        if(h>1e-9)ok=fprintf(f,"%d %d %.17g\n",l,e,h)>0;}}
+    ok=fclose(f)==0&&ok;
+    if(ok)ok=rename(tmp.c_str(),path)==0;
+    if(!ok)unlink(tmp.c_str());
+    return ok;
+}
+int ggml_expert_store_policy_load(ggml_expert_store_policy*p,const char*path){
+    if(!p||!path)return 0;FILE*f=fopen(path,"r");if(!f)return 0;
+    std::lock_guard<std::mutex>lk(p->mu);char line[256];int n=0;
+    while(fgets(line,sizeof(line),f)){
+        long l,e;double h;
+        if(line[0]=='#')continue;
+        if(sscanf(line,"%ld %ld %lf",&l,&e,&h)==3&&l>=0&&l<p->cfg.n_layers&&e>=0&&e<p->cfg.n_experts&&h>=0){
+            const size_t i=pol_ix(p,(int32_t)l,(int32_t)e);p->heat[i]=h;p->stamp[i]=p->tokens;++n;
+        }
+    }
+    fclose(f);return n;
+}
+
+// ---- NUMA classification helpers (§6.4) ----
+#ifndef MPOL_F_NODE
+#define MPOL_F_NODE (1<<0)
+#define MPOL_F_ADDR (1<<1)
+#endif
+static int es_node_of_addr(const void*addr){
+    int node=-1;
+    if(syscall(SYS_get_mempolicy,&node,nullptr,0,(unsigned long)addr,MPOL_F_NODE|MPOL_F_ADDR))return -1;
+    return node;
+}
+static int es_node_of_thread(void){
+    unsigned cpu=0,node=0;
+    if(syscall(SYS_getcpu,&cpu,&node,nullptr))return -1;
+    return (int)node;
+}
+static void es_bind_thread_to_node(int node){
+    if(node<0)return;
+    char path[128];snprintf(path,sizeof(path),"/sys/devices/system/node/node%d/cpulist",node);
+    FILE*f=fopen(path,"r");if(!f)return;
+    char buf[256];cpu_set_t set;CPU_ZERO(&set);bool any=false;
+    if(fgets(buf,sizeof(buf),f)){
+        for(char*tok=strtok(buf,",");tok;tok=strtok(nullptr,",")){
+            int a=-1,b=-1;
+            if(sscanf(tok,"%d-%d",&a,&b)==2){for(int c=a;c<=b&&c<CPU_SETSIZE;++c){CPU_SET(c,&set);any=true;}}
+            else if(sscanf(tok,"%d",&a)==1&&a>=0&&a<CPU_SETSIZE){CPU_SET(a,&set);any=true;}
+        }
+    }
+    fclose(f);
+    if(any)sched_setaffinity(0,sizeof(set),&set);
+}
+
+// ---- migration engine (§4.2 protocol as slot_txn instances) ----
+struct es_mig_op {
+    int kind;                       // 0 = promote H2D, 1 = demote D2H restore
+    int32_t layer,expert;
+    void*slot=nullptr;void*op=nullptr;
+    size_t seg=0,bytes=0,part_bytes[3]={0,0,0};
+    void*dev_parts[3]={nullptr,nullptr,nullptr};
+    ggml_expert_store_ticket ticket{};bool ticket_live=false;
+    ggml_expert_store_slot_txn txn{};
+};
+struct ggml_expert_store_engine {
+    std::mutex mu;std::condition_variable cv;
+    const void*model=nullptr;ggml_expert_model_source*source=nullptr;
+    ggml_expert_store_policy*policy=nullptr;ggml_expert_store_limiter*limiter=nullptr;
+    ggml_expert_store_migrate_hooks hooks{};ggml_expert_store_engine_cfg cfg{};
+    std::vector<void*>slot_of;      // resident slot per (layer,expert), null = HOST only
+    std::vector<es_mig_op>inflight;
+    struct pending_slot{int32_t layer,expert;void*slot;};
+    std::vector<pending_slot>pending_free;      // retired device copies draining pins
+    std::set<std::pair<int32_t,int32_t>>busy;
+    char*staging=nullptr;size_t staging_bytes=0,seg_bytes=0;
+    std::vector<uint8_t>seg_used;
+    int32_t rr_layer=0;
+    int64_t next_churn=-1;
+    ggml_expert_store_engine_counters cnt{};
+    std::thread worker;std::atomic<bool>running{false},stop_req{false};
+    int staging_node=-1;
+};
+void ggml_expert_store_engine_cfg_default(ggml_expert_store_engine_cfg*c){
+    if(!c)return;
+    *c={/*n_layers*/0,/*n_experts*/0,/*max_inflight*/2,/*cycle_us*/500,/*churn_period*/0,/*churn_bundles*/0};
+}
+static inline size_t eng_ix(const ggml_expert_store_engine*e,int32_t l,int32_t x){return (size_t)l*e->cfg.n_experts+x;}
+ggml_expert_store_engine*ggml_expert_store_engine_create(const void*model,ggml_expert_model_source*source,
+        ggml_expert_store_policy*policy,ggml_expert_store_limiter*limiter,
+        const ggml_expert_store_migrate_hooks*hooks,const ggml_expert_store_engine_cfg*cfg){
+    if(!model||!source||!policy||!limiter||!hooks||!cfg||cfg->n_layers<=0||cfg->n_experts<=0||cfg->max_inflight<=0)return nullptr;
+    if(!hooks->slot_acquire||!hooks->slot_release||!hooks->staging||!hooks->h2d_begin||!hooks->d2h_begin||!hooks->poll)return nullptr;
+    auto*e=new(std::nothrow)ggml_expert_store_engine;if(!e)return nullptr;
+    e->model=model;e->source=source;e->policy=policy;e->limiter=limiter;e->hooks=*hooks;e->cfg=*cfg;
+    e->slot_of.assign((size_t)cfg->n_layers*cfg->n_experts,nullptr);
+    size_t sb=0;e->staging=(char*)hooks->staging(hooks->backend,&sb);
+    if(!e->staging||!sb){delete e;return nullptr;}
+    e->staging_bytes=sb;e->seg_bytes=sb/(size_t)cfg->max_inflight;
+    if(!e->seg_bytes){delete e;return nullptr;}
+    e->seg_used.assign((size_t)cfg->max_inflight,0);
+    e->staging_node=es_node_of_addr(e->staging);
+    if(cfg->churn_period>0)e->next_churn=cfg->churn_period;
+    return e;
+}
+int ggml_expert_store_engine_note_resident(ggml_expert_store_engine*e,int32_t l,int32_t x,void*slot){
+    if(!e||l<0||l>=e->cfg.n_layers||x<0||x>=e->cfg.n_experts)return 0;
+    std::lock_guard<std::mutex>lk(e->mu);
+    if(e->slot_of[eng_ix(e,l,x)])return 0;
+    e->slot_of[eng_ix(e,l,x)]=slot;
+    ggml_expert_store_policy_set_resident(e->policy,l,x,1);
+    return 1;
+}
+int ggml_expert_store_engine_resident(const ggml_expert_store_engine*e,int32_t l,int32_t x){
+    if(!e||l<0||l>=e->cfg.n_layers||x<0||x>=e->cfg.n_experts)return 0;
+    auto*q=const_cast<ggml_expert_store_engine*>(e);std::lock_guard<std::mutex>lk(q->mu);
+    return e->slot_of[eng_ix(e,l,x)]!=nullptr;
+}
+void ggml_expert_store_engine_counters_get(const ggml_expert_store_engine*e,ggml_expert_store_engine_counters*out){
+    if(!e||!out)return;auto*q=const_cast<ggml_expert_store_engine*>(e);
+    std::lock_guard<std::mutex>lk(q->mu);*out=e->cnt;
+    out->inflight=(long long)e->inflight.size();out->pending_free=(long long)e->pending_free.size();
+}
+// bytes moved through staging are NUMA-classified against the worker's node
+static void eng_numa_account_locked(ggml_expert_store_engine*e,size_t bytes){
+    const int tn=es_node_of_thread();
+    if(e->staging_node<0||tn<0||e->staging_node==tn)e->cnt.bytes_local+=(long long)bytes;
+    else e->cnt.bytes_remote+=(long long)bytes;
+}
+static void eng_finish_op_locked(ggml_expert_store_engine*e,es_mig_op&m){
+    if(m.ticket_live)ggml_expert_store_cancel_copy(e->model,&m.ticket);
+    m.ticket_live=false;
+    ggml_expert_store_limiter_complete(e->limiter,0,m.bytes);
+    e->seg_used[m.seg]=0;
+    e->busy.erase({m.layer,m.expert});
+}
+// promote completion: optimistic publish after the verified completion event;
+// the staged source bytes were xxh3-verified during staging (§4.5 H2D rule).
+static void eng_complete_promote_locked(ggml_expert_store_engine*e,es_mig_op&m,int poll_r){
+    int verified=poll_r>0&&!getenv("LLAMA_EXPERT_STORE_TEST_MIGRATE_VERIFY_FAIL");
+    if(poll_r<0||!ggml_expert_store_slot_txn_upload_complete(&m.txn,verified)||
+       !ggml_expert_store_slot_txn_publish(&m.txn)||
+       !ggml_expert_store_publish_copy_keep_host(e->model,&m.ticket)){
+        if(poll_r>0&&!verified)e->cnt.verify_fail++;
+        e->cnt.rolled_back++;
+        eng_finish_op_locked(e,m);
+        e->hooks.slot_release(e->hooks.backend,m.slot);
+        return;
+    }
+    m.ticket_live=false;
+    e->slot_of[eng_ix(e,m.layer,m.expert)]=m.slot;
+    ggml_expert_store_policy_set_resident(e->policy,m.layer,m.expert,1);
+    e->cnt.promotes++;e->cnt.bytes_promoted+=(long long)m.bytes;
+    eng_numa_account_locked(e,m.bytes);
+    eng_finish_op_locked(e,m);
+}
+// demote-restore completion: hash the host destination staging (§4.5 D2H
+// rule) against the load-time bundle hash before the canonical publish.
+static void eng_complete_demote_locked(ggml_expert_store_engine*e,es_mig_op&m,int poll_r){
+    bool ok=poll_r>0;
+    if(ok&&getenv("LLAMA_EXPERT_STORE_TEST_MIGRATE_CORRUPT_D2H"))e->staging[m.seg*e->seg_bytes]^=1;
+    uint64_t want=0;
+    if(ok)ok=ggml_expert_model_source_bundle_hash(e->source,(uint64_t)m.layer,m.expert,&want)!=0;
+    if(ok){
+        const uint64_t got=XXH3_64bits(e->staging+m.seg*e->seg_bytes,m.bytes);
+        if(got!=want){e->cnt.verify_fail++;ok=false;}
+    }
+    if(ok){
+        // canonical-address publish: ticket parts are the canonical host range
+        char*src=e->staging+m.seg*e->seg_bytes;
+        for(int r=0;r<3;++r){memcpy(m.ticket.parts[r],src,m.part_bytes[r]);src+=m.part_bytes[r];}
+        ok=ggml_expert_store_publish_copy(e->model,&m.ticket)!=0;
+        if(ok)m.ticket_live=false;
+    }
+    if(!ok){
+        e->cnt.rolled_back++;   // device copy stays authoritative: fail closed
+        eng_finish_op_locked(e,m);
+        return;
+    }
+    // the retired device copy drains pins before its slot is reused
+    e->slot_of[eng_ix(e,m.layer,m.expert)]=nullptr;
+    ggml_expert_store_policy_set_resident(e->policy,m.layer,m.expert,0);
+    e->pending_free.push_back({m.layer,m.expert,m.slot});
+    e->cnt.demotes_restore++;e->cnt.bytes_demoted+=(long long)m.bytes;
+    eng_numa_account_locked(e,m.bytes);
+    eng_finish_op_locked(e,m);
+}
+static bool eng_bundle_bytes_locked(ggml_expert_store_engine*e,int32_t l,int32_t x,size_t part_bytes[3],size_t*total){
+    ggml_expert_store_pin pin{};
+    if(!ggml_expert_store_pin_read(e->model,l,x,&pin))return false;
+    *total=0;for(int r=0;r<3;++r){part_bytes[r]=pin.part_bytes[r];*total+=pin.part_bytes[r];}
+    ggml_expert_store_unpin_read(e->model,&pin);
+    return *total>0&&*total<=e->seg_bytes;
+}
+static int eng_free_seg_locked(ggml_expert_store_engine*e){
+    for(size_t i=0;i<e->seg_used.size();++i)if(!e->seg_used[i])return (int)i;
+    return -1;
+}
+// demote one resident bundle; returns 1 on progress, 0 when deferred.
+static int eng_demote_locked(ggml_expert_store_engine*e,int32_t l,int32_t x,int64_t t){
+    const size_t i=eng_ix(e,l,x);
+    void*slot=e->slot_of[i];
+    if(!slot||e->busy.count({l,x}))return 0;
+    // fast path: live host copy exists -> drop the device copy (fails closed
+    // while the device copy is pinned; deferred, never blocked-on)
+    if(ggml_expert_store_demote_device_authority(e->model,l,x)){
+        e->slot_of[i]=nullptr;
+        ggml_expert_store_policy_set_resident(e->policy,l,x,0);
+        e->hooks.slot_release(e->hooks.backend,slot);
+        e->cnt.demotes_drop++;
+        return 1;
+    }
+    // demote refused: either the device copy is pinned (defer) or no live
+    // host copy exists (D2H restore honoring the canonical-address drain
+    // rule via try_prepare_canonical_host)
+    ggml_expert_store_bundle_debug dbg{};
+    if(!ggml_expert_store_debug_bundle(e->model,l,x,&dbg))return 0;
+    if(dbg.n_live_host>0){e->cnt.deferred_drain++;return 0;} // pinned device copy: defer, never block
+    ggml_expert_store_pin dp{};
+    if(!ggml_expert_store_pin_read(e->model,l,x,&dp)||dp.tier!=GGML_EXPERT_STORE_DEVICE){
+        if(dp.copy_id)ggml_expert_store_unpin_read(e->model,&dp);
+        e->cnt.deferred_drain++;return 0;
+    }
+    es_mig_op m{};m.kind=1;m.layer=l;m.expert=x;m.slot=slot;
+    for(int r=0;r<3;++r){m.dev_parts[r]=dp.parts[r];m.part_bytes[r]=dp.part_bytes[r];m.bytes+=dp.part_bytes[r];}
+    ggml_expert_store_unpin_read(e->model,&dp);
+    const int seg=eng_free_seg_locked(e);
+    if(seg<0||m.bytes>e->seg_bytes)return 0;
+    if(!ggml_expert_store_limiter_admit(e->limiter,t,0,m.bytes,(int64_t)(m.bytes/12000)+1,0)){
+        e->cnt.deferred_limiter++;return 0;
+    }
+    // canonical-address drain rule: prepare fails while the retired host copy
+    // still has pins; the migration is deferred, never blocked-on (§3.1)
+    if(!ggml_expert_store_try_prepare_canonical_host(e->model,l,x,&m.ticket)){
+        ggml_expert_store_limiter_complete(e->limiter,0,m.bytes);
+        e->cnt.deferred_drain++;return 0;
+    }
+    m.ticket_live=true;m.seg=(size_t)seg;
+    if(getenv("LLAMA_EXPERT_STORE_TEST_MIGRATE_FAIL_D2H")||
+       !e->hooks.d2h_begin(e->hooks.backend,m.dev_parts,m.part_bytes,e->staging+m.seg*e->seg_bytes,&m.op)){
+        ggml_expert_store_cancel_copy(e->model,&m.ticket);
+        ggml_expert_store_limiter_complete(e->limiter,0,m.bytes);
+        e->cnt.rolled_back++;return 0;
+    }
+    e->seg_used[m.seg]=1;e->busy.insert({l,x});e->inflight.push_back(m);
+    return 1;
+}
+static int eng_promote_locked(ggml_expert_store_engine*e,int32_t l,int32_t x,int64_t t,int force){
+    if(e->busy.count({l,x})||e->slot_of[eng_ix(e,l,x)])return 0;
+    const int seg=eng_free_seg_locked(e);
+    if(seg<0)return 0;
+    es_mig_op m{};m.kind=0;m.layer=l;m.expert=x;m.seg=(size_t)seg;
+    if(!eng_bundle_bytes_locked(e,l,x,m.part_bytes,&m.bytes))return 0;
+    if(!ggml_expert_store_limiter_admit(e->limiter,t,0,m.bytes,(int64_t)(m.bytes/12000)+1,force)){
+        e->cnt.deferred_limiter++;return 0;
+    }
+    if(!e->hooks.slot_acquire(e->hooks.backend,m.dev_parts,&m.slot)){
+        ggml_expert_store_limiter_complete(e->limiter,0,m.bytes);return 0;
+    }
+    ggml_expert_store_slot_txn_reset(&m.txn);
+    bool ok=ggml_expert_store_slot_txn_reserve(&m.txn)!=0;
+    // staging read: recovery_read re-verifies the bundle xxh3 while the bytes
+    // are cache-hot — this IS the §4.5 "hash the pinned staging" H2D verify
+    size_t got=0;
+    ok=ok&&!getenv("LLAMA_EXPERT_STORE_TEST_MIGRATE_FAIL_READ")&&
+        ggml_expert_model_source_recovery_read(e->source,(uint64_t)l,x,
+            e->staging+m.seg*e->seg_bytes,e->seg_bytes,&got)!=0&&got==m.bytes;
+    ok=ok&&ggml_expert_store_prepare_copy(e->model,l,x,GGML_EXPERT_STORE_DEVICE,m.dev_parts,&m.ticket)!=0;
+    m.ticket_live=ok;
+    ok=ok&&ggml_expert_store_slot_txn_upload_begin(&m.txn)!=0;
+    ok=ok&&!getenv("LLAMA_EXPERT_STORE_TEST_MIGRATE_FAIL_H2D")&&
+        e->hooks.h2d_begin(e->hooks.backend,m.slot,e->staging+m.seg*e->seg_bytes,m.part_bytes,&m.op)!=0;
+    if(!ok){
+        if(m.ticket_live)ggml_expert_store_cancel_copy(e->model,&m.ticket);
+        e->hooks.slot_release(e->hooks.backend,m.slot);
+        ggml_expert_store_limiter_complete(e->limiter,0,m.bytes);
+        e->cnt.rolled_back++;return 0;
+    }
+    if(force)e->cnt.forced_promotes++;
+    e->seg_used[m.seg]=1;e->busy.insert({l,x});e->inflight.push_back(m);
+    return 1;
+}
+int ggml_expert_store_engine_step(ggml_expert_store_engine*e,int64_t t){
+    if(!e)return 0;
+    std::lock_guard<std::mutex>lk(e->mu);
+    int work=0;
+    // 1. poll in-flight copies (optimistic publish on completion, §4.2)
+    for(size_t i=0;i<e->inflight.size();){
+        const int r=e->hooks.poll(e->hooks.backend,e->inflight[i].op);
+        if(r==0){++i;continue;}
+        es_mig_op m=e->inflight[i];e->inflight.erase(e->inflight.begin()+i);
+        if(m.kind==0)eng_complete_promote_locked(e,m,r);else eng_complete_demote_locked(e,m,r);
+        ++work;
+    }
+    // 2. deferred delete: retired device copies drain pins before slot reuse
+    for(size_t i=0;i<e->pending_free.size();){
+        auto&pf=e->pending_free[i];
+        ggml_expert_store_try_reclaim(e->model,pf.layer,pf.expert);
+        ggml_expert_store_bundle_debug dbg{};
+        if(ggml_expert_store_debug_bundle(e->model,pf.layer,pf.expert,&dbg)&&dbg.n_retired==0){
+            e->hooks.slot_release(e->hooks.backend,pf.slot);
+            e->pending_free.erase(e->pending_free.begin()+i);
+            ++work;continue;
+        }
+        e->cnt.deferred_drain++;++i;
+    }
+    // 3. forced promote/demote churn (G-STALL clause)
+    const int64_t tokens=ggml_expert_store_policy_tokens(e->policy);
+    if(e->next_churn>=0&&tokens>=e->next_churn){
+        int done=0;
+        for(int32_t n=0;n<e->cfg.churn_bundles;++n){
+            int32_t bl=-1,bx=-1;double bh=-1;
+            for(int32_t l=0;l<e->cfg.n_layers;++l)for(int32_t x=0;x<e->cfg.n_experts;++x){
+                if(!e->slot_of[eng_ix(e,l,x)]||e->busy.count({l,x}))continue;
+                const double h=ggml_expert_store_policy_heat(e->policy,l,x);
+                if(h>bh){bh=h;bl=l;bx=x;}
+            }
+            if(bl<0)break;
+            done+=eng_demote_locked(e,bl,bx,t);
+        }
+        e->next_churn=tokens+e->cfg.churn_period;
+        work+=done;
+    }
+    // 4. desired-map convergence: issue new migrations up to the window
+    int32_t scanned=0;
+    while((int32_t)e->inflight.size()<e->cfg.max_inflight&&scanned<e->cfg.n_layers){
+        const int32_t layer=e->rr_layer;
+        e->rr_layer=(e->rr_layer+1)%e->cfg.n_layers;
+        ++scanned;
+        // probe backend free-slot availability without committing
+        void*probe_parts[3];void*probe=nullptr;
+        const int have_free=e->hooks.slot_acquire(e->hooks.backend,probe_parts,&probe);
+        if(have_free)e->hooks.slot_release(e->hooks.backend,probe);
+        int32_t promote=-1,demote=-1;int64_t overdue=0;
+        if(!ggml_expert_store_policy_suggest(e->policy,layer,have_free,-1,&promote,&demote,&overdue))continue;
+        const int force=overdue>=e->policy->cfg.max_promote_delay;
+        if(demote>=0){
+            // evict first when slot-constrained (§4.6): promote on a later
+            // cycle once the slot is free
+            if(eng_demote_locked(e,layer,demote,t))++work;
+            continue;
+        }
+        if(eng_promote_locked(e,layer,promote,t,force))++work;
+        else break; // limiter/segment refusal: stop issuing this cycle
+    }
+    if(work)e->cv.notify_all();
+    return work;
+}
+int ggml_expert_store_engine_converged(ggml_expert_store_engine*e){
+    if(!e)return 1;
+    std::lock_guard<std::mutex>lk(e->mu);
+    if(!e->inflight.empty()||!e->pending_free.empty())return 0;
+    for(int32_t l=0;l<e->cfg.n_layers;++l){
+        int32_t p=-1,d=-1;int64_t o=0;
+        if(ggml_expert_store_policy_suggest(e->policy,l,1,-1,&p,&d,&o))return 0;
+    }
+    return 1;
+}
+static void eng_worker(ggml_expert_store_engine*e){
+    // bind near the staging ring (§6.4); on single-node hosts this is a no-op
+    if(e->staging_node>=0&&es_node_of_thread()!=e->staging_node)es_bind_thread_to_node(e->staging_node);
+    std::unique_lock<std::mutex>lk(e->mu);
+    while(!e->stop_req){
+        lk.unlock();
+        const int64_t t=(int64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        ggml_expert_store_engine_step(e,t);
+        lk.lock();
+        if(!e->stop_req)e->cv.wait_for(lk,std::chrono::microseconds(e->cfg.cycle_us));
+    }
+}
+void ggml_expert_store_engine_start(ggml_expert_store_engine*e){
+    if(!e||e->running.exchange(true))return;
+    e->stop_req=false;
+    e->worker=std::thread(eng_worker,e);
+}
+void ggml_expert_store_engine_stop(ggml_expert_store_engine*e){
+    if(!e||!e->running.exchange(false))return;
+    {std::lock_guard<std::mutex>lk(e->mu);e->stop_req=true;}
+    e->cv.notify_all();
+    e->worker.join();
+}
+void ggml_expert_store_engine_free(ggml_expert_store_engine*e){
+    if(!e)return;
+    ggml_expert_store_engine_stop(e);
+    // drain in-flight ops and pin drains (bounded)
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    for(;;){
+        {std::lock_guard<std::mutex>lk(e->mu);if(e->inflight.empty()&&e->pending_free.empty())break;}
+        const int64_t t=(int64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        ggml_expert_store_engine_step(e,t);
+        if(std::chrono::steady_clock::now()>deadline){
+            fprintf(stderr,"expert-store: engine teardown with stuck migrations (inflight=%zu pending_free=%zu)\n",
+                    e->inflight.size(),e->pending_free.size());
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    delete e;
+}
+
+// ---- global M3 runtime registry ----
+static std::mutex g_m3_mu;
+static ggml_expert_store_engine*g_m3_engine=nullptr;
+static std::atomic<int64_t>g_m3_rows_total{0},g_m3_rows_dev{0};
+void ggml_expert_store_m3_set_engine(ggml_expert_store_engine*e){std::lock_guard<std::mutex>lk(g_m3_mu);g_m3_engine=e;}
+ggml_expert_store_engine*ggml_expert_store_m3_engine(void){std::lock_guard<std::mutex>lk(g_m3_mu);return g_m3_engine;}
+void ggml_expert_store_session_enter(int64_t t){
+    std::lock_guard<std::mutex>lk(g_m3_mu);
+    if(g_m3_engine)ggml_expert_store_limiter_session_enter(g_m3_engine->limiter,t);
+}
+void ggml_expert_store_session_leave(int64_t t){
+    std::lock_guard<std::mutex>lk(g_m3_mu);
+    if(g_m3_engine){
+        ggml_expert_store_limiter_session_leave(g_m3_engine->limiter,t);
+        g_m3_engine->cv.notify_all(); // idle window opens: wake the worker
+    }
+}
+void ggml_expert_store_commit_tokens(int32_t n){
+    ggml_expert_store_engine*e;
+    {std::lock_guard<std::mutex>lk(g_m3_mu);e=g_m3_engine;}
+    if(!e||n<=0)return;
+    ggml_expert_store_policy_commit_tokens(e->policy,n);
+    static std::atomic<int64_t>next_stats{-1};
+    long long every=0;
+    if(const char*v=getenv("LLAMA_EXPERT_STORE_STATS_EVERY"))every=atoll(v);
+    if(every>0){
+        const int64_t tokens=ggml_expert_store_policy_tokens(e->policy);
+        int64_t expect=next_stats.load();
+        if(expect<0){next_stats.compare_exchange_strong(expect,(int64_t)every);expect=next_stats.load();}
+        if(tokens>=expect&&next_stats.compare_exchange_strong(expect,tokens+every)){
+            ggml_expert_store_engine_counters ec{};ggml_expert_store_engine_counters_get(e,&ec);
+            ggml_expert_store_limiter_counters lc{};ggml_expert_store_limiter_counters_get(e->limiter,&lc);
+            fprintf(stderr,"ES2_M3_WINDOW tokens=%lld rows=%lld dev_rows=%lld hit=%.4f promotes=%lld demotes=%lld "
+                    "mig_bytes=%lld verify_fail=%lld rolled_back=%lld deferred_drain=%lld deferred_limiter=%lld "
+                    "refused_session=%lld refused_guard=%lld refused_window=%lld refused_budget=%lld forced=%lld "
+                    "overdue_max=%lld numa_local=%lld numa_remote=%lld\n",
+                    (long long)tokens,(long long)g_m3_rows_total.load(),(long long)g_m3_rows_dev.load(),
+                    g_m3_rows_total.load()?(double)g_m3_rows_dev.load()/(double)g_m3_rows_total.load():0.0,
+                    ec.promotes,ec.demotes_drop+ec.demotes_restore,ec.bytes_promoted+ec.bytes_demoted,
+                    ec.verify_fail,ec.rolled_back,ec.deferred_drain,ec.deferred_limiter,
+                    lc.refused_session,lc.refused_guard,lc.refused_window,lc.refused_budget,lc.forced,
+                    ggml_expert_store_policy_overdue_max(e->policy),ec.bytes_local,ec.bytes_remote);
+            g_m3_rows_total=0;g_m3_rows_dev=0;
+        }
+    }
+}
+void ggml_expert_store_m3_touch(const ggml_expert_store_pin*pins,const unsigned char*valid,const int64_t*counts,int n_as){
+    if(!pins||!valid||!counts)return;
+    ggml_expert_store_engine*e;
+    {std::lock_guard<std::mutex>lk(g_m3_mu);e=g_m3_engine;}
+    const int32_t phase=ggml_expert_store_get_phase();
+    int64_t total=0,dev=0;
+    for(int x=0;x<n_as;++x){
+        if(!valid[x]||counts[x]<=0)continue;
+        total+=counts[x];
+        if(pins[x].tier==GGML_EXPERT_STORE_DEVICE)dev+=counts[x];
+        if(e)ggml_expert_store_policy_touch(e->policy,pins[x].layer,x,counts[x],phase);
+    }
+    g_m3_rows_total+=total;g_m3_rows_dev+=dev;
+}
+void ggml_expert_store_m3_hit_counters(int64_t*rows_total,int64_t*rows_device){
+    if(rows_total)*rows_total=g_m3_rows_total.load();
+    if(rows_device)*rows_device=g_m3_rows_dev.load();
 }
